@@ -192,13 +192,21 @@ impl Face {
 
     /// Height above and below the baseline at a text size, both in layout units.
     pub fn extents(&self, size: i32) -> (i32, i32) {
+        let (ascent, descent) = self.plain_extents(size);
+        let single = (ascent + descent) / TWIP;
+        let more = if self.is_higher {
+            (single * 27 + 50) / 100
+        } else {
+            0
+        };
+        (ascent + more * TWIP, descent)
+    }
+
+    /// The same without the room for East Asian fonts, which a paragraph without text does not get.
+    pub fn plain_extents(&self, size: i32) -> (i32, i32) {
         // The reference PDFs have lines of whole twips. Smaller parts add up to a line on a long page.
         let scaled = |v: f32| (v * size as f32 / self.units_per_em / TWIP as f32).round() as i32;
-        let (mut ascent, descent) = (scaled(self.ascent), scaled(self.descent));
-        if self.is_higher {
-            ascent += ((ascent + descent) * 27 + 50) / 100;
-        }
-        (ascent * TWIP, descent * TWIP)
+        (scaled(self.ascent) * TWIP, scaled(self.descent) * TWIP)
     }
 
     // shortcut: text always runs from left to right, order the runs when `bidi` is read

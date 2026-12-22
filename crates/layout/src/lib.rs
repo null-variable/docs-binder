@@ -164,7 +164,11 @@ pub fn paragraph(p: &Paragraph, styles: &Styles, width: i32, fonts: &mut Fonts) 
     // Decides how high a line without text is.
     let empty = last.unwrap_or_else(|| resolve(&RunFormat::default()));
     let face = find(fonts, &empty, false);
-    let empty = shaped.run(&empty, face.map(|id| (id, fonts)));
+    let empty = shaped.run(&empty, face.map(|id| (id, &mut *fonts)));
+    if let (true, Some(id)) = (text.is_empty(), face) {
+        let run = &mut shaped.runs[empty];
+        (run.ascent, run.descent) = fonts.face(id).plain_extents(run.size);
+    }
     shaped.lines(&text, &format, width, empty)
 }
 
