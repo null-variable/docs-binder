@@ -80,13 +80,18 @@ struct Change {
     description: SharedString,
     /// The error when the change no longer applies.
     edits: Result<Vec<(NodeId, Diff)>, SharedString>,
-    /// Format changes in words. Empty when the change no longer applies.
-    formats: Vec<SharedString>,
+    /// Format and paragraph changes in words. Empty when the change no longer applies.
+    notes: Vec<SharedString>,
 }
 
-/// What an op does to the format of `document`, or `None` when it changes something else.
-fn describe_format(document: &Document, op: &Op) -> Option<SharedString> {
+/// What an op does to `document` besides changing text.
+fn describe(document: &Document, op: &Op) -> Option<SharedString> {
     const SHOWN: usize = 40;
+    match op {
+        Op::SplitParagraph { .. } => return Some("Adds a paragraph".into()),
+        Op::MergeParagraphs { .. } => return Some("Removes a paragraph".into()),
+        _ => {}
+    }
     let text = document.paragraph(op.nodes()[0])?.text();
     let (part, values) = match op {
         Op::Format { range, changes, .. } => {
@@ -120,12 +125,12 @@ fn describe_format(document: &Document, op: &Op) -> Option<SharedString> {
     Some(format!("“{part}{more}”: {}", values.join(", ")).into())
 }
 
-fn formats(current: &Document, ops: &[Op]) -> Vec<SharedString> {
+fn notes(current: &Document, ops: &[Op]) -> Vec<SharedString> {
     // Each op counts characters in what the ops before it left.
     let mut document = current.clone();
     let mut out = Vec::new();
     for op in ops {
-        out.extend(describe_format(&document, op));
+        out.extend(describe(&document, op));
         if document.apply(op.clone()).is_err() {
             return Vec::new();
         }
@@ -146,18 +151,20 @@ fn pending(store: &Store) -> Vec<Change> {
                 _ => "AI".into(),
             },
             description: c.description.clone().into(),
-            formats: match store.preview(id) {
-                Ok(_) => formats(&current, &c.transaction.ops),
+            notes: match store.preview(id) {
+                Ok(_) => notes(&current, &c.transaction.ops),
                 Err(_) => Vec::new(),
             },
             edits: match store.preview(id) {
                 Ok(next) => {
                     let nodes: BTreeSet<NodeId> =
                         c.transaction.ops.iter().flat_map(Op::nodes).collect();
-                    let text = |d: &Document, n| d.paragraph(n).map(Paragraph::text);
+                    // Added and removed paragraphs are in only one of the two.
+                    let text =
+                        |d: &Document, n| d.paragraph(n).map(Paragraph::text).unwrap_or_default();
                     Ok(nodes
                         .into_iter()
-                        .filter_map(|n| Some((n, Diff::new(&text(&current, n)?, &text(&next, n)?))))
+                        .map(|n| (n, Diff::new(&text(&current, n), &text(&next, n))))
                         .filter(|(_, d)| d.removed != d.added)
                         .collect())
                 }
@@ -684,7 +691,7 @@ impl DocumentView {
         if !change.description.is_empty() {
             card = card.child(change.description.clone());
         }
-        card = card.children(change.formats.iter().cloned());
+        card = card.children(change.notes.iter().cloned());
         let mut buttons = div().flex().gap(px(6.));
         match &change.edits {
             Ok(edits) => {
@@ -1165,9 +1172,46 @@ mod tests {
         };
         store.propose(String::new(), tx).unwrap();
         let change = &pending(store)[0];
-        assert_eq!(change.formats, ["“ne”: bold, 10.5 pt", "“one”: centered"]);
+        assert_eq!(change.notes, ["“ne”: bold, 10.5 pt", "“one”: centered"]);
         // Unchanged text is not shown as a text change.
         assert_eq!(change.edits, Ok(Vec::new()));
+
+        let new_node = store.new_id();
+        let ops = vec![
+            Op::SplitParagraph {
+                node,
+                at: 3,
+                new_node,
+            },
+            Op::ReplaceText {
+                node: new_node,
+                range: 0..0,
+                text: "two".into(),
+            },
+            Op::ReplaceText {
+                node,
+                range: 0..3,
+                text: String::new(),
+            },
+            Op::MergeParagraphs {
+                node,
+                next: new_node,
+            },
+        ];
+        let tx = engine::Transaction {
+            ops,
+            origin: Origin::User,
+            base_version: 0,
+        };
+        store.propose(String::new(), tx).unwrap();
+        let change = &pending(store)[1];
+        assert_eq!(change.notes, ["Adds a paragraph", "Removes a paragraph"]);
+        let edits = change.edits.as_ref().unwrap();
+        let shown: Vec<_> = edits
+            .iter()
+            .map(|(_, d)| (&*d.removed, &*d.added))
+            .collect();
+        assert_eq!(shown, [("one", ""), ("", "two")]);
     }
 
     #[gpui::test]
