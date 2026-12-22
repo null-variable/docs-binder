@@ -29,6 +29,8 @@ pub struct Docx {
     part: String,
     xml: String,
     original: Document,
+    /// Whether the styles could be read, so that inherited formatting is known.
+    styles_known: bool,
 }
 
 impl Docx {
@@ -37,13 +39,15 @@ impl Docx {
         let part = package.main_part()?;
         let xml = package.part(&part)?;
         // Styles only affect display and are saved untouched, so broken ones must not block opening.
-        let sheet = read_styles(&mut package, &part).unwrap_or_default();
-        let original = read(&xml, sheet)?;
+        let sheet = read_styles(&mut package, &part);
+        let styles_known = sheet.is_ok();
+        let original = read(&xml, sheet.unwrap_or_default())?;
         Ok(Self {
             package,
             part,
             xml,
             original,
+            styles_known,
         })
     }
 
@@ -71,7 +75,8 @@ impl Docx {
             }
             out.push_str(&self.xml[copied..original.source.start]);
             for (i, p) in now.into_iter().enumerate() {
-                write_paragraph(&self.xml, &runs, p, i > 0, &mut out)?;
+                let inherited = self.inherited(document, p);
+                write_paragraph(&self.xml, &runs, p, inherited, i > 0, &mut out)?;
             }
             copied = original.source.end;
         }
@@ -82,6 +87,22 @@ impl Docx {
         Ok(self
             .package
             .patched(&BTreeMap::from([(self.part.clone(), out)]))?)
+    }
+}
+
+impl Docx {
+    /// The format text of the paragraph has by itself, or `None` when that is not known.
+    fn inherited(&self, document: &Document, p: &Paragraph) -> Option<CharFormat> {
+        // Table styles are not read and can format the text of their cells.
+        let in_table = !document
+            .blocks
+            .iter()
+            .any(|b| matches!(&**b, Block::Paragraph(top) if top.id == p.id));
+        let styles = &document.styles;
+        let style = p.style.as_deref();
+        let found = style.is_none_or(|s| styles.paragraphs.contains_key(s));
+        (self.styles_known && found && !in_table)
+            .then(|| styles.resolve(style, &RunFormat::default()))
     }
 }
 
@@ -321,6 +342,7 @@ fn write_paragraph(
     xml: &str,
     runs: &[&Element],
     p: &Paragraph,
+    inherited: Option<CharFormat>,
     copy: bool,
     out: &mut String,
 ) -> Result<(), DocxError> {
@@ -353,7 +375,7 @@ fn write_paragraph(
             Inline::Text { text, .. } if text.is_empty() => {}
             Inline::Text { text, format } => {
                 let source = format.source.clone().map_or("", |f| &xml[f]);
-                let properties = styles::run_properties(w, source, format.changes)?;
+                let properties = styles::run_properties(w, source, format.changes, inherited)?;
                 write_run(w, &properties, text, out)?;
             }
             Inline::Opaque { source: span, .. } => {
@@ -641,8 +663,8 @@ mod tests {
         let saved = Docx::open(file.save(&document).unwrap()).unwrap();
         for expected in [
             r#"<w:r><w:rPr><w:rFonts w:ascii="A"/><w:b w:val="0"/><w:dstrike/><w:sz w:val="20"/><w:u w:val="double"/><w:lang/></w:rPr><w:t xml:space="preserve">a</w:t></w:r>"#,
-            r#"<w:r><w:rPr><w:rFonts w:ascii="A"/><w:b w:val="1"/><w:i w:val="1"/><w:strike w:val="0"/><w:color w:val="0000FF"/><w:sz w:val="30"/><w:u w:val="none"/><w:lang/></w:rPr><w:t xml:space="preserve">b</w:t></w:r>"#,
-            r#"<w:r><w:rPr><w:b w:val="1"/><w:i w:val="1"/><w:strike w:val="0"/><w:color w:val="0000FF"/><w:sz w:val="30"/><w:u w:val="none"/></w:rPr><w:t xml:space="preserve">c</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="A"/><w:b w:val="1"/><w:i w:val="1"/><w:color w:val="0000FF"/><w:sz w:val="30"/><w:lang/></w:rPr><w:t xml:space="preserve">b</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:b w:val="1"/><w:i w:val="1"/><w:color w:val="0000FF"/><w:sz w:val="30"/></w:rPr><w:t xml:space="preserve">c</w:t></w:r>"#,
         ] {
             assert!(saved.xml.contains(expected), "{}", saved.xml);
         }
@@ -651,8 +673,60 @@ mod tests {
             Some(Inline::Text { format, .. }) => d.styles.resolve(None, format),
             _ => panic!("no text"),
         };
-        assert_eq!(last(saved.document()), last(&document));
         assert_eq!(last(&document), changes);
+        let off_left_out = CharFormat {
+            underline: None,
+            strike: None,
+            ..changes
+        };
+        assert_eq!(last(saved.document()), off_left_out);
+    }
+
+    #[test]
+    fn off_is_explicit_only_where_something_may_turn_it_on() {
+        let run = r#"<w:r><w:rPr><w:b/></w:rPr><w:t>a</w:t></w:r>"#;
+        let styled = r#"<w:r><w:rPr><w:rStyle w:val="S"/><w:b/></w:rPr><w:t>a</w:t></w:r>"#;
+        let head = |id: &str| format!(r#"<w:pPr><w:pStyle w:val="{id}"/></w:pPr>"#);
+        let body = format!(
+            "<w:p>{run}</w:p><w:p>{}{run}</w:p><w:p>{}{run}</w:p><w:p>{styled}</w:p><w:tbl><w:tr><w:tc><w:p>{run}</w:p></w:tc></w:tr></w:tbl>",
+            head("Head"),
+            head("Missing"),
+        );
+        let document = format!("<w:document><w:body>{body}</w:body></w:document>");
+        let rels =
+            r#"<Relationships><Relationship Type="x/styles" Target="styles.xml"/></Relationships>"#;
+        let good = r#"<w:styles><w:style w:type="paragraph" w:styleId="Head"><w:rPr><w:b/></w:rPr></w:style></w:styles>"#;
+        let explicit = |styles: &str| -> Vec<bool> {
+            let file = Docx::open(zipped(&[
+                ("_rels/.rels", RELS),
+                ("word/document.xml", &document),
+                ("word/_rels/document.xml.rels", rels),
+                ("word/styles.xml", styles),
+            ]))
+            .unwrap();
+            let mut d = file.document().clone();
+            let nodes: Vec<NodeId> = d.paragraphs().iter().map(|p| p.id).collect();
+            for node in nodes {
+                let changes = CharFormat {
+                    bold: Some(false),
+                    ..CharFormat::default()
+                };
+                d.apply(Op::Format {
+                    node,
+                    range: 0..1,
+                    changes,
+                })
+                .unwrap();
+            }
+            let xml = Docx::open(file.save(&d).unwrap()).unwrap().xml;
+            assert!(!xml.contains("<w:b/>"), "{xml}");
+            let paragraphs = xml.split("</w:p>").take(5);
+            paragraphs
+                .map(|p| p.contains(r#"<w:b w:val="0"/>"#))
+                .collect()
+        };
+        assert_eq!(explicit(good), [false, true, true, true, true]);
+        assert_eq!(explicit("<broken"), [true; 5]);
     }
 
     #[test]

@@ -198,26 +198,51 @@ const ORDER: [&str; 39] = [
 ];
 
 /// The run properties `source`, which may be empty, with `changes` written into them.
-pub fn run_properties(w: &str, source: &str, changes: CharFormat) -> Result<String, DocxError> {
+/// `inherited` is what the text looks like without them, or `None` when that is not known.
+pub fn run_properties(
+    w: &str,
+    source: &str,
+    changes: CharFormat,
+    inherited: Option<CharFormat>,
+) -> Result<String, DocxError> {
+    if changes == CharFormat::default() {
+        return Ok(source.to_owned());
+    }
+    let old = match source {
+        "" => Vec::new(),
+        _ => xml::parse(source)?.children,
+    };
+    // shortcut: any character style counts as unknown, look it up when its explicit "off" causes trouble
+    let has_style = old.iter().any(|e| e.name.strip_prefix(w) == Some("rStyle"));
+    let inherited = inherited.filter(|_| !has_style);
+    // Some readers take an explicit "off" for "on", so it is left out where nothing turns it on.
+    let is_needed = |on: bool, base: fn(CharFormat) -> Option<bool>| {
+        on || inherited.is_none_or(|f| base(f) == Some(true))
+    };
     let element = |name, value: String| (name, format!("<{w}{name} {w}val=\"{value}\"/>"));
-    let switch = |name, on: Option<bool>| on.map(|on| element(name, u8::from(on).to_string()));
+    let switch = |name, on: Option<bool>, base| {
+        on.map(|on| match is_needed(on, base) {
+            true => element(name, u8::from(on).to_string()),
+            false => (name, String::new()),
+        })
+    };
     let underline = |on| if on { "single" } else { "none" };
     let new: Vec<(&str, String)> = [
-        switch("b", changes.bold),
-        switch("i", changes.italic),
-        switch("strike", changes.strike),
+        switch("b", changes.bold, |f| f.bold),
+        switch("i", changes.italic, |f| f.italic),
+        switch("strike", changes.strike, |f| f.strike),
         changes.color.map(|c| element("color", format!("{c:06X}"))),
         changes.half_points.map(|v| element("sz", v.to_string())),
         changes
             .underline
-            .map(|on| element("u", underline(on).into())),
+            .map(|on| match is_needed(on, |f| f.underline) {
+                true => element("u", underline(on).into()),
+                false => ("u", String::new()),
+            }),
     ]
     .into_iter()
     .flatten()
     .collect();
-    if new.is_empty() {
-        return Ok(source.to_owned());
-    }
     let rank = |name: &str| match name.strip_prefix(w).unwrap_or(name) {
         "rPrChange" => ORDER.len() + 1,
         local => ORDER
@@ -226,14 +251,12 @@ pub fn run_properties(w: &str, source: &str, changes: CharFormat) -> Result<Stri
             .unwrap_or(ORDER.len()),
     };
     let mut all: Vec<(usize, &str)> = Vec::new();
-    if !source.is_empty() {
-        for child in xml::parse(source)?.children {
-            let local = child.name.strip_prefix(w).unwrap_or("");
-            let replaced = new.iter().any(|(name, _)| *name == local)
-                || local == "dstrike" && changes.strike.is_some();
-            if !replaced {
-                all.push((rank(child.name), &source[child.span]));
-            }
+    for child in old {
+        let local = child.name.strip_prefix(w).unwrap_or("");
+        let replaced = new.iter().any(|(name, _)| *name == local)
+            || local == "dstrike" && changes.strike.is_some();
+        if !replaced {
+            all.push((rank(child.name), &source[child.span]));
         }
     }
     all.extend(
@@ -242,5 +265,8 @@ pub fn run_properties(w: &str, source: &str, changes: CharFormat) -> Result<Stri
     );
     all.sort_by_key(|(rank, _)| *rank);
     let children: String = all.into_iter().map(|(_, xml)| xml).collect();
+    if children.is_empty() {
+        return Ok(children);
+    }
     Ok(format!("<{w}rPr>{children}</{w}rPr>"))
 }
