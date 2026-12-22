@@ -54,6 +54,8 @@ actions!(
         Italic,
         Underline,
         Strikethrough,
+        LargerText,
+        SmallerText,
     ]
 );
 
@@ -94,6 +96,9 @@ pub fn run(files: Vec<PathBuf>) {
                 MenuItem::action("Italic", Italic),
                 MenuItem::action("Underline", Underline),
                 MenuItem::action("Strikethrough", Strikethrough),
+                MenuItem::separator(),
+                MenuItem::action("Larger Text", LargerText),
+                MenuItem::action("Smaller Text", SmallerText),
             ]),
         ]);
         cx.on_action({
@@ -167,6 +172,9 @@ fn bind_keys(cx: &mut App) {
         ("secondary-i", Box::new(Italic)),
         ("secondary-u", Box::new(Underline)),
         ("secondary-shift-x", Box::new(Strikethrough)),
+        // Shift is part of the character, so it is not named here.
+        ("secondary->", Box::new(LargerText)),
+        ("secondary-<", Box::new(SmallerText)),
     ];
     if cfg!(target_os = "macos") {
         document.extend::<[(&str, Box<dyn Action>); 4]>([

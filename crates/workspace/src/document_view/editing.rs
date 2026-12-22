@@ -252,20 +252,48 @@ fn storable(text: &str) -> String {
         .collect()
 }
 
-/// The formats of the text in a byte range of the paragraph.
-fn formats_in(document: &Document, p: &Paragraph, range: Range<usize>) -> Vec<CharFormat> {
+/// The formats of the text in a byte range of the paragraph, and the part each one covers.
+fn formats_in(
+    document: &Document,
+    p: &Paragraph,
+    range: Range<usize>,
+) -> Vec<(Range<usize>, CharFormat)> {
     let mut end = 0;
     let mut formats = Vec::new();
     for inline in &p.inlines {
         let start = end;
         end += inline.len();
+        let part = start.max(range.start)..end.min(range.end);
         if let Inline::Text { format, .. } = inline
-            && start.max(range.start) < end.min(range.end)
+            && !part.is_empty()
         {
-            formats.push(document.styles.resolve(p.style.as_deref(), format));
+            let format = document.styles.resolve(p.style.as_deref(), format);
+            formats.push((part, format));
         }
     }
     formats
+}
+
+/// Text size in half points; 10 pt is what the format means when none is given.
+pub(super) fn size_of(format: &CharFormat) -> u32 {
+    format.half_points.unwrap_or(20)
+}
+
+/// The next size on offer, in half points.
+fn next_size(size: u32, larger: bool) -> u32 {
+    const POINTS: [u32; 16] = [8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 36, 48, 72];
+    let mut steps = POINTS.iter().map(|points| points * 2);
+    let next = if larger {
+        steps.find(|step| *step > size)
+    } else {
+        steps.rfind(|step| *step < size && size <= 144)
+    };
+    // Outside the list: by 1 pt below it and by 10 pt above it, within what the format allows.
+    next.unwrap_or(match (larger, size) {
+        (true, _) => (size + 20).min(3276),
+        (false, 145..) => (size - 20).max(144),
+        (false, _) => size.saturating_sub(2).max(2),
+    })
 }
 
 /// Whether all of the formats have a switch turned on.
@@ -748,30 +776,61 @@ impl DocumentView {
 
     /// Sets format values for the selection, or without one for the text typed next.
     pub(super) fn set_format(&mut self, changes: CharFormat, cx: &mut Context<Self>) {
+        self.change_format(|_| changes, cx);
+    }
+
+    /// Makes the text one step larger or smaller. Text of several sizes keeps its differences.
+    pub(super) fn step_size(&mut self, larger: bool, cx: &mut Context<Self>) {
+        let step = |format: CharFormat| CharFormat {
+            half_points: Some(next_size(size_of(&format), larger)),
+            ..CharFormat::default()
+        };
+        self.change_format(step, cx);
+    }
+
+    fn change_format(
+        &mut self,
+        changes: impl Fn(CharFormat) -> CharFormat,
+        cx: &mut Context<Self>,
+    ) {
         self.finish_composition(cx);
         let Some(caret) = self.editing.caret else {
             return;
         };
         if caret.is_empty() {
             let next = self.editing.next_format.unwrap_or_default();
+            let changes = changes(self.format_at(caret).with(next));
             self.editing.next_format = Some(next.with(changes));
             cx.notify();
             return;
         }
-        let ranges = self.selected_paragraphs().filter_map(|(p, range)| {
-            if formats_in(&self.document, p, range.clone()).is_empty() {
-                return None;
-            }
+        let mut edits: Vec<(NodeId, Range<usize>, CharFormat)> = Vec::new();
+        for (p, selected) in self.selected_paragraphs() {
             let text = p.text();
-            let at = count(&text[..range.start]);
-            Some((p.id, at..at + count(&text[range])))
-        });
-        let format = |(node, range)| Op::Format {
+            for (range, format) in formats_in(&self.document, p, selected) {
+                let range = count(&text[..range.start])..count(&text[..range.end]);
+                let changes = changes(format);
+                match edits.last_mut() {
+                    Some((node, last, same))
+                        if *node == p.id && last.end == range.start && *same == changes =>
+                    {
+                        last.end = range.end;
+                    }
+                    _ => edits.push((p.id, range, changes)),
+                }
+            }
+        }
+        let format = |(node, range, changes)| Op::Format {
             node,
             range,
             changes,
         };
-        let ops: Vec<Op> = ranges.map(format).collect();
+        let ops: Vec<Op> = edits
+            .into_iter()
+            // A run can start with an accent that belongs to the character before it.
+            .filter(|(_, range, _)| !range.is_empty())
+            .map(format)
+            .collect();
         if ops.is_empty() {
             return;
         }
@@ -802,6 +861,7 @@ impl DocumentView {
             _ => self
                 .selected_paragraphs()
                 .flat_map(|(p, range)| formats_in(&self.document, p, range))
+                .map(|(_, format)| format)
                 .collect(),
         }
     }
@@ -823,7 +883,7 @@ impl DocumentView {
             let mut typed = p.clone();
             typed.inlines = p.replaced(at..at, "x").ok()?;
             let formats = formats_in(&self.document, &typed, caret.head..caret.head + 1);
-            formats.first().copied()
+            formats.first().map(|(_, format)| *format)
         });
         typed.unwrap_or_default()
     }
@@ -1198,6 +1258,21 @@ mod tests {
         assert_eq!(start, NodeId(1));
         let texts: Vec<_> = document.paragraphs().iter().map(|p| p.text()).collect();
         assert_eq!(texts, ["a", "", "", "j"]);
+    }
+
+    #[test]
+    fn sizes_step_through_the_list_and_past_its_ends() {
+        let steps = |larger, sizes: &[u32]| -> Vec<u32> {
+            sizes.iter().map(|s| next_size(*s, larger)).collect()
+        };
+        assert_eq!(
+            steps(true, &[2, 20, 23, 144, 3270]),
+            [16, 22, 24, 164, 3276]
+        );
+        assert_eq!(
+            steps(false, &[2, 16, 22, 23, 144, 150, 164]),
+            [2, 14, 20, 22, 96, 144, 144]
+        );
     }
 
     #[test]

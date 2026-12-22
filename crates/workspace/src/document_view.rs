@@ -5,7 +5,7 @@ mod run_text;
 
 use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
-use editing::{Editing, Motion, Offsets, all_on};
+use editing::{Editing, Motion, Offsets, all_on, size_of};
 use engine::{ChangeStatus, CommitError, Origin, Store};
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FocusHandle, FontStyle, FontWeight, HighlightStyle,
@@ -20,9 +20,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     Backspace, Bold, CopyText, Cut, Delete, Down, FocusNext, FocusPrevious, InsertTab, Italic,
-    Left, LineBreak, LineEnd, LineStart, NewParagraph, Paste, Redo, Right, SaveCopy, SelectAll,
-    SelectDown, SelectLeft, SelectLineEnd, SelectLineStart, SelectRight, SelectUp, SharedSession,
-    Strikethrough, Underline, Undo, Up, lock,
+    LargerText, Left, LineBreak, LineEnd, LineStart, NewParagraph, Paste, Redo, Right, SaveCopy,
+    SelectAll, SelectDown, SelectLeft, SelectLineEnd, SelectLineStart, SelectRight, SelectUp,
+    SharedSession, SmallerText, Strikethrough, Underline, Undo, Up, lock,
 };
 
 const SURFACE: u32 = 0xffffff;
@@ -427,6 +427,8 @@ impl DocumentView {
         .on_action(cx.listener(|this, _: &InsertTab, _, cx| this.insert("\t", cx)))
         .on_action(cx.listener(|this, _: &LineBreak, _, cx| this.insert("\n", cx)))
         .on_action(cx.listener(|this, _: &NewParagraph, _, cx| this.new_paragraph(cx)))
+        .on_action(cx.listener(|this, _: &LargerText, _, cx| this.step_size(true, cx)))
+        .on_action(cx.listener(|this, _: &SmallerText, _, cx| this.step_size(false, cx)))
         .on_action(cx.listener(|this, _: &Bold, _, cx| this.toggle_format(|f| &mut f.bold, cx)))
         .on_action(
             cx.listener(|this, _: &Strikethrough, _, cx| this.toggle_format(|f| &mut f.strike, cx)),
@@ -440,13 +442,12 @@ impl DocumentView {
     // shortcut: covers a line at the top of a scrolled page, place it next to the selection when that gets in the way
     fn format_bar(&self, cx: &Context<Self>) -> Option<Div> {
         let formats = self.bar_formats()?;
-        let item = |id: &'static str, name: &'static str, label: Div, on, changes: CharFormat| {
+        let tool = |id: &'static str, name: &'static str, label: Div| {
             div()
                 .id(id)
                 .debug_selector(|| id.into())
                 .role(Role::Button)
                 .aria_label(name)
-                .aria_toggled(if on { Toggled::True } else { Toggled::False })
                 .tab_index(0)
                 .w(px(28.))
                 .h(px(24.))
@@ -455,17 +456,36 @@ impl DocumentView {
                 .justify_center()
                 .rounded(px(6.))
                 .border_1()
-                .border_color(rgb(if on { ACCENT_SOFT } else { SURFACE }))
+                .border_color(rgb(SURFACE))
                 .focus_visible(|s| s.border_color(rgb(ACCENT)))
-                .bg(rgb(if on { ACCENT_SOFT } else { SURFACE }))
-                .text_color(rgb(if on { ACCENT } else { TEXT }))
                 .cursor_pointer()
                 .child(label)
+        };
+        let item = |id, name, label, on, changes: CharFormat| {
+            tool(id, name, label)
+                .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                .when(on, |s| {
+                    s.border_color(rgb(ACCENT_SOFT))
+                        .bg(rgb(ACCENT_SOFT))
+                        .text_color(rgb(ACCENT))
+                })
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.set_format(changes, cx);
                     // Typing goes on in the document.
                     window.focus(&this.focus, cx);
                 }))
+        };
+        let resize = |id, name, label, larger| {
+            tool(id, name, label).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.step_size(larger, cx);
+                window.focus(&this.focus, cx);
+            }))
+        };
+        let size = size_of(formats.first()?);
+        let size = if formats.iter().all(|f| size_of(f) == size) {
+            format!("{}", size as f32 / 2.)
+        } else {
+            "–".into()
         };
         type Field = fn(&mut CharFormat) -> &mut Option<bool>;
         let switch = |id, name, label, field: Field| {
@@ -495,6 +515,20 @@ impl DocumentView {
             .border_1()
             .border_color(rgb(LINE))
             .shadow_md()
+            .child(resize(
+                "size-smaller",
+                "Smaller text",
+                div().text_size(px(11.)).child("A"),
+                false,
+            ))
+            .child(div().min_w(px(24.)).flex().justify_center().child(size))
+            .child(resize(
+                "size-larger",
+                "Larger text",
+                div().text_size(px(16.)).child("A"),
+                true,
+            ))
+            .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(rgb(LINE)))
             .child(switch(
                 "format-bold",
                 "Bold",
@@ -1174,5 +1208,27 @@ mod tests {
         assert_eq!(shown(cx), (true, vec![None; 2]));
         click(cx, "format-strike");
         assert_eq!(shown(cx), (false, vec![None; 2]));
+
+        // Each size takes its own step, in one undo step.
+        let sizes = |cx: &mut VisualTestContext| -> Vec<u32> {
+            view.read_with(cx, |view, _| {
+                view.bar_formats().unwrap().iter().map(size_of).collect()
+            })
+        };
+        cx.simulate_keystrokes("right shift-left");
+        click(cx, "size-larger");
+        cx.simulate_keystrokes("secondary->");
+        assert_eq!(sizes(cx), [24]);
+        cx.simulate_keystrokes("secondary-a");
+        assert_eq!(sizes(cx), [20, 24]);
+        cx.simulate_keystrokes("secondary->");
+        assert_eq!(sizes(cx), [22, 28]);
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(sizes(cx), [20, 24]);
+        click(cx, "size-smaller");
+        assert_eq!(sizes(cx), [18, 22]);
+        // At the caret the steps add up for the text typed next.
+        cx.simulate_keystrokes("right secondary-> secondary-> z shift-left");
+        assert_eq!((texts(), sizes(cx)), (vec!["xyz".into()], vec![28]));
     }
 }
