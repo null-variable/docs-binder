@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use model::{Align, CharFormat, ParagraphFormat, Styles};
+use model::{Align, CharFormat, LineSpacing, ParagraphFormat, Styles};
 
 use crate::{
     DocxError, split,
@@ -149,7 +149,6 @@ fn chain<'a>(styles: &'a BTreeMap<String, Style>, id: &'a str) -> Vec<&'a Style>
     chain
 }
 
-// shortcut: first-line indents, line spacing and justified text are not shown, read them with the page layout
 pub fn paragraph_format(
     xml: &str,
     w: &str,
@@ -171,16 +170,33 @@ pub fn paragraph_format(
         let value = value.and_then(|v| v.parse::<i32>().ok());
         value.map(|v| v.clamp(0, 31680) as u32)
     };
+    // shortcut: list numbers are not shown, so their first line does not hang out, drop this when they are
+    let is_list = properties.child(&format!("{w}numPr")).is_some();
+    let hanging = twips(value("ind", &["hanging"])?);
+    let first_line = match hanging {
+        Some(_) if is_list => Some(0),
+        Some(v) => Some(-(v as i32)),
+        None => twips(value("ind", &["firstLine"])?).map(|v| v as i32),
+    };
+    let rule = value("spacing", &["lineRule"])?;
+    let line = twips(value("spacing", &["line"])?).filter(|v| *v > 0);
     Ok(ParagraphFormat {
         align: value("jc", &["val"])?.map(|v| match v.as_str() {
             "center" => Align::Center,
             "right" | "end" => Align::Right,
+            "both" | "distribute" => Align::Justify,
             _ => Align::Left,
         }),
         space_before: twips(value("spacing", &["before"])?),
         space_after: twips(value("spacing", &["after"])?),
         indent_left: twips(value("ind", &["left", "start"])?),
         indent_right: twips(value("ind", &["right", "end"])?),
+        first_line,
+        line_spacing: line.map(|v| match rule.as_deref() {
+            Some("exact") => LineSpacing::Exactly(v),
+            Some("atLeast") => LineSpacing::AtLeast(v),
+            _ => LineSpacing::Multiple(v),
+        }),
     })
 }
 
@@ -203,6 +219,7 @@ pub fn aligned(w: &str, source: &str, align: Align) -> Result<String, DocxError>
         Align::Left => "left",
         Align::Center => "center",
         Align::Right => "right",
+        Align::Justify => "both",
     };
     let new = format!("<{w}jc {w}val=\"{value}\"/>");
     let old = match source {

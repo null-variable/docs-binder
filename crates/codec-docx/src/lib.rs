@@ -543,12 +543,12 @@ mod tests {
     fn resolves_paragraph_layout() {
         let styles = r#"<w:styles>
             <w:docDefaults><w:pPrDefault><w:pPr><w:spacing w:after="160"/></w:pPr></w:pPrDefault></w:docDefaults>
-            <w:style w:type="paragraph" w:styleId="Title"><w:pPr><w:jc w:val="center"/><w:spacing w:before="240"/></w:pPr></w:style>
+            <w:style w:type="paragraph" w:styleId="Title"><w:pPr><w:jc w:val="center"/><w:spacing w:before="240" w:line="360"/><w:ind w:firstLine="200"/></w:pPr></w:style>
             <w:style w:type="paragraph" w:styleId="Sub"><w:basedOn w:val="Title"/><w:pPr><w:ind w:start="720" w:right="-5"/></w:pPr></w:style>
         </w:styles>"#;
         let document = r#"<w:document><w:body><w:p/>
             <w:p><w:pPr><w:pStyle w:val="Sub"/></w:pPr></w:p>
-            <w:p><w:pPr><w:pStyle w:val="Sub"/><w:spacing w:after="0"/><w:ind w:left="x"/><w:jc w:val="both"/></w:pPr></w:p>
+            <w:p><w:pPr><w:pStyle w:val="Sub"/><w:spacing w:after="0" w:line="300" w:lineRule="exact"/><w:ind w:left="x" w:hanging="100"/><w:jc w:val="both"/></w:pPr></w:p>
         </w:body></w:document>"#;
         let file = Docx::open(zipped(&[
             ("_rels/.rels", RELS),
@@ -571,11 +571,15 @@ mod tests {
             space_before: Some(240),
             indent_left: Some(720),
             indent_right: Some(0),
+            first_line: Some(200),
+            line_spacing: Some(model::LineSpacing::Multiple(360)),
             ..plain
         };
         let own = ParagraphFormat {
-            align: Some(model::Align::Left),
+            align: Some(model::Align::Justify),
             space_after: Some(0),
+            first_line: Some(-100),
+            line_spacing: Some(model::LineSpacing::Exactly(300)),
             ..sub
         };
         assert_eq!(layouts, [plain, sub, own]);

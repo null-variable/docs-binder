@@ -61,6 +61,7 @@ actions!(
         AlignLeft,
         AlignCenter,
         AlignRight,
+        AlignJustify,
     ]
 );
 
@@ -117,6 +118,7 @@ pub fn run(files: Vec<PathBuf>) {
                 MenuItem::action("Align Left", AlignLeft),
                 MenuItem::action("Align Center", AlignCenter),
                 MenuItem::action("Align Right", AlignRight),
+                MenuItem::action("Justify", AlignJustify),
             ]),
         ]);
         cx.on_action({
@@ -209,6 +211,7 @@ fn bind_keys(cx: &mut App) {
         ("secondary-l", Box::new(AlignLeft)),
         ("secondary-e", Box::new(AlignCenter)),
         ("secondary-r", Box::new(AlignRight)),
+        ("secondary-j", Box::new(AlignJustify)),
     ];
     if cfg!(target_os = "macos") {
         document.extend::<[(&str, Box<dyn Action>); 4]>([
