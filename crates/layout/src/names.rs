@@ -107,3 +107,16 @@ pub fn scripts(text: &str) -> Vec<(Range<usize>, bool)> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_fonts_have_localized_and_similar_names() {
+        let has = |name, east_asian, other| candidates(name, east_asian).any(|n| n == other);
+        assert_eq!(candidates("바탕", true).next(), Some("바탕"));
+        assert!(has("바탕", true, "Batang") && has("바탕", true, "AppleMyungjo"));
+        assert!(!has("Arial", false, "AppleMyungjo"));
+    }
+}
