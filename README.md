@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" alt="docs-binder" width="160"></p>
+
 # docs-binder
 
 A fast, cross-platform document app built with [GPUI](https://www.gpui.rs) in Rust. Read and edit docx, hwp, hwpx, xlsx, pptx, pdf, md and more in one light app, and let your AI work on them through MCP.
