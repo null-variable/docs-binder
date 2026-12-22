@@ -1,0 +1,22 @@
+[package]
+name = "mcp-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+commands = { path = "../commands" }
+dirs = "6.0.0"
+engine = { path = "../engine" }
+rmcp = { version = "3.16.0", default-features = false, features = ["server", "transport-io"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["io-std", "io-util", "net", "rt"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

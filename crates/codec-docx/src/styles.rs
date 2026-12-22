@@ -1,0 +1,640 @@
+//! Formatting from `styles.xml`, paragraph and run properties, for display.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+use model::{Align, CharFormat, LineSpacing, ParagraphFormat, Styles};
+use quick_xml::escape::escape;
+
+use crate::{
+    DocxError, split,
+    xml::{self, Element},
+};
+
+/// Formats of the style sheet with inheritance resolved.
+#[derive(Default)]
+pub struct StyleSheet {
+    pub styles: Styles,
+    pub characters: BTreeMap<String, CharFormat>,
+    pub theme: Theme,
+}
+
+/// The fonts that `rFonts` can name through the theme.
+#[derive(Clone, Default)]
+pub struct Theme {
+    major: ThemeFonts,
+    minor: ThemeFonts,
+}
+
+#[derive(Clone, Default)]
+struct ThemeFonts {
+    latin: Option<Arc<str>>,
+    east_asian: Option<Arc<str>>,
+}
+
+impl Theme {
+    pub fn read(xml: &str) -> Result<Self, DocxError> {
+        let root = xml::parse(xml)?;
+        let a = split(root.name).0;
+        let name = |local: &str| format!("{a}{local}");
+        let scheme = root
+            .child(&name("themeElements"))
+            .and_then(|e| e.child(&name("fontScheme")));
+        let fonts = |kind: &str| -> Result<ThemeFonts, DocxError> {
+            let Some(fonts) = scheme.and_then(|e| e.child(&name(kind))) else {
+                return Ok(ThemeFonts::default());
+            };
+            let typeface = |e: Option<&Element>| -> Result<Option<Arc<str>>, DocxError> {
+                let value = e.map(|e| e.attr(xml, "typeface")).transpose()?.flatten();
+                Ok(value.filter(|v| !v.is_empty()).map(Arc::from))
+            };
+            // shortcut: an open East Asian font is taken to be Korean, read `themeFontLang` when Chinese or Japanese documents are supported
+            let mut korean = None;
+            for e in fonts.children.iter().filter(|e| e.name == name("font")) {
+                if e.attr(xml, "script")?.as_deref() == Some("Hang") {
+                    korean = typeface(Some(e))?;
+                }
+            }
+            Ok(ThemeFonts {
+                latin: typeface(fonts.child(&name("latin")))?,
+                east_asian: typeface(fonts.child(&name("ea")))?.or(korean),
+            })
+        };
+        Ok(Self {
+            major: fonts("majorFont")?,
+            minor: fonts("minorFont")?,
+        })
+    }
+
+    fn font(&self, name: &str) -> Option<Arc<str>> {
+        let (fonts, script) = match name.strip_prefix("major") {
+            Some(script) => (&self.major, script),
+            None => (&self.minor, name.strip_prefix("minor")?),
+        };
+        match script {
+            "Ascii" | "HAnsi" => fonts.latin.clone(),
+            "EastAsia" => fonts.east_asian.clone(),
+            _ => None,
+        }
+    }
+}
+
+struct Style {
+    based_on: Option<String>,
+    format: CharFormat,
+    layout: ParagraphFormat,
+}
+
+impl StyleSheet {
+    pub fn read(xml: &str, theme: Theme) -> Result<Self, DocxError> {
+        let root = xml::parse(xml)?;
+        let w = split(root.name).0;
+        let name = |local: &str| format!("{w}{local}");
+        let defaults = root
+            .child(&name("docDefaults"))
+            .and_then(|e| e.child(&name("rPrDefault")))
+            .and_then(|e| e.child(&name("rPr")))
+            .map(|e| char_format(xml, w, e, &theme))
+            .transpose()?
+            .unwrap_or_default();
+        let default_layout = root
+            .child(&name("docDefaults"))
+            .and_then(|e| e.child(&name("pPrDefault")))
+            .and_then(|e| e.child(&name("pPr")))
+            .map(|e| paragraph_format(xml, w, e))
+            .transpose()?
+            .unwrap_or_default();
+
+        let mut paragraphs = BTreeMap::new();
+        let mut characters = BTreeMap::new();
+        let mut default_id = None;
+        for element in root.children.iter().filter(|e| e.name == name("style")) {
+            let Some(id) = element.attr(xml, &name("styleId"))? else {
+                continue;
+            };
+            let styles = match element.attr(xml, &name("type"))?.as_deref() {
+                Some("character") => &mut characters,
+                None | Some("paragraph") => {
+                    if is_on(
+                        element
+                            .attr(xml, &name("default"))?
+                            .as_deref()
+                            .unwrap_or("0"),
+                    ) {
+                        default_id = Some(id.clone());
+                    }
+                    &mut paragraphs
+                }
+                // shortcut: table styles are not read, resolve them when tables show their design
+                _ => continue,
+            };
+            let based_on = match element.child(&name("basedOn")) {
+                Some(e) => e.attr(xml, &name("val"))?,
+                None => None,
+            };
+            let format = match element.child(&name("rPr")) {
+                Some(e) => char_format(xml, w, e, &theme)?,
+                None => CharFormat::default(),
+            };
+            let layout = match element.child(&name("pPr")) {
+                Some(e) => paragraph_format(xml, w, e)?,
+                None => ParagraphFormat::default(),
+            };
+            let style = Style {
+                based_on,
+                format,
+                layout,
+            };
+            styles.insert(id, style);
+        }
+        let layouts: BTreeMap<_, _> = paragraphs
+            .keys()
+            .map(|id| {
+                let chain = chain(&paragraphs, id).into_iter().map(|s| s.layout);
+                (
+                    id.clone(),
+                    chain.fold(default_layout, ParagraphFormat::with),
+                )
+            })
+            .collect();
+        let resolved = |styles: &BTreeMap<String, Style>, base: CharFormat| {
+            let formats = styles.keys().map(|id| {
+                let chain = chain(styles, id).into_iter().map(|s| s.format.clone());
+                (id.clone(), chain.fold(base.clone(), CharFormat::with))
+            });
+            formats.collect::<BTreeMap<_, _>>()
+        };
+        let paragraphs = resolved(&paragraphs, defaults.clone());
+        Ok(Self {
+            styles: Styles {
+                default_layout: default_id
+                    .as_ref()
+                    .and_then(|id| layouts.get(id).copied())
+                    .unwrap_or(default_layout),
+                layouts,
+                own_layouts: BTreeMap::new(),
+                default: default_id
+                    .and_then(|id| paragraphs.get(&id).cloned())
+                    .unwrap_or(defaults),
+                paragraphs,
+                runs: BTreeMap::new(),
+            },
+            characters: resolved(&characters, CharFormat::default()),
+            theme,
+        })
+    }
+
+    /// The format of a run: its character style and what it sets itself.
+    // shortcut: bold in both a paragraph and a character style stays bold where Word turns it off, combine them when a document shows it
+    pub fn run(&self, xml: &str, w: &str, properties: &Element) -> Result<CharFormat, DocxError> {
+        let style = match properties.child(&format!("{w}rStyle")) {
+            Some(e) => e.attr(xml, &format!("{w}val"))?,
+            None => None,
+        };
+        let style = style.and_then(|id| self.characters.get(&id).cloned());
+        Ok(style
+            .unwrap_or_default()
+            .with(char_format(xml, w, properties, &self.theme)?))
+    }
+}
+
+/// The style and those it is based on, the most general first.
+fn chain<'a>(styles: &'a BTreeMap<String, Style>, id: &'a str) -> Vec<&'a Style> {
+    let mut chain = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut next = Some(id);
+    // A broken file can have styles that are based on each other.
+    while let Some(id) = next.filter(|id| seen.insert(*id)) {
+        let Some(style) = styles.get(id) else { break };
+        chain.push(style);
+        next = style.based_on.as_deref();
+    }
+    chain.reverse();
+    chain
+}
+
+pub fn paragraph_format(
+    xml: &str,
+    w: &str,
+    properties: &Element,
+) -> Result<ParagraphFormat, DocxError> {
+    let value = |element: &str, names: &[&str]| -> Result<Option<String>, DocxError> {
+        let Some(e) = properties.child(&format!("{w}{element}")) else {
+            return Ok(None);
+        };
+        for name in names {
+            if let Some(value) = e.attr(xml, &format!("{w}{name}"))? {
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
+    };
+    // At most the 22 inches Word allows. Text is not moved out into the margin.
+    let twips = |value: Option<String>| {
+        let value = value.and_then(|v| v.parse::<i32>().ok());
+        value.map(|v| v.clamp(0, 31680) as u32)
+    };
+    // shortcut: list numbers are not shown, so their first line does not hang out, drop this when they are
+    let is_list = properties.child(&format!("{w}numPr")).is_some();
+    let hanging = twips(value("ind", &["hanging"])?);
+    let first_line = match hanging {
+        Some(_) if is_list => Some(0),
+        Some(v) => Some(-(v as i32)),
+        None => twips(value("ind", &["firstLine"])?).map(|v| v as i32),
+    };
+    let rule = value("spacing", &["lineRule"])?;
+    let line = twips(value("spacing", &["line"])?).filter(|v| *v > 0);
+    Ok(ParagraphFormat {
+        align: value("jc", &["val"])?.map(|v| match v.as_str() {
+            "center" => Align::Center,
+            "right" | "end" => Align::Right,
+            "both" | "distribute" => Align::Justify,
+            _ => Align::Left,
+        }),
+        space_before: twips(value("spacing", &["before"])?),
+        space_after: twips(value("spacing", &["after"])?),
+        indent_left: twips(value("ind", &["left", "start"])?),
+        indent_right: twips(value("ind", &["right", "end"])?),
+        first_line,
+        line_spacing: line.map(|v| match rule.as_deref() {
+            Some("exact") => LineSpacing::Exactly(v),
+            Some("atLeast") => LineSpacing::AtLeast(v),
+            _ => LineSpacing::Multiple(v),
+        }),
+    })
+}
+
+/// The paragraph properties `source`, which may be empty, with `changes` written into them.
+// shortcut: left and right are swapped in right-to-left paragraphs, read `bidi` when those are laid out
+// shortcut: indents a style gives in characters (`leftChars`) still win in Word, read them when that shows up
+pub fn paragraph_properties(
+    w: &str,
+    source: &str,
+    changes: ParagraphFormat,
+) -> Result<String, DocxError> {
+    let mut spacing = Attributes::default();
+    let mut indent = Attributes::default();
+    let mut align = Attributes::default();
+    if let Some(v) = changes.space_before {
+        spacing.drop(&["before", "beforeLines", "beforeAutospacing"]);
+        spacing.set("before", v);
+    }
+    if let Some(v) = changes.space_after {
+        spacing.drop(&["after", "afterLines", "afterAutospacing"]);
+        spacing.set("after", v);
+    }
+    if let Some(v) = changes.line_spacing {
+        let (line, rule) = match v {
+            LineSpacing::Multiple(v) => (v, "auto"),
+            LineSpacing::AtLeast(v) => (v, "atLeast"),
+            LineSpacing::Exactly(v) => (v, "exact"),
+        };
+        spacing.drop(&["line", "lineRule"]);
+        spacing.set("line", line);
+        spacing.set("lineRule", rule);
+    }
+    if let Some(v) = changes.indent_left {
+        indent.drop(&["left", "start", "leftChars", "startChars"]);
+        indent.set("left", v);
+    }
+    if let Some(v) = changes.indent_right {
+        indent.drop(&["right", "end", "rightChars", "endChars"]);
+        indent.set("right", v);
+    }
+    if let Some(v) = changes.first_line {
+        indent.drop(&["firstLine", "hanging", "firstLineChars", "hangingChars"]);
+        let name = if v < 0 { "hanging" } else { "firstLine" };
+        indent.set(name, v.unsigned_abs());
+    }
+    if let Some(v) = changes.align {
+        let value = match v {
+            Align::Left => "left",
+            Align::Center => "center",
+            Align::Right => "right",
+            Align::Justify => "both",
+        };
+        align.drop(&["val"]);
+        align.set("val", value);
+    }
+    let mut out = source.to_owned();
+    for (name, attributes) in [("spacing", spacing), ("ind", indent), ("jc", align)] {
+        if !attributes.new.is_empty() {
+            out = with_attributes(w, &out, name, &attributes)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Changes to the attributes of one element.
+#[derive(Default)]
+struct Attributes {
+    dropped: Vec<&'static str>,
+    new: Vec<(&'static str, String)>,
+}
+
+impl Attributes {
+    fn drop(&mut self, names: &[&'static str]) {
+        self.dropped.extend(names);
+    }
+
+    fn set(&mut self, name: &'static str, value: impl ToString) {
+        self.new.push((name, value.to_string()));
+    }
+}
+
+/// The paragraph properties `source` with changed attributes in the child `name`, which is added
+/// when it is missing.
+fn with_attributes(
+    w: &str,
+    source: &str,
+    name: &str,
+    changes: &Attributes,
+) -> Result<String, DocxError> {
+    // The end of the order the schema requires.
+    const ORDER: [&str; 15] = [
+        "spacing",
+        "ind",
+        "contextualSpacing",
+        "mirrorIndents",
+        "suppressOverlap",
+        "jc",
+        "textDirection",
+        "textAlignment",
+        "textboxTightWrap",
+        "outlineLvl",
+        "divId",
+        "cnfStyle",
+        "rPr",
+        "sectPr",
+        "pPrChange",
+    ];
+    let old = match source {
+        "" => None,
+        _ => Some(xml::parse(source)?).filter(|e| !e.children.is_empty()),
+    };
+    let element = old.as_ref().and_then(|e| e.child(&format!("{w}{name}")));
+    let new = changed_element(w, source, name, element, changes);
+    let Some(old) = &old else {
+        return Ok(format!("<{w}pPr>{new}</{w}pPr>"));
+    };
+    let place = match element {
+        Some(element) => element.span.clone(),
+        None => {
+            let after = ORDER.iter().skip_while(|n| **n != name).skip(1);
+            let after: Vec<&str> = after.copied().collect();
+            let is_after =
+                |e: &&Element| e.name.strip_prefix(w).is_some_and(|n| after.contains(&n));
+            let next = old.children.iter().find(is_after);
+            let at = next.map_or(old.content.end, |e| e.span.start);
+            at..at
+        }
+    };
+    let mut out = source.to_owned();
+    out.replace_range(place, &new);
+    Ok(out)
+}
+
+/// The empty element `name` with the attributes of `element` in `source` and the changes to them.
+fn changed_element(
+    w: &str,
+    source: &str,
+    name: &str,
+    element: Option<&Element>,
+    changes: &Attributes,
+) -> String {
+    let mut new = format!("<{w}{name}");
+    if let Some(element) = element {
+        let tag = &source[element.span.start + 1 + element.name.len()..element.content.start];
+        for (key, attribute) in raw_attributes(tag) {
+            let local = key.strip_prefix(w).unwrap_or("");
+            if !changes.dropped.contains(&local) {
+                new.push(' ');
+                new.push_str(attribute);
+            }
+        }
+    }
+    for (key, value) in &changes.new {
+        new.push_str(&format!(" {w}{key}=\"{value}\""));
+    }
+    new.push_str("/>");
+    new
+}
+
+/// Names of the attributes in a well-formed tag, each with the attribute as written.
+fn raw_attributes(mut tag: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    loop {
+        tag = tag.trim_start();
+        let Some(equals) = tag.find('=') else { break };
+        let Some(open) = tag.find(['"', '\'']) else {
+            break;
+        };
+        let quote = &tag[open..=open];
+        let Some(length) = tag[open + 1..].find(quote) else {
+            break;
+        };
+        let end = open + 1 + length + 1;
+        out.push((tag[..equals].trim_end(), &tag[..end]));
+        tag = &tag[end..];
+    }
+    out
+}
+
+fn is_on(value: &str) -> bool {
+    !matches!(value, "0" | "false" | "off" | "none")
+}
+
+fn char_format(
+    xml: &str,
+    w: &str,
+    properties: &Element,
+    theme: &Theme,
+) -> Result<CharFormat, DocxError> {
+    let mut format = CharFormat::default();
+    if let Some(e) = properties.child(&format!("{w}rFonts")) {
+        // In one element the theme wins over a name.
+        let font = |name: &str| -> Result<Option<Arc<str>>, DocxError> {
+            let themed = e.attr(xml, &format!("{w}{name}Theme"))?;
+            if let Some(font) = themed.and_then(|name| theme.font(&name)) {
+                return Ok(Some(font));
+            }
+            let named = e.attr(xml, &format!("{w}{name}"))?;
+            Ok(named.filter(|v| !v.is_empty()).map(Arc::from))
+        };
+        format.latin_font = match font("ascii")? {
+            Some(font) => Some(font),
+            None => font("hAnsi")?,
+        };
+        format.east_asian_font = font("eastAsia")?;
+    }
+    for e in &properties.children {
+        let Some(local) = e.name.strip_prefix(w) else {
+            continue;
+        };
+        if !matches!(
+            local,
+            "b" | "i" | "u" | "strike" | "dstrike" | "color" | "sz"
+        ) {
+            continue;
+        }
+        let value = e.attr(xml, &format!("{w}val"))?;
+        let on = is_on(value.as_deref().unwrap_or("1"));
+        match local {
+            "b" => format.bold = Some(on),
+            "i" => format.italic = Some(on),
+            "u" => format.underline = Some(on),
+            "strike" | "dstrike" => format.strike = Some(on || format.strike == Some(true)),
+            "color" => {
+                format.color = value.and_then(|v| match v.as_str() {
+                    "auto" => Some(0),
+                    hex if hex.len() == 6 => u32::from_str_radix(hex, 16).ok(),
+                    _ => None,
+                });
+            }
+            // The range Word allows.
+            _ => {
+                format.half_points = value
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .map(|v| v.clamp(2, 3276));
+            }
+        }
+    }
+    Ok(format)
+}
+
+/// Children of run properties in the order the schema requires.
+const ORDER: [&str; 39] = [
+    "rStyle",
+    "rFonts",
+    "b",
+    "bCs",
+    "i",
+    "iCs",
+    "caps",
+    "smallCaps",
+    "strike",
+    "dstrike",
+    "outline",
+    "shadow",
+    "emboss",
+    "imprint",
+    "noProof",
+    "snapToGrid",
+    "vanish",
+    "webHidden",
+    "color",
+    "spacing",
+    "w",
+    "kern",
+    "position",
+    "sz",
+    "szCs",
+    "highlight",
+    "u",
+    "effect",
+    "bdr",
+    "shd",
+    "fitText",
+    "vertAlign",
+    "rtl",
+    "cs",
+    "em",
+    "lang",
+    "eastAsianLayout",
+    "specVanish",
+    "oMath",
+];
+
+/// The run properties `source`, which may be empty, with `changes` written into them.
+/// `inherited` is what the text looks like without them, or `None` when that is not known.
+pub fn run_properties(
+    w: &str,
+    source: &str,
+    changes: &CharFormat,
+    inherited: Option<&CharFormat>,
+) -> Result<String, DocxError> {
+    if *changes == CharFormat::default() {
+        return Ok(source.to_owned());
+    }
+    let old = match source {
+        "" => Vec::new(),
+        _ => xml::parse(source)?.children,
+    };
+    // shortcut: any character style counts as unknown, look it up when its explicit "off" causes trouble
+    let has_style = old.iter().any(|e| e.name.strip_prefix(w) == Some("rStyle"));
+    let inherited = inherited.filter(|_| !has_style);
+    // Some readers take an explicit "off" for "on", so it is left out where nothing turns it on.
+    let is_needed = |on: bool, base: fn(&CharFormat) -> Option<bool>| {
+        on || inherited.is_none_or(|f| base(f) == Some(true))
+    };
+    let element = |name, value: String| (name, format!("<{w}{name} {w}val=\"{value}\"/>"));
+    let switch = |name, on: Option<bool>, base: fn(&CharFormat) -> Option<bool>| {
+        on.map(|on| match is_needed(on, base) {
+            true => element(name, u8::from(on).to_string()),
+            false => (name, String::new()),
+        })
+    };
+    let underline = |on| if on { "single" } else { "none" };
+    let mut fonts = Attributes::default();
+    if let Some(font) = &changes.latin_font {
+        fonts.drop(&["ascii", "asciiTheme", "hAnsi", "hAnsiTheme"]);
+        fonts.set("ascii", escape(&**font));
+        fonts.set("hAnsi", escape(&**font));
+    }
+    if let Some(font) = &changes.east_asian_font {
+        fonts.drop(&["eastAsia", "eastAsiaTheme"]);
+        fonts.set("eastAsia", escape(&**font));
+    }
+    let fonts = (!fonts.new.is_empty()).then(|| {
+        let element = old
+            .iter()
+            .find(|e| e.name.strip_prefix(w) == Some("rFonts"));
+        let new = changed_element(w, source, "rFonts", element, &fonts);
+        ("rFonts", new)
+    });
+    let new: Vec<(&str, String)> = [
+        fonts,
+        switch("b", changes.bold, |f| f.bold),
+        switch("i", changes.italic, |f| f.italic),
+        switch("strike", changes.strike, |f| f.strike),
+        changes.color.map(|c| element("color", format!("{c:06X}"))),
+        changes.half_points.map(|v| element("sz", v.to_string())),
+        changes
+            .underline
+            .map(|on| match is_needed(on, |f| f.underline) {
+                true => element("u", underline(on).into()),
+                false => ("u", String::new()),
+            }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let rank = |name: &str| match name.strip_prefix(w).unwrap_or(name) {
+        "rPrChange" => ORDER.len() + 1,
+        local => ORDER
+            .iter()
+            .position(|o| *o == local)
+            .unwrap_or(ORDER.len()),
+    };
+    let mut all: Vec<(usize, &str)> = Vec::new();
+    for child in old {
+        let local = child.name.strip_prefix(w).unwrap_or("");
+        let replaced = new.iter().any(|(name, _)| *name == local)
+            || local == "dstrike" && changes.strike.is_some();
+        if !replaced {
+            all.push((rank(child.name), &source[child.span]));
+        }
+    }
+    all.extend(
+        new.iter()
+            .map(|(name, xml)| (rank(&format!("{w}{name}")), xml.as_str())),
+    );
+    all.sort_by_key(|(rank, _)| *rank);
+    let children: String = all.into_iter().map(|(_, xml)| xml).collect();
+    if children.is_empty() {
+        return Ok(children);
+    }
+    Ok(format!("<{w}rPr>{children}</{w}rPr>"))
+}
