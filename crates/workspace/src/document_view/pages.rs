@@ -105,7 +105,7 @@ impl Pages {
                         let at = origin + point(pixels(*x), pixels(*y));
                         Some((i, *node, at, line))
                     }
-                    Item::Rule { .. } => None,
+                    _ => None,
                 })
             })
     }

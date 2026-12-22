@@ -83,6 +83,7 @@ impl CpuRasterizer {
             pixmap: Pixmap::new(size.0, size.1).expect("the area has a valid size"),
             origin,
             scale: dpi / INCH,
+            clip: (0, 0, size.0 as i32, size.1 as i32),
         };
         target.pixmap.fill(Color::WHITE);
         let rows = origin.1 as f32..origin.1 as f32 + size.1 as f32;
@@ -93,7 +94,24 @@ impl CpuRasterizer {
                     y,
                     width,
                     height,
-                } => target.rect(*x..x + width, *y..y + height, 0),
+                    color,
+                } => target.rect(*x..x + width, *y..y + height, *color),
+                Item::Box {
+                    x,
+                    y,
+                    width,
+                    height,
+                    lines,
+                } => {
+                    let whole = target.clip;
+                    target.clip = target.pixels(*x..x + width, *y..y + height);
+                    for (dx, dy, line) in lines {
+                        for run in &line.runs {
+                            self.run(&mut target, fonts, run, x + dx, y + dy + line.baseline);
+                        }
+                    }
+                    target.clip = whole;
+                }
                 Item::Line { x, y, line, .. } => {
                     // Glyphs may reach out of their line, by less than its height or their size.
                     let tallest = line.runs.iter().map(|r| r.size).max().unwrap_or(0);
@@ -192,19 +210,37 @@ struct Target {
     origin: (i32, i32),
     /// Pixels per layout unit.
     scale: f32,
+    /// Left, top, right and bottom of what may be drawn on, in pixels of the pixmap.
+    clip: (i32, i32, i32, i32),
 }
 
 impl Target {
-    /// Fills whole pixels, at least one, so that thin lines stay sharp.
-    fn rect(&mut self, x: Range<i32>, y: Range<i32>, color: u32) {
+    /// The whole pixels of an area, at least one each way, that may be drawn on.
+    fn pixels(&self, x: Range<i32>, y: Range<i32>) -> (i32, i32, i32, i32) {
         let pixels = |range: Range<i32>, origin: i32| {
-            let start = (range.start as f32 * self.scale).round();
-            let end = (range.end as f32 * self.scale).round().max(start + 1.);
-            (start - origin as f32, end - origin as f32)
+            let start = (range.start as f32 * self.scale).round() as i32;
+            let end = (range.end as f32 * self.scale).round() as i32;
+            (start - origin, end.max(start + 1) - origin)
         };
         let (left, right) = pixels(x, self.origin.0);
         let (top, bottom) = pixels(y, self.origin.1);
-        let Some(rect) = Rect::from_ltrb(left, top, right, bottom) else {
+        let clip = self.clip;
+        (
+            left.max(clip.0),
+            top.max(clip.1),
+            right.min(clip.2),
+            bottom.min(clip.3),
+        )
+    }
+
+    /// Fills whole pixels, so that thin lines stay sharp.
+    fn rect(&mut self, x: Range<i32>, y: Range<i32>, color: u32) {
+        let (left, top, right, bottom) = self.pixels(x, y);
+        if left >= right || top >= bottom {
+            return;
+        }
+        let sides = [left, top, right, bottom].map(|v| v as f32);
+        let Some(rect) = Rect::from_ltrb(sides[0], sides[1], sides[2], sides[3]) else {
             return;
         };
         let [_, r, g, b] = color.to_be_bytes();
@@ -218,14 +254,15 @@ impl Target {
     }
 
     fn glyph(&mut self, image: &Image, x: i32, baseline: i32, color: u32) {
-        let (width, height) = (self.pixmap.width() as i32, self.pixmap.height() as i32);
+        let width = self.pixmap.width() as i32;
+        let clip = self.clip;
         let left = x + image.placement.left - self.origin.0;
         let top = baseline - image.placement.top - self.origin.1;
         let [_, r, g, b] = color.to_be_bytes();
         let columns = image.placement.width as i32;
         let data = self.pixmap.data_mut();
-        for row in (-top).max(0)..(image.placement.height as i32).min(height - top) {
-            for column in (-left).max(0)..columns.min(width - left) {
+        for row in (clip.1 - top).max(0)..(image.placement.height as i32).min(clip.3 - top) {
+            for column in (clip.0 - left).max(0)..columns.min(clip.2 - left) {
                 let from = (row * columns + column) as usize;
                 let (source, alpha) = match image.content {
                     Content::Mask => ([r, g, b], image.data[from]),
@@ -307,6 +344,7 @@ mod tests {
             y: 7200,
             width: 7200,
             height: 1,
+            color: 0,
         };
         let page = Page {
             width: 21600,

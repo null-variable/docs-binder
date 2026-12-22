@@ -27,18 +27,29 @@ pub enum Item {
         y: i32,
         line: Arc<Line>,
     },
-    /// A filled black rectangle.
+    /// A filled rectangle.
     Rule {
         x: i32,
         y: i32,
         width: i32,
         height: i32,
+        /// 0xRRGGBB
+        color: u32,
+    },
+    /// Lines placed from the corner of a box that cuts them off.
+    Box {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        lines: Vec<(i32, i32, Line)>,
     },
 }
 
 impl Item {
     fn moved(mut self, dx: i32, dy: i32) -> Self {
-        let (Self::Line { x, y, .. } | Self::Rule { x, y, .. }) = &mut self;
+        let (Self::Line { x, y, .. } | Self::Rule { x, y, .. } | Self::Box { x, y, .. }) =
+            &mut self;
         *x = x.saturating_add(dx);
         *y = y.saturating_add(dy);
         self
@@ -337,6 +348,7 @@ fn fill(cells: Vec<CellBox>, room: i32, force: bool) -> (Vec<Item>, i32, Option<
                 y,
                 width,
                 height,
+                color: 0,
             });
         };
         rule(cell.x, 0, BORDER, height);
@@ -564,7 +576,7 @@ mod tests {
         let mut fonts = Fonts::new(fontdb::Database::new());
         let line = |item: &Item| match item {
             Item::Line { node, y, .. } => Some((node.0, *y)),
-            Item::Rule { .. } => None,
+            _ => None,
         };
         pages(&document, &mut fonts, &mut Cache::default())
             .iter()

@@ -2,6 +2,7 @@
 //! every computer. Lengths are whole numbers of 1/7200 inch.
 
 pub mod fonts;
+pub mod grid;
 pub mod names;
 pub mod pages;
 
@@ -121,6 +122,13 @@ struct Atom {
 /// Breaks the paragraph into lines that fit `width`.
 pub fn paragraph(p: &Paragraph, styles: &Styles, width: i32, fonts: &mut Fonts) -> Vec<Line> {
     let format = styles.layout(p);
+    let resolve = |format: &RunFormat| {
+        let format = styles.resolve(p.style.as_deref(), format);
+        CharFormat {
+            color: format.color.filter(|c| readable(*c)),
+            ..format
+        }
+    };
     let text = p.text();
     let mut shaped = Shaped::default();
     let mut at = 0;
@@ -128,7 +136,7 @@ pub fn paragraph(p: &Paragraph, styles: &Styles, width: i32, fonts: &mut Fonts) 
     for inline in &p.inlines {
         match inline {
             Inline::Text { text, format } => {
-                let format = styles.resolve(p.style.as_deref(), format);
+                let format = resolve(format);
                 shaped.text(text, at, &format, fonts);
                 last = Some(format);
             }
@@ -138,8 +146,7 @@ pub fn paragraph(p: &Paragraph, styles: &Styles, width: i32, fonts: &mut Fonts) 
             } => {
                 // shortcut: images and other objects take the room of one character, read their size when they are drawn
                 let format = last.clone();
-                let format = format
-                    .unwrap_or_else(|| styles.resolve(p.style.as_deref(), &RunFormat::default()));
+                let format = format.unwrap_or_else(|| resolve(&RunFormat::default()));
                 let run = shaped.run(&format, None);
                 let advance = shaped.runs[run].size;
                 let kind = match styles.page_breaks.contains(&source.start) {
@@ -153,7 +160,7 @@ pub fn paragraph(p: &Paragraph, styles: &Styles, width: i32, fonts: &mut Fonts) 
         at += inline.len();
     }
     // Decides how high a line without text is.
-    let empty = last.unwrap_or_else(|| styles.resolve(p.style.as_deref(), &RunFormat::default()));
+    let empty = last.unwrap_or_else(|| resolve(&RunFormat::default()));
     let face = find(fonts, &empty, false);
     let empty = shaped.run(&empty, face.map(|id| (id, fonts)));
     shaped.lines(&text, &format, width, empty)
@@ -200,7 +207,7 @@ impl Shaped {
             size,
             embolden: format.bold == Some(true) && !is_bold,
             slant: format.italic == Some(true) && !is_italic,
-            color: format.color.filter(|c| readable(*c)).unwrap_or(0),
+            color: format.color.unwrap_or(0),
             underline: format.underline == Some(true),
             strike: format.strike == Some(true),
             ascent,
