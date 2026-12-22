@@ -19,7 +19,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::{AI, DocumentView, RED};
 
-pub(super) const SELECTION: u32 = 0x2563eb33;
+pub(crate) const SELECTION: u32 = 0x2563eb33;
 
 /// A selection from the anchor to the head, as byte offsets into the text of their paragraphs.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -220,11 +220,22 @@ fn next_boundary(text: &str, i: usize) -> usize {
     text[i..].graphemes(true).next().map_or(i, |g| i + g.len())
 }
 
-fn to_utf16(text: &str, i: usize) -> usize {
+pub(crate) fn to_utf16(text: &str, i: usize) -> usize {
     text[..i].encode_utf16().count()
 }
 
-fn from_utf16(text: &str, i: usize) -> usize {
+/// How far to scroll in this frame while selecting past the top or bottom of the page.
+// shortcut: faster on displays with a higher refresh rate, use the frame time when that bothers users
+pub(crate) fn past_edge(page: Bounds<Pixels>, pointer: Pixels) -> Pixels {
+    let past = if pointer < page.top() {
+        pointer - page.top()
+    } else {
+        (pointer - page.bottom()).max(px(0.))
+    };
+    (past / 4.).max(px(-30.)).min(px(30.))
+}
+
+pub(crate) fn from_utf16(text: &str, i: usize) -> usize {
     let mut units = 0;
     text.char_indices()
         .find(|(_, c)| {
@@ -644,17 +655,9 @@ impl DocumentView {
         }
     }
 
-    /// How far to scroll in this frame while selecting past the top or bottom of the page.
-    // shortcut: faster on displays with a higher refresh rate, use the frame time when that bothers users
     fn drag_scroll(&self, pointer: Pixels) -> Pixels {
-        let page = self.pages.list.viewport_bounds();
-        let past = if pointer < page.top() {
-            pointer - page.top()
-        } else {
-            (pointer - page.bottom()).max(px(0.))
-        };
         if self.editing.selecting {
-            (past / 4.).max(px(-30.)).min(px(30.))
+            past_edge(self.pages.list.viewport_bounds(), pointer)
         } else {
             px(0.)
         }
