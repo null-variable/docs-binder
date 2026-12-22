@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "tests/fidelity"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,3 +12,9 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# 0.3.0 plus one check in `X11Client::enable_ime`: asking for an input context before the
+# input method is open broke the connection, and Korean could not be typed with fcitx5.
+# shortcut: a copy of the crate, drop it when a GPUI release has the fix.
+[patch.crates-io]
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
