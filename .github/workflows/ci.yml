@@ -72,8 +72,8 @@ jobs:
           python3 tests/fidelity/corpus.py target/fidelity/corpus NanumMyeongjo
           docker build -q -t office tests/fidelity
           docker run --rm -v "$PWD/target/fidelity/corpus:/work" office
-          # Just below the worst page, `mixed`. Raise it when that one gets closer.
-          cargo run -q -p fidelity --locked -- target/fidelity/corpus 0.55
+          # Just below the worst page, the second of `report`. Raise it when that one gets closer.
+          cargo run -q -p fidelity --locked -- target/fidelity/corpus 0.80
 
   licenses:
     runs-on: ubuntu-24.04

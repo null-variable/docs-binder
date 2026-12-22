@@ -33,7 +33,8 @@ def r(text, props=""):
 
 
 def p(content, props=""):
-    runs = content if content.startswith("<") or not content else r(content)
+    # LibreOffice adds an empty line when a mark hangs over the edge and only a space follows.
+    runs = content if content.startswith("<") or not content else r(content.rstrip())
     return f"<w:p><w:pPr>{props}</w:pPr>{runs}</w:p>"
 
 
