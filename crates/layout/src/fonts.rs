@@ -159,6 +159,15 @@ impl Fonts {
         if metrics.units_per_em == 0 {
             return None;
         }
+        // Word puts the recommended gap between lines above the text.
+        let mut ascent = metrics.ascent + metrics.leading;
+        // Word makes lines higher for fonts that say they cover Japanese, Chinese or Korean code pages.
+        let pages = skrifa::raw::TableProvider::os2(&font)
+            .ok()
+            .and_then(|os2| os2.ul_code_page_range_1());
+        if pages.is_some_and(|pages| pages & (0b1111 << 17) != 0) {
+            ascent += (ascent - metrics.descent) * 0.27;
+        }
         let shaper = ShaperData::new(&font);
         Some(Face {
             index,
@@ -166,8 +175,7 @@ impl Fonts {
             is_italic,
             shaper,
             units_per_em: metrics.units_per_em.into(),
-            // Word puts the recommended gap between lines above the text.
-            ascent: metrics.ascent + metrics.leading,
+            ascent,
             descent: -metrics.descent,
             data,
         })

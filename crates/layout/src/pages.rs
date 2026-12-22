@@ -307,9 +307,9 @@ fn rows(
     out
 }
 
-/// How many pieces fit into `room`, and the height they take.
+/// How many pieces of a cell fit into `room`, and the height they take below its top border.
 fn fitting(pieces: &[Piece], room: i32, force: bool) -> (usize, i32) {
-    let mut height = 0i32;
+    let mut height = BORDER;
     for (i, piece) in pieces.iter().enumerate() {
         let end = height
             .saturating_add(piece.before)
@@ -335,7 +335,7 @@ fn fill(cells: Vec<CellBox>, room: i32, force: bool) -> (Vec<Item>, i32, Option<
     let mut left = Vec::new();
     for (mut cell, (count, _)) in cells.into_iter().zip(fits) {
         let rest = cell.pieces.split_off(count);
-        let mut y = 0i32;
+        let mut y = BORDER;
         for piece in cell.pieces {
             y = y.saturating_add(piece.before);
             let moved = piece.items.into_iter();
@@ -550,11 +550,11 @@ mod tests {
         }
     }
 
-    /// Room for four lines of 10 pt text, which are 1300 high without a font.
+    /// Room for four lines of 10 pt text, which are 1300 high without a font, and three borders.
     fn section() -> Section {
         Section {
             width: 4000,
-            height: 1240,
+            height: 1270,
             top: 100,
             bottom: 100,
             left: 200,

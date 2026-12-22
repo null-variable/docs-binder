@@ -390,8 +390,9 @@ impl Shaped {
             Some(LineSpacing::AtLeast(v)) => single.max(v as i32 * TWIP),
             Some(LineSpacing::Exactly(v)) => v as i32 * TWIP,
         };
-        // Word adds and removes room above the text.
-        (height - descent, height)
+        // Word adds the room of a multiple below the text, and any other room above it.
+        let is_below = matches!(spacing, Some(LineSpacing::Multiple(_))) && height > single;
+        (if is_below { ascent } else { height - descent }, height)
     }
 
     fn glyph_runs(&self, atoms: &[Atom], placed: &[(i32, i32)]) -> Vec<GlyphRun> {
@@ -563,7 +564,7 @@ mod tests {
         assert_eq!(first(Align::Justify), ((1500, 3500), (1000, 2500)));
 
         let line = &lines("a", 5000, format)[0];
-        assert_eq!((line.height, line.baseline), (2600, 2300));
+        assert_eq!((line.height, line.baseline), (2600, 1000));
         let tab = &lines("a\tb", 9000, ParagraphFormat::default())[0];
         assert_eq!(tab.runs[0].width, TAB + 500);
     }
