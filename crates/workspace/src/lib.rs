@@ -400,7 +400,8 @@ fn choose_files(session: SharedSession, cx: &mut App) {
 }
 
 enum Opened {
-    Document(Box<OpenDocument>),
+    /// With something to tell the user about it.
+    Document(Box<OpenDocument>, Option<String>),
     Pdf(Box<Pdf>),
     Workbook(Box<Workbook>),
 }
@@ -426,8 +427,20 @@ fn read_file(path: PathBuf) -> Result<Opened, String> {
         return Ok(Opened::Workbook(Box::new(book)));
     }
     drop(bytes);
-    let document = OpenDocument::read(path).map_err(|e| e.to_string())?;
-    Ok(Opened::Document(Box::new(document)))
+    let Some(data) = dirs::data_local_dir() else {
+        let document = OpenDocument::read(path).map_err(|e| e.to_string())?;
+        let notice = document_view::not_recorded("no user data directory");
+        return Ok(Opened::Document(Box::new(document), Some(notice)));
+    };
+    let journals = data.join("docs-binder/journals");
+    let (document, recovered) =
+        OpenDocument::recover(path, &journals).map_err(|e| e.to_string())?;
+    let notice = match recovered {
+        Ok(true) => Some("Recovered changes that were not saved. Undo removes them.".into()),
+        Ok(false) => None,
+        Err(e) => Some(document_view::not_recorded(e)),
+    };
+    Ok(Opened::Document(Box::new(document), notice))
 }
 
 async fn show<V: Render>(
@@ -464,11 +477,17 @@ async fn open_all(files: Vec<PathBuf>, session: SharedSession, cx: &mut AsyncApp
             .spawn(async move { read_file(path) })
             .await;
         let opened = match read {
-            Ok(Opened::Document(document)) => {
+            Ok(Opened::Document(document, notice)) => {
                 let id = lock(&session).add(*document);
                 let session = session.clone();
                 show(cx, move |window, cx| {
-                    cx.new(|cx| DocumentView::new(session, id, window, cx))
+                    cx.new(|cx| {
+                        let mut view = DocumentView::new(session, id, window, cx);
+                        if let Some(notice) = notice {
+                            view.tell(notice, cx);
+                        }
+                        view
+                    })
                 })
                 .await
             }
@@ -523,8 +542,14 @@ fn quit(session: SharedSession, cx: &mut App) {
         }
         let modified = lock(&session).documents.values().any(|d| d.is_modified());
         let front = cx.active_window().or_else(|| cx.windows().first().copied());
+        let leave = move |cx: &mut App| {
+            for document in lock(&session).documents.values_mut() {
+                document.store.discard_journal();
+            }
+            cx.quit();
+        };
         let (true, Some(window)) = (modified, front) else {
-            return cx.quit();
+            return leave(cx);
         };
         let asked = window.update(cx, |_, window, cx| {
             window.prompt(
@@ -538,7 +563,7 @@ fn quit(session: SharedSession, cx: &mut App) {
         if let Ok(answer) = asked {
             cx.spawn(async move |cx| {
                 if answer.await == Ok(0) {
-                    cx.update(|cx| cx.quit());
+                    cx.update(leave);
                 }
             })
             .detach();

@@ -9,7 +9,7 @@ use std::{
 };
 
 use codec_docx::{Docx, DocxError};
-use engine::{CommitError, Origin, Store, Transaction};
+use engine::{CommitError, Journal, JournalError, Origin, Store, Transaction};
 use model::{
     Align, CharFormat, Document, Inline, LineSpacing, NodeId, OBJECT, Op, Paragraph,
     ParagraphFormat,
@@ -76,10 +76,27 @@ pub struct OpenDocument {
 
 impl OpenDocument {
     pub fn read(path: PathBuf) -> Result<Self, CommandError> {
-        let bytes = fs::read(&path).map_err(|source| CommandError::File {
-            path: path.clone(),
-            source,
-        })?;
+        let bytes = read_bytes(&path)?;
+        Self::parse(path, bytes)
+    }
+
+    /// Also brings back changes that were not saved before a crash, and keeps new ones in `journals`.
+    /// Returns whether there were any. The document opens even when that fails.
+    // shortcut: suggestions that wait for review are not kept, add them when clients expect them after a crash
+    pub fn recover(
+        path: PathBuf,
+        journals: &Path,
+    ) -> Result<(Self, Result<bool, JournalError>), CommandError> {
+        let bytes = read_bytes(&path)?;
+        let journal = fs::canonicalize(&path)
+            .and_then(|full| Journal::open(journals, &full, &bytes))
+            .map_err(JournalError::from);
+        let mut document = Self::parse(path, bytes)?;
+        let recovered = journal.and_then(|(journal, ops)| document.store.recover(journal, ops));
+        Ok((document, recovered))
+    }
+
+    fn parse(path: PathBuf, bytes: Vec<u8>) -> Result<Self, CommandError> {
         let file = Docx::open(bytes)?;
         let store = Store::new(file.document().clone());
         let saved = store.snapshot();
@@ -96,6 +113,13 @@ impl OpenDocument {
         // Undo makes a new version, so only the content tells whether something is unsaved.
         self.store.snapshot().blocks != self.saved.blocks
     }
+}
+
+fn read_bytes(path: &Path) -> Result<Vec<u8>, CommandError> {
+    fs::read(path).map_err(|source| CommandError::File {
+        path: path.to_owned(),
+        source,
+    })
 }
 
 /// Open documents and who is editing them. Originals are never written.
@@ -136,6 +160,7 @@ impl Session {
         })?;
         doc.saved_to = Some(path.clone());
         doc.saved = doc.store.snapshot();
+        doc.store.mark_saved();
         Ok(path)
     }
 
@@ -1110,6 +1135,35 @@ mod tests {
             propose(&mut s, empty),
             Err(CommandError::NothingToFormat)
         ));
+    }
+
+    #[test]
+    fn unsaved_edits_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.docx");
+        let journals = dir.path().join("journals");
+        fs::write(&path, sample()).unwrap();
+        let open = || {
+            let (document, recovered) = OpenDocument::recover(path.clone(), &journals).unwrap();
+            let mut s = Session::new(Origin::Cli, false);
+            s.add(document);
+            (s, recovered.unwrap())
+        };
+        let (mut s, recovered) = open();
+        assert!(!recovered);
+        let args = json!({ "doc_id": 1, "base_version": 0, "node": 1, "new_text": "다" });
+        call(&mut s, "replace_text", args).unwrap();
+        drop(s);
+
+        let (mut s, recovered) = open();
+        assert!(recovered);
+        let document = s.document(1).unwrap();
+        assert!(document.is_modified());
+        assert_eq!(document.store.snapshot().paragraphs()[0].text(), "다");
+        assert_eq!(fs::read(&path).unwrap(), sample());
+        s.save(1).unwrap();
+        drop(s);
+        assert!(!open().1);
     }
 
     #[test]
