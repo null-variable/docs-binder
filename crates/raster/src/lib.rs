@@ -284,7 +284,7 @@ mod tests {
             styles: Arc::new(Styles::default()),
         };
         let mut fonts = Fonts::system();
-        let pages = layout::pages::pages(&document, &mut fonts);
+        let pages = layout::pages::pages(&document, &mut fonts, &mut Default::default());
         let mut rasterizer = CpuRasterizer::default();
         let whole = rasterizer.area(&pages[0], &fonts, 96., (0, 0), (2 * TILE, 2 * TILE));
         let red = |p: &Pixmap| p.data().chunks(4).filter(|p| p[..3] == [192, 0, 0]).count();
