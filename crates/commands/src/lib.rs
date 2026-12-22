@@ -4,12 +4,13 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{self, Write},
+    ops::Range,
     path::{Path, PathBuf},
 };
 
 use codec_docx::{Docx, DocxError};
 use engine::{CommitError, Origin, Store, Transaction};
-use model::{Document, NodeId, Op};
+use model::{Align, CharFormat, Document, NodeId, Op, Paragraph};
 use schemars::JsonSchema;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -29,12 +30,20 @@ pub enum CommandError {
     NoSuchDocument(u64),
     #[error("no paragraph {0}")]
     NoSuchParagraph(u64),
-    #[error("old_text must occur exactly once in the paragraph, found {0}")]
+    #[error("the text to find must occur exactly once in the paragraph, found {0}")]
     Match(usize),
     #[error("edits must not be empty")]
     NoEdits,
-    #[error("old_text starts or ends inside a character")]
+    #[error("the text to find or its replacement starts or ends inside a character")]
     SplitCharacter,
+    #[error("an edit needs new_text or a format with at least one value")]
+    NoChange,
+    #[error("there is no text to format")]
+    NothingToFormat,
+    #[error("color must be six hex digits such as C00000, not {0:?}")]
+    Color(String),
+    #[error("size must be 1 to 1638 points in steps of 0.5, not {0}")]
+    Size(f64),
 }
 
 pub struct OpenDocument {
@@ -159,6 +168,12 @@ pub fn commands(review: bool) -> Vec<Command> {
             false,
             replace_text,
         ),
+        command(
+            "format_text",
+            "Change the character format of text in one paragraph, or the alignment of the paragraph. Values that are left out stay as they are. Reviewed and saved like replace_text.",
+            false,
+            format_text,
+        ),
     ];
     all.extend(if review {
         review_commands()
@@ -178,7 +193,7 @@ fn review_commands() -> Vec<Command> {
         ),
         command(
             "propose_changes",
-            "Propose several text replacements as one change set that the user accepts or rejects as a whole.",
+            "Propose several text and format changes as one change set that the user accepts or rejects as a whole.",
             false,
             propose_changes,
         ),
@@ -266,7 +281,8 @@ fn replace_text(session: &mut Session, args: ReplaceTextArgs) -> Result<Value, C
     let edit = Edit {
         node: args.node,
         old_text: args.old_text,
-        new_text: args.new_text,
+        new_text: Some(args.new_text),
+        format: None,
     };
     submit(
         session,
@@ -279,12 +295,93 @@ fn replace_text(session: &mut Session, args: ReplaceTextArgs) -> Result<Value, C
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct FormatTextArgs {
+    doc_id: u64,
+    /// Document version the edit is based on.
+    base_version: u64,
+    /// Paragraph to edit, from read.
+    node: u64,
+    /// Text to format; must occur exactly once. Omit to format the whole paragraph text.
+    text: Option<String>,
+    format: Format,
+}
+
+fn format_text(session: &mut Session, args: FormatTextArgs) -> Result<Value, CommandError> {
+    let edit = Edit {
+        node: args.node,
+        old_text: args.text,
+        new_text: None,
+        format: Some(args.format),
+    };
+    submit(
+        session,
+        args.doc_id,
+        args.base_version,
+        String::new(),
+        vec![edit],
+    )
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Format {
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underline: Option<bool>,
+    strikethrough: Option<bool>,
+    /// Text color as six hex digits, such as C00000.
+    color: Option<String>,
+    /// Text size in points, in steps of 0.5.
+    size: Option<f64>,
+    /// Applies to the whole paragraph.
+    align: Option<Alignment>,
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Alignment {
+    Left,
+    Center,
+    Right,
+}
+
+impl Format {
+    fn characters(&self) -> Result<CharFormat, CommandError> {
+        let color = |hex: &String| {
+            let is_hex = hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+            let color = u32::from_str_radix(hex, 16).ok().filter(|_| is_hex);
+            color.ok_or_else(|| CommandError::Color(hex.clone()))
+        };
+        let half_points = |size: f64| {
+            let half_points = size * 2.;
+            if half_points.fract() == 0. && (2. ..=3276.).contains(&half_points) {
+                Ok(half_points as u32)
+            } else {
+                Err(CommandError::Size(size))
+            }
+        };
+        Ok(CharFormat {
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            strike: self.strikethrough,
+            color: self.color.as_ref().map(color).transpose()?,
+            half_points: self.size.map(half_points).transpose()?,
+        })
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Edit {
     /// Paragraph to edit, from read.
     node: u64,
-    /// Text to replace; must occur exactly once. Omit to replace the whole paragraph text.
+    /// Text to change; must occur exactly once. Omit to change the whole paragraph text.
     old_text: Option<String>,
-    new_text: String,
+    /// Replaces the text. Omit to change only the format.
+    new_text: Option<String>,
+    /// Format of the text, or of new_text when it is given.
+    format: Option<Format>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -355,9 +452,7 @@ fn submit(
     let mut scratch = (*store.snapshot()).clone();
     let mut ops = Vec::new();
     for edit in edits {
-        let op = replacement(&scratch, edit)?;
-        scratch.apply(op.clone()).map_err(CommitError::from)?;
-        ops.push(op);
+        ops.extend(changes(&mut scratch, edit)?);
     }
     let tx = Transaction {
         ops,
@@ -371,26 +466,76 @@ fn submit(
     })
 }
 
-fn replacement(document: &Document, edit: Edit) -> Result<Op, CommandError> {
+/// The ops of one edit, already applied to `document`.
+fn changes(document: &mut Document, edit: Edit) -> Result<Vec<Op>, CommandError> {
     let node = NodeId(edit.node);
-    let text = document
-        .paragraph(node)
-        .ok_or(CommandError::NoSuchParagraph(edit.node))?
-        .text();
-    let bytes = match &edit.old_text {
-        None => 0..text.len(),
-        Some(old) => {
-            let count = if old.is_empty() {
-                0
-            } else {
-                text.matches(old.as_str()).count()
-            };
-            match text.find(old.as_str()) {
-                Some(start) if count == 1 => start..start + old.len(),
-                _ => return Err(CommandError::Match(count)),
-            }
-        }
+    let text = |document: &Document| {
+        let paragraph = document.paragraph(node);
+        paragraph
+            .map(Paragraph::text)
+            .ok_or(CommandError::NoSuchParagraph(edit.node))
     };
+    let mut ops = Vec::new();
+    let mut add = |document: &mut Document, op: Op| {
+        document.apply(op.clone()).map_err(CommitError::from)?;
+        ops.push(op);
+        Ok::<_, CommandError>(())
+    };
+    let before = text(document)?;
+    let mut bytes = find(&before, edit.old_text.as_deref())?;
+    if let Some(new) = edit.new_text {
+        let range = characters(&before, &bytes)?;
+        bytes.end = bytes.start + new.len();
+        let text = new;
+        add(document, Op::ReplaceText { node, range, text })?;
+    }
+    if let Some(format) = edit.format {
+        let changes = format.characters()?;
+        if changes != CharFormat::default() {
+            let range = characters(&text(document)?, &bytes)?;
+            if range.is_empty() {
+                return Err(CommandError::NothingToFormat);
+            }
+            let op = Op::Format {
+                node,
+                range,
+                changes,
+            };
+            add(document, op)?;
+        }
+        if let Some(align) = format.align {
+            let align = Some(match align {
+                Alignment::Left => Align::Left,
+                Alignment::Center => Align::Center,
+                Alignment::Right => Align::Right,
+            });
+            add(document, Op::SetAlign { node, align })?;
+        }
+    }
+    if ops.is_empty() {
+        return Err(CommandError::NoChange);
+    }
+    Ok(ops)
+}
+
+/// Byte range of the only occurrence of `part`, or of the whole text without one.
+fn find(text: &str, part: Option<&str>) -> Result<Range<usize>, CommandError> {
+    let Some(part) = part else {
+        return Ok(0..text.len());
+    };
+    let count = if part.is_empty() {
+        0
+    } else {
+        text.matches(part).count()
+    };
+    match text.find(part) {
+        Some(start) if count == 1 => Ok(start..start + part.len()),
+        _ => Err(CommandError::Match(count)),
+    }
+}
+
+/// The byte range counted in grapheme clusters, as ops need it.
+fn characters(text: &str, bytes: &Range<usize>) -> Result<Range<usize>, CommandError> {
     let boundaries: Vec<usize> = text
         .grapheme_indices(true)
         .map(|(i, _)| i)
@@ -401,11 +546,7 @@ fn replacement(document: &Document, edit: Edit) -> Result<Op, CommandError> {
             .binary_search(&byte)
             .map_err(|_| CommandError::SplitCharacter)
     };
-    Ok(Op::ReplaceText {
-        node,
-        range: index(bytes.start)?..index(bytes.end)?,
-        text: edit.new_text,
-    })
+    Ok(index(bytes.start)?..index(bytes.end)?)
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -513,6 +654,74 @@ mod tests {
             status.unwrap(),
             json!({ "status": "accepted", "version": 1 })
         );
+    }
+
+    #[test]
+    fn formats_are_checked_and_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.docx");
+        fs::write(&path, sample()).unwrap();
+        let mut s = Session::new(Origin::Cli, false);
+        call(&mut s, "open", json!({ "path": path })).unwrap();
+        let format = |s: &mut Session, text: Option<&str>, format: Value| {
+            let args = json!({ "doc_id": 1, "base_version": 0, "node": 1, "text": text, "format": format });
+            call(s, "format_text", args)
+        };
+        for color in ["+C0000", "C0000", "빨강"] {
+            let result = format(&mut s, None, json!({ "color": color }));
+            assert!(matches!(result, Err(CommandError::Color(_))));
+        }
+        for size in [0.5, 10.3, 1638.5, -4.] {
+            let result = format(&mut s, None, json!({ "size": size }));
+            assert!(matches!(result, Err(CommandError::Size(_))));
+        }
+        let nothing = format(&mut s, None, json!({}));
+        assert!(matches!(nothing, Err(CommandError::NoChange)));
+
+        let all = json!({ "bold": true, "color": "c00000", "size": 10.5, "align": "center" });
+        format(&mut s, Some("나 가"), all).unwrap();
+        let saved = call(&mut s, "save", json!({ "doc_id": 1 })).unwrap();
+        call(&mut s, "open", json!({ "path": saved["path"] })).unwrap();
+        let d = s.document(2).unwrap().store.snapshot();
+        let p = d.paragraphs()[0];
+        assert_eq!(d.styles.layout(p).align, Some(Align::Center));
+        let bold: Vec<_> = p
+            .inlines
+            .iter()
+            .filter_map(|i| match i {
+                model::Inline::Text { text, format } => {
+                    let f = d.styles.resolve(None, format);
+                    (f.bold == Some(true)).then_some((text.as_str(), f.color, f.half_points))
+                }
+                model::Inline::Opaque { .. } => None,
+            })
+            .collect();
+        assert_eq!(bold, [("나 가", Some(0xc00000), Some(21))]);
+    }
+
+    #[test]
+    fn a_new_text_takes_its_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.docx");
+        fs::write(&path, sample()).unwrap();
+        let mut s = Session::new(Origin::Mcp { client: "c".into() }, true);
+        s.add(OpenDocument::read(path).unwrap());
+        let propose = |s: &mut Session, edit: Value| {
+            let args =
+                json!({ "doc_id": 1, "base_version": 0, "description": "d", "edits": [edit] });
+            call(s, "propose_changes", args)
+        };
+        let edit = json!({ "node": 1, "old_text": "나 가", "new_text": "xyz", "format": { "italic": true } });
+        propose(&mut s, edit).unwrap();
+        let ops = &s.document(1).unwrap().store.change_sets()[&1]
+            .transaction
+            .ops;
+        assert!(matches!(&ops[1], Op::Format { range, .. } if *range == (1..4)));
+        let empty = json!({ "node": 1, "new_text": "", "format": { "italic": true } });
+        assert!(matches!(
+            propose(&mut s, empty),
+            Err(CommandError::NothingToFormat)
+        ));
     }
 
     #[test]

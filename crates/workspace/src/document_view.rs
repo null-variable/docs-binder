@@ -80,6 +80,57 @@ struct Change {
     description: SharedString,
     /// The error when the change no longer applies.
     edits: Result<Vec<(NodeId, Diff)>, SharedString>,
+    /// Format changes in words. Empty when the change no longer applies.
+    formats: Vec<SharedString>,
+}
+
+/// What an op does to the format of `document`, or `None` when it changes something else.
+fn describe_format(document: &Document, op: &Op) -> Option<SharedString> {
+    const SHOWN: usize = 40;
+    let text = document.paragraph(op.nodes()[0])?.text();
+    let (part, values) = match op {
+        Op::Format { range, changes, .. } => {
+            let part: Vec<&str> = text.graphemes(true).collect();
+            let switch = |value: Option<bool>, on, off| {
+                value.map(|v| String::from(if v { on } else { off }))
+            };
+            let values = [
+                switch(changes.bold, "bold", "not bold"),
+                switch(changes.italic, "italic", "not italic"),
+                switch(changes.underline, "underlined", "not underlined"),
+                switch(changes.strike, "struck through", "not struck through"),
+                changes.color.map(|c| format!("color #{c:06X}")),
+                changes.half_points.map(|v| format!("{} pt", v as f32 / 2.)),
+            ];
+            let part = part.get(range.clone())?.to_vec();
+            (part, values.into_iter().flatten().collect::<Vec<_>>())
+        }
+        Op::SetAlign { align, .. } => {
+            let value = match align.unwrap_or_default() {
+                Align::Left => "aligned left",
+                Align::Center => "centered",
+                Align::Right => "aligned right",
+            };
+            (text.graphemes(true).collect(), vec![value.into()])
+        }
+        _ => return None,
+    };
+    let more = if part.len() > SHOWN { "…" } else { "" };
+    let part = part[..part.len().min(SHOWN)].concat();
+    Some(format!("“{part}{more}”: {}", values.join(", ")).into())
+}
+
+fn formats(current: &Document, ops: &[Op]) -> Vec<SharedString> {
+    // Each op counts characters in what the ops before it left.
+    let mut document = current.clone();
+    let mut out = Vec::new();
+    for op in ops {
+        out.extend(describe_format(&document, op));
+        if document.apply(op.clone()).is_err() {
+            return Vec::new();
+        }
+    }
+    out
 }
 
 fn pending(store: &Store) -> Vec<Change> {
@@ -95,6 +146,10 @@ fn pending(store: &Store) -> Vec<Change> {
                 _ => "AI".into(),
             },
             description: c.description.clone().into(),
+            formats: match store.preview(id) {
+                Ok(_) => formats(&current, &c.transaction.ops),
+                Err(_) => Vec::new(),
+            },
             edits: match store.preview(id) {
                 Ok(next) => {
                     let nodes: BTreeSet<NodeId> =
@@ -103,6 +158,7 @@ fn pending(store: &Store) -> Vec<Change> {
                     Ok(nodes
                         .into_iter()
                         .filter_map(|n| Some((n, Diff::new(&text(&current, n)?, &text(&next, n)?))))
+                        .filter(|(_, d)| d.removed != d.added)
                         .collect())
                 }
                 Err(CommitError::Conflict { .. }) => {
@@ -628,6 +684,7 @@ impl DocumentView {
         if !change.description.is_empty() {
             card = card.child(change.description.clone());
         }
+        card = card.children(change.formats.iter().cloned());
         let mut buttons = div().flex().gap(px(6.));
         match &change.edits {
             Ok(edits) => {
@@ -1076,6 +1133,41 @@ mod tests {
     fn click(cx: &mut VisualTestContext, selector: &'static str) {
         let bounds = cx.debug_bounds(selector).expect(selector);
         cx.simulate_click(bounds.center(), Modifiers::default());
+    }
+
+    #[test]
+    fn suggested_formats_are_told_in_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session(dir.path());
+        let mut session = lock(&session);
+        let store = &mut session.document(1).unwrap().store;
+        let node = store.snapshot().paragraphs()[0].id;
+        let changes = CharFormat {
+            bold: Some(true),
+            half_points: Some(21),
+            ..CharFormat::default()
+        };
+        let ops = vec![
+            Op::Format {
+                node,
+                range: 1..3,
+                changes,
+            },
+            Op::SetAlign {
+                node,
+                align: Some(Align::Center),
+            },
+        ];
+        let tx = engine::Transaction {
+            ops,
+            origin: Origin::User,
+            base_version: 0,
+        };
+        store.propose(String::new(), tx).unwrap();
+        let change = &pending(store)[0];
+        assert_eq!(change.formats, ["“ne”: bold, 10.5 pt", "“one”: centered"]);
+        // Unchanged text is not shown as a text change.
+        assert_eq!(change.edits, Ok(Vec::new()));
     }
 
     #[gpui::test]
