@@ -47,6 +47,8 @@ pub struct Character {
     pub value: char,
     /// Empty for line breaks.
     pub area: Area,
+    /// Where it starts on the baseline, in points from the top left corner of the page.
+    pub origin: (f32, f32),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -135,6 +137,7 @@ mod tests {
         let characters = "하나 둘\r\n셋 HAHAHA".chars().map(|value| Character {
             value,
             area: Area::default(),
+            origin: (0., 0.),
         });
         let text = Text {
             characters: characters.collect(),
