@@ -1,10 +1,10 @@
 //! Window content: the document, and the pending suggestions beside it.
 
-mod editing;
+pub(crate) mod editing;
 pub(crate) mod fonts;
 mod pages;
 mod placed;
-mod sheets;
+pub(crate) mod sheets;
 
 use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
@@ -31,12 +31,12 @@ use crate::{
     Strikethrough, Underline, Undo, Up, lock,
 };
 
-const SURFACE: u32 = 0xffffff;
-const CANVAS: u32 = 0xf4f4f2;
-const LINE: u32 = 0xe8e7e4;
-const TEXT: u32 = 0x1c1b19;
-const MUTED: u32 = 0x6f6c66;
-const ACCENT: u32 = 0x2563eb;
+pub(crate) const SURFACE: u32 = 0xffffff;
+pub(crate) const CANVAS: u32 = 0xf4f4f2;
+pub(crate) const LINE: u32 = 0xe8e7e4;
+pub(crate) const TEXT: u32 = 0x1c1b19;
+pub(crate) const MUTED: u32 = 0x6f6c66;
+pub(crate) const ACCENT: u32 = 0x2563eb;
 const ACCENT_SOFT: u32 = 0xe5edff;
 /// Text colors on offer, dark enough to read on white paper.
 const COLORS: [(&str, &str, u32); 4] = [
@@ -858,7 +858,11 @@ impl Render for DocumentView {
     }
 }
 
-fn button(id: impl Into<gpui::ElementId>, label: &'static str, primary: bool) -> Stateful<Div> {
+pub(crate) fn button(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    primary: bool,
+) -> Stateful<Div> {
     let (background, color) = if primary {
         (TEXT, SURFACE)
     } else {

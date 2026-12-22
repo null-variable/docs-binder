@@ -3,22 +3,27 @@
 mod document_view;
 #[cfg(unix)]
 mod instance;
+mod pdf_view;
 
 use std::{
-    path::PathBuf,
+    fs::{self, File},
+    io::{self, Read},
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
+use codec_pdf::Pdf;
 use commands::{OpenDocument, Session};
 use document_view::DocumentView;
 use engine::Origin;
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    Action, App, AppContext, AsyncApp, Bounds, KeyBinding, KeyBindingContextPredicate, Menu,
-    MenuItem, PathPromptOptions, PromptLevel, TitlebarOptions, WindowBounds, WindowOptions,
-    actions, px, size,
+    Action, App, AppContext, AsyncApp, Bounds, Entity, KeyBinding, KeyBindingContextPredicate,
+    Menu, MenuItem, PathPromptOptions, PromptLevel, Render, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, actions, px, size,
 };
+use pdf_view::PdfView;
 
 // shortcut: UI text is English only, move it to Fluent messages when the Korean UI is added
 actions!(
@@ -69,6 +74,12 @@ actions!(
         DoubleSpacing,
         SpaceBefore,
         SpaceAfter,
+        Find,
+        FindNext,
+        FindPrevious,
+        CloseFind,
+        PageUp,
+        PageDown,
     ]
 );
 
@@ -113,6 +124,10 @@ pub fn run(files: Vec<PathBuf>) {
                 MenuItem::action("Cut", Cut),
                 MenuItem::action("Copy", CopyText),
                 MenuItem::action("Paste", Paste),
+                MenuItem::separator(),
+                MenuItem::action("Find…", Find),
+                MenuItem::action("Find Next", FindNext),
+                MenuItem::action("Find Previous", FindPrevious),
             ]),
             Menu::new("Format").items([
                 MenuItem::action("Bold", Bold),
@@ -190,6 +205,9 @@ fn bind_keys(cx: &mut App) {
         ("secondary-z", Box::new(Undo)),
         ("secondary-shift-z", Box::new(Redo)),
         ("secondary-q", Box::new(Quit)),
+        ("secondary-f", Box::new(Find)),
+        ("secondary-g", Box::new(FindNext)),
+        ("secondary-shift-g", Box::new(FindPrevious)),
         ("tab", Box::new(FocusNext)),
         ("shift-tab", Box::new(FocusPrevious)),
         // Tab types a tab in the document, so F6 is the way out of it.
@@ -241,16 +259,37 @@ fn bind_keys(cx: &mut App) {
             ("cmd-shift-right", Box::new(SelectLineEnd)),
         ]);
     }
-    let in_document: Rc<_> = KeyBindingContextPredicate::parse("Document")
-        .expect("built-in context")
-        .into();
-    let keys = everywhere.into_iter().map(|(k, a)| (k, a, None)).chain(
-        document
-            .into_iter()
-            .map(|(k, a)| (k, a, Some(in_document.clone()))),
-    );
+    let pdf: Vec<(&str, Box<dyn Action>)> = vec![
+        ("up", Box::new(Up)),
+        ("down", Box::new(Down)),
+        ("pageup", Box::new(PageUp)),
+        ("pagedown", Box::new(PageDown)),
+        ("home", Box::new(LineStart)),
+        ("end", Box::new(LineEnd)),
+        ("secondary-a", Box::new(SelectAll)),
+        ("secondary-c", Box::new(CopyText)),
+        ("escape", Box::new(CloseFind)),
+    ];
+    let find: Vec<(&str, Box<dyn Action>)> = vec![
+        ("backspace", Box::new(Backspace)),
+        ("enter", Box::new(FindNext)),
+        ("shift-enter", Box::new(FindPrevious)),
+        ("escape", Box::new(CloseFind)),
+    ];
+    let mut keys: Vec<_> = everywhere.into_iter().map(|(k, a)| (k, a, None)).collect();
+    for (name, bindings) in [("Document", document), ("Pdf", pdf), ("Find", find)] {
+        let context: Rc<_> = KeyBindingContextPredicate::parse(name)
+            .expect("built-in context")
+            .into();
+        keys.extend(
+            bindings
+                .into_iter()
+                .map(|(k, a)| (k, a, Some(context.clone()))),
+        );
+    }
     // Only `load` resolves `secondary` to Cmd or Ctrl.
     let bindings: Vec<_> = keys
+        .into_iter()
         .map(|(key, action, context)| {
             KeyBinding::load(key, action, context, false, None, cx).expect("built-in shortcut")
         })
@@ -332,36 +371,76 @@ fn choose_files(session: SharedSession, cx: &mut App) {
     .detach();
 }
 
+enum Opened {
+    Document(Box<OpenDocument>),
+    Pdf(Box<Pdf>),
+}
+
+/// Goes by the content of the file, not by its extension.
+fn read_file(path: PathBuf) -> Result<Opened, String> {
+    let is_pdf = |path: &Path| -> io::Result<bool> {
+        let mut start = Vec::new();
+        File::open(path)?.take(1024).read_to_end(&mut start)?;
+        Ok(codec_pdf::is_pdf(&start))
+    };
+    if is_pdf(&path).map_err(|e| e.to_string())? {
+        let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+        let pdf = Pdf::open(bytes).map_err(|e| e.to_string())?;
+        return Ok(Opened::Pdf(Box::new(pdf)));
+    }
+    let document = OpenDocument::read(path).map_err(|e| e.to_string())?;
+    Ok(Opened::Document(Box::new(document)))
+}
+
+async fn show<V: Render>(
+    cx: &mut AsyncApp,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+) -> Result<(), String> {
+    cx.update(|cx| {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(1120.), px(820.)),
+                cx,
+            ))),
+            titlebar: Some(TitlebarOptions::default()),
+            ..Default::default()
+        };
+        cx.open_window(options, build)
+    })
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
 async fn open_all(files: Vec<PathBuf>, session: SharedSession, cx: &mut AsyncApp) {
     for path in files {
         let name = path.display().to_string();
+        let title = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         let read = cx
             .background_executor()
-            .spawn(async move { OpenDocument::read(path) })
+            .spawn(async move { read_file(path) })
             .await;
         let opened = match read {
-            Ok(document) => {
-                let id = lock(&session).add(document);
+            Ok(Opened::Document(document)) => {
+                let id = lock(&session).add(*document);
                 let session = session.clone();
-                cx.update(|cx| {
-                    let options = WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                            None,
-                            size(px(1120.), px(820.)),
-                            cx,
-                        ))),
-                        titlebar: Some(TitlebarOptions::default()),
-                        ..Default::default()
-                    };
-                    cx.open_window(options, move |window, cx| {
-                        cx.new(|cx| DocumentView::new(session, id, window, cx))
-                    })
+                show(cx, move |window, cx| {
+                    cx.new(|cx| DocumentView::new(session, id, window, cx))
                 })
                 .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
             }
-            Err(e) => Err(e.to_string()),
+            Ok(Opened::Pdf(pdf)) => {
+                show(cx, move |window, cx| {
+                    cx.new(|cx| PdfView::new(*pdf, &title, window, cx))
+                })
+                .await
+            }
+            Err(e) => Err(e),
         };
         if let Err(e) = opened {
             cx.update(|cx| report(format!("Cannot open {name}: {e}"), cx));
