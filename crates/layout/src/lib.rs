@@ -332,7 +332,8 @@ impl Shaped {
                     _ => atom.advance,
                 };
                 // Spaces at the end of a line may reach past the edge.
-                let fits = atom.kind == Kind::Space || x + advance <= edge;
+                let fits =
+                    atom.kind == Kind::Space || x + advance <= edge || may_hang(text, atom.at);
                 if !fits && end > start {
                     // A word longer than the line is cut where it stops fitting.
                     end = opportunity.unwrap_or(end);
@@ -491,15 +492,25 @@ fn align(
     }
 }
 
+fn hangul(c: char) -> bool {
+    matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7A3}')
+}
+
+/// Whether the character at `i` may reach past the edge, as one mark after Korean text does.
+// shortcut: `overflowPunct` is not read, use it when a document turns this off
+fn may_hang(text: &str, i: usize) -> bool {
+    text[i..].starts_with(['.', ',', '?', '!', ':', ';'])
+        && text[..i].chars().next_back().is_some_and(hangul)
+}
+
 /// Offsets at which a line may start. Korean words are kept whole, as Word does by default.
+/// Between Korean and Latin text a line may end, as in LibreOffice.
 fn breaks(text: &str) -> Vec<usize> {
-    let hangul = |c: char| matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7A3}');
     let in_word = |i: usize| {
         let (Some(a), Some(b)) = (text[..i].chars().next_back(), text[i..].chars().next()) else {
             return false;
         };
-        hangul(a) && (hangul(b) || b.is_ascii_alphanumeric())
-            || a.is_ascii_alphanumeric() && hangul(b)
+        hangul(a) && hangul(b)
     };
     let segmenter = LineSegmenter::new_for_non_complex_scripts(Default::default());
     segmenter
@@ -542,6 +553,10 @@ mod tests {
             ("가나 다라마", 4000, vec!["가나 ", "다라마"]),
             ("가나다라마", 2000, vec!["가나", "다라", "마"]),
             ("가나, 다", 2500, vec!["가나, ", "다"]),
+            // One mark may hang over the edge after Korean text, but not after other text.
+            ("가 가나. 다", 3500, vec!["가 가나. ", "다"]),
+            ("a bc. d", 2000, vec!["a ", "bc. ", "d"]),
+            ("가 12나다", 3500, vec!["가 12", "나다"]),
             ("漢字漢字", 3000, vec!["漢字漢", "字"]),
             ("a\nb\n", 9000, vec!["a\n", "b\n", ""]),
             ("", 1000, vec![""]),
