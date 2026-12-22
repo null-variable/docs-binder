@@ -1207,6 +1207,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn objects_can_be_deleted_but_not_cut(cx: &mut TestAppContext) {
+        cx.update(crate::bind_keys);
+        let dir = tempfile::tempdir().unwrap();
+        let body = "<w:p><w:r><w:t>a</w:t><w:drawing/><w:t>b</w:t></w:r></w:p>";
+        let session = session_with(dir.path(), body);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| DocumentView::new(session.clone(), 1, window, cx));
+        let text = || {
+            let mut session = lock(&session);
+            let document = session.document(1).unwrap().store.snapshot();
+            document.paragraphs()[0].text()
+        };
+        cx.simulate_keystrokes("secondary-a secondary-x");
+        assert_eq!(text(), "a\u{FFFC}b");
+        view.read_with(cx, |view, _| assert!(view.message.is_some()));
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(text(), "");
+        view.read_with(cx, |view, _| assert!(view.message.is_none()));
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(), "a\u{FFFC}b");
+        cx.simulate_keystrokes("left backspace");
+        assert_eq!(text(), "ab");
+    }
+
+    #[gpui::test]
     fn selecting_past_the_page_scrolls_and_the_column_is_kept(cx: &mut TestAppContext) {
         cx.update(crate::bind_keys);
         let dir = tempfile::tempdir().unwrap();

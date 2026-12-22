@@ -1018,6 +1018,14 @@ impl DocumentView {
         if selected.iter().all(|(_, r)| r.is_empty()) && !self.spans_paragraphs() {
             return;
         }
+        let objects =
+            |(node, range): &Span| self.paragraph_text(*node)[range.clone()].contains(OBJECT);
+        // shortcut: the clipboard holds only text, allow this when it can hold objects
+        if cut && selected.iter().any(objects) {
+            self.message =
+                Some("Images and other objects cannot be cut. Press Delete to remove them.".into());
+            return cx.notify();
+        }
         let lines: Vec<String> = selected
             .iter()
             .map(|(node, range)| self.paragraph_text(*node)[range.clone()].replace(OBJECT, ""))
