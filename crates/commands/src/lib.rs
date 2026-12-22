@@ -36,8 +36,14 @@ pub enum CommandError {
     NoEdits,
     #[error("the text to find or its replacement starts or ends inside a character")]
     SplitCharacter,
-    #[error("an edit needs new_text or a format with at least one value")]
+    #[error("an edit needs new_text, a format with at least one value, insert_after or delete")]
     NoChange,
+    #[error("delete cannot be combined with other changes to the paragraph")]
+    DeleteOnly,
+    #[error(
+        "the paragraph cannot be removed because no paragraph it can be joined with is next to it; replace its text with an empty text instead"
+    )]
+    CannotDelete,
     #[error(
         "the text to replace contains an object such as an image; replace the text before or after it"
     )]
@@ -178,6 +184,18 @@ pub fn commands(review: bool) -> Vec<Command> {
             false,
             format_text,
         ),
+        command(
+            "insert_paragraphs",
+            "Add paragraphs after one paragraph, with its style and alignment. Reviewed and saved like replace_text.",
+            false,
+            insert_paragraphs,
+        ),
+        command(
+            "delete_paragraph",
+            "Remove one paragraph with its text. Reviewed and saved like replace_text.",
+            false,
+            delete_paragraph,
+        ),
     ];
     all.extend(if review {
         review_commands()
@@ -197,7 +215,7 @@ fn review_commands() -> Vec<Command> {
         ),
         command(
             "propose_changes",
-            "Propose several text and format changes as one change set that the user accepts or rejects as a whole.",
+            "Propose several changes to text, format and paragraphs as one change set that the user accepts or rejects as a whole.",
             false,
             propose_changes,
         ),
@@ -334,7 +352,7 @@ fn replace_text(session: &mut Session, args: ReplaceTextArgs) -> Result<Value, C
         node: args.node,
         old_text: args.old_text,
         new_text: Some(args.new_text),
-        format: None,
+        ..Edit::default()
     };
     submit(
         session,
@@ -362,8 +380,61 @@ fn format_text(session: &mut Session, args: FormatTextArgs) -> Result<Value, Com
     let edit = Edit {
         node: args.node,
         old_text: args.text,
-        new_text: None,
         format: Some(args.format),
+        ..Edit::default()
+    };
+    submit(
+        session,
+        args.doc_id,
+        args.base_version,
+        String::new(),
+        vec![edit],
+    )
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct InsertArgs {
+    doc_id: u64,
+    /// Document version the edit is based on.
+    base_version: u64,
+    /// Paragraph to add after, from read.
+    node: u64,
+    /// One text for each new paragraph.
+    #[schemars(length(min = 1))]
+    texts: Vec<String>,
+}
+
+fn insert_paragraphs(session: &mut Session, args: InsertArgs) -> Result<Value, CommandError> {
+    let edit = Edit {
+        node: args.node,
+        insert_after: args.texts,
+        ..Edit::default()
+    };
+    submit(
+        session,
+        args.doc_id,
+        args.base_version,
+        String::new(),
+        vec![edit],
+    )
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DeleteArgs {
+    doc_id: u64,
+    /// Document version the edit is based on.
+    base_version: u64,
+    /// Paragraph to remove, from read.
+    node: u64,
+}
+
+fn delete_paragraph(session: &mut Session, args: DeleteArgs) -> Result<Value, CommandError> {
+    let edit = Edit {
+        node: args.node,
+        delete: true,
+        ..Edit::default()
     };
     submit(
         session,
@@ -433,7 +504,7 @@ impl Format {
     }
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Edit {
     /// Paragraph to edit, from read.
@@ -444,6 +515,12 @@ struct Edit {
     new_text: Option<String>,
     /// Format of the text, or of new_text when it is given.
     format: Option<Format>,
+    /// Texts of new paragraphs to add after this one, with its style and alignment.
+    #[serde(default)]
+    insert_after: Vec<String>,
+    /// Removes the paragraph. Cannot be combined with other changes to it.
+    #[serde(default)]
+    delete: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -514,7 +591,7 @@ fn submit(
     let mut scratch = (*store.snapshot()).clone();
     let mut ops = Vec::new();
     for edit in edits {
-        ops.extend(changes(&mut scratch, edit)?);
+        ops.extend(changes(&mut scratch, edit, &mut || store.new_id())?);
     }
     let tx = Transaction {
         ops,
@@ -529,7 +606,14 @@ fn submit(
 }
 
 /// The ops of one edit, already applied to `document`.
-fn changes(document: &mut Document, edit: Edit) -> Result<Vec<Op>, CommandError> {
+fn changes(
+    document: &mut Document,
+    edit: Edit,
+    new_id: &mut dyn FnMut() -> NodeId,
+) -> Result<Vec<Op>, CommandError> {
+    if edit.delete {
+        return removal(document, edit);
+    }
     let node = NodeId(edit.node);
     let text = |document: &Document| {
         let paragraph = document.paragraph(node);
@@ -578,10 +662,69 @@ fn changes(document: &mut Document, edit: Edit) -> Result<Vec<Op>, CommandError>
             add(document, Op::SetAlign { node, align })?;
         }
     }
+    let mut last = node;
+    for new in edit.insert_after {
+        let new_node = new_id();
+        let end = document.paragraph(last).map(Paragraph::text);
+        let at = end.map_or(0, |t| t.graphemes(true).count());
+        let split = Op::SplitParagraph {
+            node: last,
+            at,
+            new_node,
+        };
+        add(document, split)?;
+        if !new.is_empty() {
+            let insert = Op::ReplaceText {
+                node: new_node,
+                range: 0..0,
+                text: new,
+            };
+            add(document, insert)?;
+        }
+        last = new_node;
+    }
     if ops.is_empty() {
         return Err(CommandError::NoChange);
     }
     Ok(ops)
+}
+
+/// The ops that remove a paragraph, already applied to `document`: it is emptied and joined with
+/// a neighbour, which keeps bookmarks and refuses to cross section breaks and form controls.
+fn removal(document: &mut Document, edit: Edit) -> Result<Vec<Op>, CommandError> {
+    let other = edit.old_text.is_some() || edit.new_text.is_some() || edit.format.is_some();
+    if other || !edit.insert_after.is_empty() {
+        return Err(CommandError::DeleteOnly);
+    }
+    let node = NodeId(edit.node);
+    let all = document.paragraphs();
+    let at = all.iter().position(|p| p.id == node);
+    let at = at.ok_or(CommandError::NoSuchParagraph(edit.node))?;
+    let text = all[at].text();
+    if text.contains(OBJECT) {
+        return Err(CommandError::Object);
+    }
+    let next = all.get(at + 1).map(|p| (node, p.id));
+    let before = at.checked_sub(1).map(|i| (all[i].id, node));
+    let mut ops = Vec::new();
+    if !text.is_empty() {
+        ops.push(Op::ReplaceText {
+            node,
+            range: 0..text.graphemes(true).count(),
+            text: String::new(),
+        });
+    }
+    for op in &ops {
+        document.apply(op.clone()).map_err(CommitError::from)?;
+    }
+    for (node, next) in [next, before].into_iter().flatten() {
+        let op = Op::MergeParagraphs { node, next };
+        if document.apply(op.clone()).is_ok() {
+            ops.push(op);
+            return Ok(ops);
+        }
+    }
+    Err(CommandError::CannotDelete)
 }
 
 /// Byte range of the only occurrence of `part`, or of the whole text without one.
@@ -778,6 +921,58 @@ mod tests {
         edit(Some("ab")).unwrap();
         let text = s.document(1).unwrap().store.snapshot().paragraphs()[0].text();
         assert_eq!(text, "x\u{FFFC}");
+    }
+
+    #[test]
+    fn paragraphs_are_added_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.docx");
+        let next = "</w:p><w:p><w:r><w:t>b</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p>";
+        let body = format!(
+            r#"<w:pPr><w:pStyle w:val="S"/></w:pPr><w:r><w:t>a</w:t></w:r>{next}<w:r><w:t>c</w:t><w:drawing/></w:r>"#
+        );
+        fs::write(&path, docx(&body)).unwrap();
+        let mut s = Session::new(Origin::Cli, false);
+        call(&mut s, "open", json!({ "path": path })).unwrap();
+        let nodes = |s: &mut Session, id: u64| -> Vec<(u64, String, bool)> {
+            let d = s.document(id).unwrap().store.snapshot();
+            let all = d.paragraphs();
+            all.iter()
+                .map(|p| (p.id.0, p.text(), p.style.is_some()))
+                .collect()
+        };
+        let before = nodes(&mut s, 1);
+        let run = |s: &mut Session, name: &str, version: u64, node: u64, texts: Option<Value>| {
+            let mut args = json!({ "doc_id": 1, "base_version": version, "node": node });
+            if let Some(texts) = texts {
+                args["texts"] = texts;
+            }
+            call(s, name, args)
+        };
+        let texts = Some(json!(["x", "", "y"]));
+        run(&mut s, "insert_paragraphs", 0, before[0].0, texts).unwrap();
+        // The first one joins the paragraph after it, "b" has a table after it and joins "y".
+        run(&mut s, "delete_paragraph", 1, before[0].0, None).unwrap();
+        run(&mut s, "delete_paragraph", 2, before[1].0, None).unwrap();
+        for (node, object) in [(before[2].0, false), (before[3].0, true)] {
+            let error = run(&mut s, "delete_paragraph", 3, node, None).unwrap_err();
+            assert_eq!(matches!(error, CommandError::Object), object);
+            assert_eq!(matches!(error, CommandError::CannotDelete), !object);
+        }
+        let saved = call(&mut s, "save", json!({ "doc_id": 1 })).unwrap();
+        call(&mut s, "open", json!({ "path": saved["path"] })).unwrap();
+        let left: Vec<_> = nodes(&mut s, 2)
+            .into_iter()
+            .map(|(_, text, styled)| (text, styled))
+            .collect();
+        let expected = [
+            ("x", true),
+            ("", true),
+            ("y", true),
+            ("", false),
+            ("c\u{FFFC}", false),
+        ];
+        assert_eq!(left, expected.map(|(t, s)| (t.to_owned(), s)));
     }
 
     #[test]
