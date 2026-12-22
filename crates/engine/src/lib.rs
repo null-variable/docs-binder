@@ -1,0 +1,324 @@
+//! Transactions, undo/redo and reviewable change sets over immutable snapshots.
+
+use std::{collections::BTreeMap, sync::Arc};
+
+use model::{Document, EditError, NodeId, Op};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    User,
+    Cli,
+    Mcp { client: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transaction {
+    pub ops: Vec<Op>,
+    pub origin: Origin,
+    pub base_version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CommitError {
+    #[error("version {version} is current; paragraphs changed since the base version: {nodes:?}")]
+    Conflict { version: u64, nodes: Vec<NodeId> },
+    #[error("base version {base} is newer than the current version {version}")]
+    FutureVersion { base: u64, version: u64 },
+    #[error(transparent)]
+    Edit(#[from] EditError),
+    #[error("no pending change set {0}")]
+    NoSuchChangeSet(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeStatus {
+    Pending,
+    Accepted,
+    Rejected,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChangeSet {
+    pub description: String,
+    pub transaction: Transaction,
+    pub status: ChangeStatus,
+}
+
+struct Step {
+    ops: Vec<Op>,
+    origin: Origin,
+}
+
+/// Owns one open document.
+pub struct Store {
+    current: Arc<Document>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    /// Version at which each paragraph last changed.
+    touched: BTreeMap<NodeId, u64>,
+    change_sets: BTreeMap<u64, ChangeSet>,
+}
+
+impl Store {
+    pub fn new(document: Document) -> Self {
+        Self {
+            current: Arc::new(document),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            touched: BTreeMap::new(),
+            change_sets: BTreeMap::new(),
+        }
+    }
+
+    pub fn snapshot(&self) -> Arc<Document> {
+        self.current.clone()
+    }
+
+    /// Commits all ops or none and returns the new version.
+    pub fn commit(&mut self, tx: Transaction) -> Result<u64, CommitError> {
+        self.check_base(&tx)?;
+        let ops = self.run(tx.ops)?;
+        self.undo.push(Step {
+            ops,
+            origin: tx.origin,
+        });
+        self.redo.clear();
+        Ok(self.current.version)
+    }
+
+    /// Undoes the last transaction and returns who made it.
+    pub fn undo(&mut self) -> Result<Option<Origin>, CommitError> {
+        let Some(step) = self.undo.pop() else {
+            return Ok(None);
+        };
+        let ops = self.run(step.ops)?;
+        self.redo.push(Step {
+            ops,
+            origin: step.origin.clone(),
+        });
+        Ok(Some(step.origin))
+    }
+
+    pub fn redo(&mut self) -> Result<Option<Origin>, CommitError> {
+        let Some(step) = self.redo.pop() else {
+            return Ok(None);
+        };
+        let ops = self.run(step.ops)?;
+        self.undo.push(Step {
+            ops,
+            origin: step.origin.clone(),
+        });
+        Ok(Some(step.origin))
+    }
+
+    /// Stores a change set for review after checking that it applies cleanly now.
+    pub fn propose(&mut self, description: String, tx: Transaction) -> Result<u64, CommitError> {
+        self.check_base(&tx)?;
+        apply_all(&mut (*self.current).clone(), tx.ops.clone())?;
+        let id = self.change_sets.len() as u64 + 1;
+        self.change_sets.insert(
+            id,
+            ChangeSet {
+                description,
+                transaction: tx,
+                status: ChangeStatus::Pending,
+            },
+        );
+        Ok(id)
+    }
+
+    pub fn change_sets(&self) -> &BTreeMap<u64, ChangeSet> {
+        &self.change_sets
+    }
+
+    /// The document as it would be after accepting a change set.
+    pub fn preview(&self, id: u64) -> Result<Document, CommitError> {
+        let change = self
+            .change_sets
+            .get(&id)
+            .ok_or(CommitError::NoSuchChangeSet(id))?;
+        self.check_base(&change.transaction)?;
+        let mut document = (*self.current).clone();
+        apply_all(&mut document, change.transaction.ops.clone())?;
+        Ok(document)
+    }
+
+    /// Commits a pending change set. It stays pending when it conflicts.
+    pub fn accept(&mut self, id: u64) -> Result<u64, CommitError> {
+        let tx = self.pending(id)?.transaction.clone();
+        let version = self.commit(tx)?;
+        self.pending(id)?.status = ChangeStatus::Accepted;
+        Ok(version)
+    }
+
+    pub fn reject(&mut self, id: u64) -> Result<(), CommitError> {
+        self.pending(id)?.status = ChangeStatus::Rejected;
+        Ok(())
+    }
+
+    fn pending(&mut self, id: u64) -> Result<&mut ChangeSet, CommitError> {
+        self.change_sets
+            .get_mut(&id)
+            .filter(|c| c.status == ChangeStatus::Pending)
+            .ok_or(CommitError::NoSuchChangeSet(id))
+    }
+
+    // shortcut: any edit to the same paragraph conflicts, shift offsets when live typing and AI edits overlap in the GUI
+    fn check_base(&self, tx: &Transaction) -> Result<(), CommitError> {
+        let version = self.current.version;
+        if tx.base_version > version {
+            return Err(CommitError::FutureVersion {
+                base: tx.base_version,
+                version,
+            });
+        }
+        let mut nodes: Vec<NodeId> = tx
+            .ops
+            .iter()
+            .map(Op::node)
+            .filter(|n| self.touched.get(n).is_some_and(|v| *v > tx.base_version))
+            .collect();
+        nodes.sort();
+        nodes.dedup();
+        if nodes.is_empty() {
+            Ok(())
+        } else {
+            Err(CommitError::Conflict { version, nodes })
+        }
+    }
+
+    /// Applies ops as one new version and returns the inverse ops.
+    fn run(&mut self, ops: Vec<Op>) -> Result<Vec<Op>, EditError> {
+        let mut next = (*self.current).clone();
+        let inverse = apply_all(&mut next, ops)?;
+        next.version += 1;
+        for op in &inverse {
+            self.touched.insert(op.node(), next.version);
+        }
+        self.current = Arc::new(next);
+        Ok(inverse)
+    }
+}
+
+fn apply_all(document: &mut Document, ops: Vec<Op>) -> Result<Vec<Op>, EditError> {
+    let mut inverse = ops
+        .into_iter()
+        .map(|op| document.apply(op))
+        .collect::<Result<Vec<_>, _>>()?;
+    inverse.reverse();
+    Ok(inverse)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::{Block, Inline, Paragraph};
+    use proptest::prelude::*;
+
+    fn store(texts: &[&str]) -> Store {
+        let blocks = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                Arc::new(Block::Paragraph(Paragraph {
+                    id: NodeId(i as u64),
+                    style: None,
+                    inlines: vec![Inline::Text {
+                        text: (*text).into(),
+                        format: None,
+                    }],
+                    source: 0..0,
+                }))
+            })
+            .collect();
+        Store::new(Document { version: 0, blocks })
+    }
+
+    fn edit(
+        node: u64,
+        range: std::ops::Range<usize>,
+        text: &str,
+        base_version: u64,
+    ) -> Transaction {
+        Transaction {
+            ops: vec![Op::ReplaceText {
+                node: NodeId(node),
+                range,
+                text: text.into(),
+            }],
+            origin: Origin::User,
+            base_version,
+        }
+    }
+
+    #[test]
+    fn stale_edit_conflicts_only_on_the_same_paragraph() {
+        let mut s = store(&["one", "two"]);
+        s.commit(edit(0, 0..3, "ONE", 0)).unwrap();
+        s.commit(edit(1, 0..3, "TWO", 0)).unwrap();
+        assert_eq!(
+            s.commit(edit(0, 0..1, "x", 0)),
+            Err(CommitError::Conflict {
+                version: 2,
+                nodes: vec![NodeId(0)]
+            })
+        );
+    }
+
+    #[test]
+    fn failed_transaction_changes_nothing() {
+        let mut s = store(&["one"]);
+        let mut tx = edit(0, 0..1, "x", 0);
+        tx.ops.extend(edit(0, 0..99, "", 0).ops);
+        let before = s.snapshot();
+        assert!(s.commit(tx).is_err());
+        assert_eq!(s.snapshot(), before);
+    }
+
+    #[test]
+    fn change_set_applies_only_when_accepted() {
+        let mut s = store(&["one"]);
+        let id = s.propose("rename".into(), edit(0, 0..3, "two", 0)).unwrap();
+        assert_eq!(s.snapshot().paragraphs()[0].text(), "one");
+        s.accept(id).unwrap();
+        assert_eq!(s.snapshot().paragraphs()[0].text(), "two");
+        assert_eq!(s.accept(id), Err(CommitError::NoSuchChangeSet(id)));
+        s.undo().unwrap();
+        assert_eq!(s.snapshot().paragraphs()[0].text(), "one");
+    }
+
+    #[test]
+    fn conflicting_change_set_stays_pending() {
+        let mut s = store(&["one"]);
+        let id = s.propose("rename".into(), edit(0, 0..3, "two", 0)).unwrap();
+        s.commit(edit(0, 0..0, "!", 0)).unwrap();
+        assert!(matches!(s.accept(id), Err(CommitError::Conflict { .. })));
+        assert_eq!(s.change_sets()[&id].status, ChangeStatus::Pending);
+    }
+
+    proptest! {
+        #[test]
+        fn undo_all_then_redo_all(
+            edits in prop::collection::vec(
+                (0u64..2, 0usize..12, 0usize..4, "[a가\u{301}\u{1F1F0}]{0,3}"),
+                1..30,
+            )
+        ) {
+            let mut s = store(&["hello", "안녕하세요"]);
+            let original = s.snapshot().blocks.clone();
+            for (node, start, len, text) in edits {
+                let version = s.snapshot().version;
+                // Out-of-range edits are rejected and must leave no trace.
+                let _ = s.commit(edit(node, start..start + len, &text, version));
+            }
+            let edited = s.snapshot().blocks.clone();
+            while s.undo().unwrap().is_some() {}
+            prop_assert_eq!(&s.snapshot().blocks, &original);
+            while s.redo().unwrap().is_some() {}
+            prop_assert_eq!(&s.snapshot().blocks, &edited);
+        }
+    }
+}
