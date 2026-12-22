@@ -22,7 +22,7 @@ const HALF_POINT: i32 = 50;
 // shortcut: tab stops of the document are not read, use them when a document shows it
 const TAB: i32 = 720 * TWIP;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Line {
     /// Byte offsets in the text of the paragraph.
     pub range: Range<usize>,
@@ -35,7 +35,7 @@ pub struct Line {
 }
 
 /// Glyphs of one font, size and look within a line.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GlyphRun {
     /// `None` when no font on this computer can show the text.
     pub face: Option<FaceId>,
@@ -54,7 +54,7 @@ pub struct GlyphRun {
     pub glyphs: Vec<Glyph>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Glyph {
     pub id: u32,
     /// From the left edge of the paragraph's area.
