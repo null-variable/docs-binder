@@ -9,7 +9,7 @@ use skrifa::{
     instance::{LocationRef, Size},
 };
 
-use crate::names;
+use crate::{TWIP, names};
 
 /// Index of a loaded font face.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -25,6 +25,8 @@ pub struct Face {
     units_per_em: f32,
     ascent: f32,
     descent: f32,
+    /// Word makes lines higher for fonts that say they cover Japanese, Chinese or Korean code pages.
+    is_higher: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -160,14 +162,10 @@ impl Fonts {
             return None;
         }
         // Word puts the recommended gap between lines above the text.
-        let mut ascent = metrics.ascent + metrics.leading;
-        // Word makes lines higher for fonts that say they cover Japanese, Chinese or Korean code pages.
+        let ascent = metrics.ascent + metrics.leading;
         let pages = skrifa::raw::TableProvider::os2(&font)
             .ok()
             .and_then(|os2| os2.ul_code_page_range_1());
-        if pages.is_some_and(|pages| pages & (0b1111 << 17) != 0) {
-            ascent += (ascent - metrics.descent) * 0.27;
-        }
         let shaper = ShaperData::new(&font);
         Some(Face {
             index,
@@ -177,6 +175,7 @@ impl Fonts {
             units_per_em: metrics.units_per_em.into(),
             ascent,
             descent: -metrics.descent,
+            is_higher: pages.is_some_and(|pages| pages & (0b1111 << 17) != 0),
             data,
         })
     }
@@ -191,10 +190,15 @@ impl Face {
         self.font().charmap().map(c).is_some()
     }
 
-    /// Height above and below the baseline at a text size, in the unit of `size`.
+    /// Height above and below the baseline at a text size, both in layout units.
     pub fn extents(&self, size: i32) -> (i32, i32) {
-        let scaled = |v: f32| (v * size as f32 / self.units_per_em).round() as i32;
-        (scaled(self.ascent), scaled(self.descent))
+        // The reference PDFs have lines of whole twips. Smaller parts add up to a line on a long page.
+        let scaled = |v: f32| (v * size as f32 / self.units_per_em / TWIP as f32).round() as i32;
+        let (mut ascent, descent) = (scaled(self.ascent), scaled(self.descent));
+        if self.is_higher {
+            ascent += ((ascent + descent) * 27 + 50) / 100;
+        }
+        (ascent * TWIP, descent * TWIP)
     }
 
     // shortcut: text always runs from left to right, order the runs when `bidi` is read

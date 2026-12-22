@@ -383,9 +383,6 @@ impl Shaped {
         let (ascent, descent) = extents
             .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
             .unwrap_or((self.runs[empty].ascent, self.runs[empty].descent));
-        // The reference PDFs have lines of whole twips. Smaller parts add up to a line on a long page.
-        let whole = |v: i32| (v + TWIP / 2) / TWIP * TWIP;
-        let (ascent, descent) = (whole(ascent), whole(descent));
         let single = ascent + descent;
         let height = match spacing {
             None => single,
