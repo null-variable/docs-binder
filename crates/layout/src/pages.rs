@@ -61,6 +61,8 @@ impl Item {
 struct Piece {
     before: i32,
     height: i32,
+    /// Part of the height that may hang over the end of a page.
+    spare: i32,
     after: i32,
     items: Vec<Item>,
     /// Stays on one page with the piece after it.
@@ -192,6 +194,7 @@ fn pieces(
                     out.push(Piece {
                         before: 0,
                         height,
+                        spare: 0,
                         after: 0,
                         items,
                         with_next: false,
@@ -213,6 +216,7 @@ fn pieces(
                     0
                 },
                 height: line.height,
+                spare: line.spare,
                 after: if i + 1 == count {
                     space(format.space_after)
                 } else {
@@ -318,10 +322,10 @@ fn fitting(pieces: &[Piece], room: i32, force: bool) -> (usize, i32) {
         // The last piece goes on if the space below it does not fit, but a single one may stay.
         let is_last = i > 0 && i + 1 == pieces.len();
         let needed = if is_last { below } else { end };
-        if needed > room && !(force && i == 0) {
+        if needed.saturating_sub(piece.spare) > room && !(force && i == 0) {
             return (i, height);
         }
-        height = below.min(room.max(end));
+        height = below.min(room.max(end.saturating_sub(piece.spare)));
     }
     (pieces.len(), height)
 }
@@ -452,9 +456,10 @@ impl Flow {
                 end += 1;
             }
             let height = |pieces: &[Piece]| {
-                pieces.iter().fold(0i32, |a, p| {
+                let all = pieces.iter().fold(0i32, |a, p| {
                     a.saturating_add(p.before).saturating_add(p.height)
-                })
+                });
+                all.saturating_sub(pieces.last().map_or(0, |p| p.spare))
             };
             let room = self.bottom() - self.y;
             let page = self.bottom() - self.section.top as i32 * TWIP;
@@ -540,7 +545,9 @@ impl Flow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use model::{Cell, Inline, OpaqueKind, Paragraph, ParagraphFormat, Row, RunFormat};
+    use model::{
+        Cell, Inline, LineSpacing, OpaqueKind, Paragraph, ParagraphFormat, Row, RunFormat,
+    };
 
     fn text(id: u64, text: &str) -> Paragraph {
         Paragraph {
@@ -628,6 +635,10 @@ mod tests {
         let pages = lines(blocks, Styles::default());
         assert_eq!(pages[0][0], (1, 1000));
         assert_eq!(pages[1], [(2, 500)]);
+        // Room that line spacing adds below the last line may hang over the end.
+        let mut multiple = text(1, "a\na\na\na");
+        multiple.format.line_spacing = Some(LineSpacing::Multiple(250));
+        assert_eq!(all(vec![Block::Paragraph(multiple)]), [vec![1; 4]]);
     }
 
     #[test]

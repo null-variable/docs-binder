@@ -30,6 +30,8 @@ pub struct Line {
     pub height: i32,
     /// Distance from the top of the line.
     pub baseline: i32,
+    /// Part of the height, below the text, that may hang over the end of a page.
+    pub spare: i32,
     /// What follows goes on a new page.
     pub ends_page: bool,
     pub runs: Vec<GlyphRun>,
@@ -350,7 +352,7 @@ impl Shaped {
             align(atoms, &mut placed, left, edge, format.align, is_last);
 
             let ends_page = atoms.last().is_some_and(|a| a.kind == Kind::PageBreak);
-            let (baseline, height) = self.height(atoms, empty, format.line_spacing);
+            let (baseline, height, spare) = self.height(atoms, empty, format.line_spacing);
             let room = (edge - left).max(0);
             let end_x = match (placed.last(), format.align.unwrap_or_default()) {
                 (Some((x, advance)), _) => x + advance,
@@ -363,6 +365,7 @@ impl Shaped {
                 range: at(start)..at(end),
                 height,
                 baseline,
+                spare,
                 ends_page,
                 runs: self.glyph_runs(atoms, &placed),
                 stops: stops.collect(),
@@ -376,8 +379,13 @@ impl Shaped {
         }
     }
 
-    /// Distance from the top to the baseline and to the bottom.
-    fn height(&self, atoms: &[Atom], empty: usize, spacing: Option<LineSpacing>) -> (i32, i32) {
+    /// Distance from the top to the baseline and to the bottom, and the room added below the text.
+    fn height(
+        &self,
+        atoms: &[Atom],
+        empty: usize,
+        spacing: Option<LineSpacing>,
+    ) -> (i32, i32, i32) {
         let used = atoms.iter().map(|a| &self.runs[a.run]);
         let extents = used.map(|run| (run.ascent, run.descent));
         let (ascent, descent) = extents
@@ -394,7 +402,11 @@ impl Shaped {
         };
         // Word adds the room of a multiple below the text, and any other room above it.
         let is_below = matches!(spacing, Some(LineSpacing::Multiple(_))) && height > single;
-        (if is_below { ascent } else { height - descent }, height)
+        if is_below {
+            (ascent, height, height - single)
+        } else {
+            (height - descent, height, 0)
+        }
     }
 
     fn glyph_runs(&self, atoms: &[Atom], placed: &[(i32, i32)]) -> Vec<GlyphRun> {
