@@ -1,0 +1,18 @@
+[package]
+name = "layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fontdb = "0.24.0"
+harfrust = "0.12.0"
+icu_segmenter = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+model = { path = "../model" }
+# The version that shares its font types with harfrust.
+skrifa = "0.44.0"
