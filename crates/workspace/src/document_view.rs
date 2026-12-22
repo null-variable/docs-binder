@@ -1,0 +1,625 @@
+//! Window content: the document, and the pending suggestions beside it.
+
+use std::{collections::BTreeSet, sync::Arc};
+
+use engine::{ChangeStatus, CommitError, Origin, Store};
+use gpui::{
+    AnyElement, ClickEvent, Context, Div, FocusHandle, FontWeight, HighlightStyle, IntoElement,
+    ListAlignment, ListState, PromptLevel, Render, Role, SharedString, Stateful,
+    StrikethroughStyle, StyledText, UnderlineStyle, Window, div, list, prelude::*, px, rgb,
+};
+use model::{Block, Document, NodeId, Op, Paragraph};
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::{Redo, SaveCopy, SharedSession, Undo, lock};
+
+const SURFACE: u32 = 0xffffff;
+const CANVAS: u32 = 0xf4f4f2;
+const LINE: u32 = 0xe8e7e4;
+const TEXT: u32 = 0x1c1b19;
+const MUTED: u32 = 0x6f6c66;
+const ACCENT: u32 = 0x2563eb;
+const AI: u32 = 0x7c3aed;
+const AI_SOFT: u32 = 0xf4efff;
+const RED: u32 = 0xc2261d;
+
+#[derive(Debug, Clone, PartialEq)]
+struct Diff {
+    before: String,
+    removed: String,
+    added: String,
+    after: String,
+}
+
+impl Diff {
+    /// One changed region between the common start and the common end, in whole words:
+    /// `412 → 438` is readable, `12 → 38` is not.
+    fn new(old: &str, new: &str) -> Self {
+        let old: Vec<&str> = old.split_word_bounds().collect();
+        let new: Vec<&str> = new.split_word_bounds().collect();
+        let start = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+        let end = old[start..]
+            .iter()
+            .rev()
+            .zip(new[start..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        Self {
+            before: old[..start].concat(),
+            removed: old[start..old.len() - end].concat(),
+            added: new[start..new.len() - end].concat(),
+            after: old[old.len() - end..].concat(),
+        }
+    }
+}
+
+struct Change {
+    id: u64,
+    author: SharedString,
+    description: SharedString,
+    /// The error when the change no longer applies.
+    edits: Result<Vec<(NodeId, Diff)>, SharedString>,
+}
+
+fn pending(store: &Store) -> Vec<Change> {
+    let current = store.snapshot();
+    store
+        .change_sets()
+        .iter()
+        .filter(|(_, c)| c.status == ChangeStatus::Pending)
+        .map(|(&id, c)| Change {
+            id,
+            author: match &c.transaction.origin {
+                Origin::Mcp { client } if !client.is_empty() => client.clone().into(),
+                _ => "AI".into(),
+            },
+            description: c.description.clone().into(),
+            edits: match store.preview(id) {
+                Ok(next) => {
+                    let nodes: BTreeSet<NodeId> = c.transaction.ops.iter().map(Op::node).collect();
+                    let text = |d: &Document, n| d.paragraph(n).map(Paragraph::text);
+                    Ok(nodes
+                        .into_iter()
+                        .filter_map(|n| Some((n, Diff::new(&text(&current, n)?, &text(&next, n)?))))
+                        .collect())
+                }
+                Err(CommitError::Conflict { .. }) => {
+                    Err("The text changed after this suggestion was made.".into())
+                }
+                Err(e) => Err(e.to_string().into()),
+            },
+        })
+        .collect()
+}
+
+pub struct DocumentView {
+    session: SharedSession,
+    id: u64,
+    document: Arc<Document>,
+    changes: Vec<Change>,
+    modified: bool,
+    message: Option<SharedString>,
+    // shortcut: a table is one list item, split it by rows when large tables scroll slowly
+    blocks: ListState,
+    focus: FocusHandle,
+}
+
+impl DocumentView {
+    pub fn new(
+        session: SharedSession,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut document = Arc::new(Document {
+            version: 0,
+            blocks: Vec::new(),
+        });
+        if let Ok(open) = lock(&session).document(id) {
+            document = open.store.snapshot();
+            let name = open.path.file_name().unwrap_or_default().to_string_lossy();
+            window.set_window_title(&name);
+        }
+        cx.on_release(|this, _| {
+            lock(&this.session).documents.remove(&this.id);
+        })
+        .detach();
+        let view = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            view.update(cx, |this, cx| this.may_close(window, cx))
+                .unwrap_or(true)
+        });
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        // A card's button disappears with the card, and shortcuts need a focused element.
+        cx.on_focus_lost(window, |this, window, cx| window.focus(&this.focus, cx))
+            .detach();
+        let mut this = Self {
+            session,
+            id,
+            blocks: ListState::new(document.blocks.len(), ListAlignment::Top, px(600.)),
+            document,
+            changes: Vec::new(),
+            modified: false,
+            message: None,
+            focus,
+        };
+        this.refresh(cx);
+        this
+    }
+
+    /// Takes over the current state of the document from the session.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if let Ok(open) = lock(&self.session).document(self.id) {
+            self.document = open.store.snapshot();
+            self.changes = pending(&open.store);
+            self.modified = open.is_modified();
+        }
+        self.blocks.remeasure();
+        cx.notify();
+    }
+
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.refresh(cx);
+        if !self.modified {
+            return true;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Close without saving?",
+            Some("The changes to this document are not saved."),
+            &["Close Without Saving", "Cancel"],
+            cx,
+        );
+        window
+            .spawn(cx, async move |cx| {
+                if answer.await == Ok(0) {
+                    // Fails only when the window is already gone.
+                    let _ = cx.update(|window, _| window.remove_window());
+                }
+            })
+            .detach();
+        false
+    }
+
+    fn edit<T>(
+        &mut self,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Store) -> Result<T, CommitError>,
+    ) {
+        let result = match lock(&self.session).document(self.id) {
+            Ok(open) => run(&mut open.store).map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        self.message = result.err().map(Into::into);
+        self.refresh(cx);
+    }
+
+    fn accept_all(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<u64> = self
+            .changes
+            .iter()
+            .filter(|c| c.edits.is_ok())
+            .map(|c| c.id)
+            .collect();
+        self.edit(cx, |store| {
+            // A conflict leaves only its own change set pending.
+            let results: Vec<_> = ids.into_iter().map(|id| store.accept(id)).collect();
+            results.into_iter().collect::<Result<Vec<_>, _>>()
+        });
+    }
+
+    fn save_copy(&mut self, cx: &mut Context<Self>) {
+        let (session, id) = (self.session.clone(), self.id);
+        let saved = cx
+            .background_executor()
+            .spawn(async move { lock(&session).save(id) });
+        cx.spawn(async move |this, cx| {
+            let message = match saved.await {
+                Ok(path) => format!("Saved as {}", path.display()),
+                Err(e) => format!("Not saved: {e}"),
+            };
+            // Fails only when the window is already gone.
+            let _ = this.update(cx, |this, cx| {
+                this.message = Some(message.into());
+                this.refresh(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn block(&self, block: &Block) -> AnyElement {
+        match block {
+            Block::Paragraph(p) => self.paragraph(p).into_any_element(),
+            Block::Table(t) => div()
+                .w_full()
+                .my(px(6.))
+                .flex()
+                .flex_col()
+                .border_1()
+                .border_color(rgb(MUTED))
+                .children(t.rows.iter().map(|row| {
+                    div().flex().children(row.iter().map(|cell| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(8.))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .children(cell.iter().map(|b| self.block(b)))
+                    }))
+                }))
+                .into_any_element(),
+        }
+    }
+
+    // shortcut: only headings differ in size, use the real run formatting once the layout engine exists
+    fn paragraph(&self, p: &Paragraph) -> Div {
+        let size = match p.style.as_deref() {
+            Some("Title") => 24.,
+            Some("Heading1") => 20.,
+            Some("Heading2") => 17.,
+            _ => 14.,
+        };
+        let diff = self
+            .changes
+            .iter()
+            .filter_map(|c| c.edits.as_ref().ok())
+            .flatten()
+            .find(|(node, _)| *node == p.id);
+        let text = match diff {
+            Some((_, d)) => styled(&[
+                (&d.before, Mark::None),
+                (&d.removed, Mark::Removed),
+                (&d.added, Mark::Added),
+                (&d.after, Mark::None),
+            ]),
+            None => StyledText::new(p.text()),
+        };
+        div()
+            .py(px(4.))
+            .min_h(px(size * 1.7 + 8.))
+            .text_size(px(size))
+            .line_height(px(size * 1.7))
+            .child(text)
+    }
+
+    fn card(&self, change: &Change, cx: &mut Context<Self>) -> Div {
+        let id = change.id;
+        let mut card = div()
+            .p(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .rounded(px(10.))
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .text_color(rgb(AI))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(change.author.clone()),
+            );
+        if !change.description.is_empty() {
+            card = card.child(change.description.clone());
+        }
+        let mut buttons = div().flex().gap(px(6.));
+        match &change.edits {
+            Ok(edits) => {
+                card = card.children(edits.iter().map(|(_, d)| {
+                    let arrow = if d.removed.is_empty() || d.added.is_empty() {
+                        ""
+                    } else {
+                        " → "
+                    };
+                    div().child(styled(&[
+                        (&d.removed, Mark::Removed),
+                        (arrow, Mark::None),
+                        (&d.added, Mark::Added),
+                    ]))
+                }));
+                buttons = buttons.child(
+                    button(("accept", id), "Apply", true)
+                        .debug_selector(|| format!("accept-{id}"))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.edit(cx, |store| store.accept(id));
+                        })),
+                );
+            }
+            Err(e) => card = card.child(div().text_color(rgb(RED)).child(e.clone())),
+        }
+        card.child(
+            buttons.child(
+                button(("reject", id), "Dismiss", false)
+                    .debug_selector(|| format!("reject-{id}"))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.edit(cx, |store| store.reject(id));
+                    })),
+            ),
+        )
+    }
+}
+
+impl Render for DocumentView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_window_edited(self.modified);
+        let status = match &self.message {
+            Some(message) => message.clone(),
+            None if self.modified => "Not saved".into(),
+            None => "".into(),
+        };
+        let bar =
+            div()
+                .h(px(44.))
+                .flex_none()
+                .px(px(16.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .bg(rgb(SURFACE))
+                .border_b_1()
+                .border_color(rgb(LINE))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(MUTED))
+                        .child(status),
+                )
+                .child(button("undo", "Undo", false).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.edit(cx, Store::undo)),
+                ))
+                .child(
+                    button("save", "Save a Copy", false)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_copy(cx))),
+                );
+
+        let page = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(720.))
+                    .h_full()
+                    .px(px(56.))
+                    .bg(rgb(SURFACE))
+                    .child(
+                        list(
+                            self.blocks.clone(),
+                            cx.processor(|this, i: usize, _, _| {
+                                match this.document.blocks.get(i) {
+                                    Some(block) => this.block(block),
+                                    None => div().into_any_element(),
+                                }
+                            }),
+                        )
+                        .size_full()
+                        .py(px(40.)),
+                    ),
+            );
+
+        let mut body = div().flex_1().min_h_0().flex().child(page);
+        if !self.changes.is_empty() {
+            let cards: Vec<Div> = self.changes.iter().map(|c| self.card(c, cx)).collect();
+            let count = cards.len();
+            body = body.child(
+                div()
+                    .id("suggestions")
+                    .w(px(300.))
+                    .flex_none()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .p(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(match count {
+                                1 => "1 suggestion".to_owned(),
+                                n => format!("{n} suggestions"),
+                            })
+                            .child(button("accept-all", "Apply All", false).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.accept_all(cx)),
+                            )),
+                    )
+                    .children(cards),
+            );
+        }
+
+        div()
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &Undo, _, cx| this.edit(cx, Store::undo)))
+            .on_action(cx.listener(|this, _: &Redo, _, cx| this.edit(cx, Store::redo)))
+            .on_action(cx.listener(|this, _: &SaveCopy, _, cx| this.save_copy(cx)))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(CANVAS))
+            .text_size(px(13.))
+            .text_color(rgb(TEXT))
+            .child(bar)
+            .child(body)
+    }
+}
+
+fn button(id: impl Into<gpui::ElementId>, label: &'static str, primary: bool) -> Stateful<Div> {
+    let (background, color) = if primary {
+        (TEXT, SURFACE)
+    } else {
+        (SURFACE, TEXT)
+    };
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .tab_index(0)
+        .flex_none()
+        .px(px(10.))
+        .py(px(4.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(rgb(LINE))
+        .focus_visible(|s| s.border_color(rgb(ACCENT)))
+        .bg(rgb(background))
+        .text_color(rgb(color))
+        .cursor_pointer()
+        .child(label)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mark {
+    None,
+    Removed,
+    Added,
+}
+
+fn styled(parts: &[(&str, Mark)]) -> StyledText {
+    let mut text = String::new();
+    let mut highlights = Vec::new();
+    for &(part, mark) in parts {
+        let start = text.len();
+        text.push_str(part);
+        if part.is_empty() || mark == Mark::None {
+            continue;
+        }
+        let style = if mark == Mark::Removed {
+            HighlightStyle {
+                color: Some(rgb(RED).into()),
+                strikethrough: Some(StrikethroughStyle {
+                    thickness: px(1.),
+                    color: Some(rgb(RED).into()),
+                }),
+                ..Default::default()
+            }
+        } else {
+            HighlightStyle {
+                color: Some(rgb(AI).into()),
+                background_color: Some(rgb(AI_SOFT).into()),
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(rgb(AI).into()),
+                    wavy: false,
+                }),
+                ..Default::default()
+            }
+        };
+        highlights.push((start..text.len(), style));
+    }
+    StyledText::new(text).with_highlights(highlights)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commands::{OpenDocument, Session};
+    use engine::Transaction;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use std::{
+        io::{Cursor, Write},
+        sync::Mutex,
+    };
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    fn diff_keeps_common_ends_and_whole_words() {
+        let diff = |old, new| {
+            let d = Diff::new(old, new);
+            [d.before, d.removed, d.added, d.after]
+        };
+        assert_eq!(
+            diff("총 412건임", "총 438건임"),
+            ["총 ", "412건임", "438건임", ""]
+        );
+        assert_eq!(diff("a a", "a a a"), ["a a", "", " a", ""]);
+        assert_eq!(diff("e", "e\u{301}"), ["", "e", "e\u{301}", ""]);
+    }
+
+    fn session(dir: &std::path::Path) -> SharedSession {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, content) in [
+            (
+                "_rels/.rels",
+                r#"<Relationships><Relationship Type="x/officeDocument" Target="word/document.xml"/></Relationships>"#,
+            ),
+            (
+                "word/document.xml",
+                "<w:document><w:body><w:p><w:r><w:t>one</w:t></w:r></w:p></w:body></w:document>",
+            ),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        let path = dir.join("a.docx");
+        std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+        let mut session = Session::new(Origin::User, true);
+        session.add(OpenDocument::read(path).unwrap());
+        Arc::new(Mutex::new(session))
+    }
+
+    fn propose(session: &SharedSession, text: &str) {
+        let mut session = lock(session);
+        let store = &mut session.document(1).unwrap().store;
+        let node = store.snapshot().paragraphs()[0].id;
+        let tx = Transaction {
+            ops: vec![Op::ReplaceText {
+                node,
+                range: 0..3,
+                text: text.into(),
+            }],
+            origin: Origin::Mcp {
+                client: "test".into(),
+            },
+            base_version: 0,
+        };
+        store.propose(String::new(), tx).unwrap();
+    }
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(bounds.center(), Modifiers::default());
+    }
+
+    #[gpui::test]
+    fn user_decides_on_suggestions_and_unsaved_changes(cx: &mut TestAppContext) {
+        cx.update(crate::bind_keys);
+        let dir = tempfile::tempdir().unwrap();
+        let session = session(dir.path());
+        propose(&session, "two");
+        propose(&session, "three");
+        let (view, cx) =
+            cx.add_window_view(|window, cx| DocumentView::new(session.clone(), 1, window, cx));
+        let text = || {
+            lock(&session)
+                .document(1)
+                .unwrap()
+                .store
+                .snapshot()
+                .paragraphs()[0]
+                .text()
+        };
+
+        assert_eq!(text(), "one");
+        click(cx, "accept-1");
+        assert_eq!(text(), "two");
+        // The second suggestion was made for text that is gone now.
+        assert!(cx.debug_bounds("accept-2").is_none());
+        click(cx, "reject-2");
+        view.read_with(cx, |view, _| assert!(view.changes.is_empty()));
+
+        assert!(!cx.simulate_close());
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.dispatch_action(Undo);
+        assert_eq!(text(), "one");
+    }
+}
