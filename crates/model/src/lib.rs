@@ -255,8 +255,6 @@ pub enum EditError {
         end: usize,
         len: usize,
     },
-    #[error("the range contains an object that text editing would destroy")]
-    ObjectInRange,
     #[error("a paragraph cannot be split inside a link or field")]
     SplitInside,
     #[error("paragraph {} does not directly follow the one before it", .0.0)]
@@ -621,13 +619,11 @@ impl Paragraph {
                 .position(|(inline, span)| matches!(inline, Inline::Text { .. }) && test(span))
         };
         let at_start = |s: &Range<usize>| s.start <= start && start < s.end;
-        let host = if start < end {
-            hosts(&at_start)
-        } else {
-            hosts(&|s| s.start < start && start <= s.end)
-                .or_else(|| hosts(&at_start))
-                .or_else(|| hosts(&|s| s.start == start))
-        };
+        let replaced = if start < end { hosts(&at_start) } else { None };
+        let host = replaced
+            .or_else(|| hosts(&|s| s.start < start && start <= s.end))
+            .or_else(|| hosts(&at_start))
+            .or_else(|| hosts(&|s| s.start == start));
 
         let mut out = Vec::with_capacity(self.inlines.len() + 1);
         let mut pending = host.is_none() && !new.is_empty();
@@ -654,10 +650,10 @@ impl Paragraph {
                     }
                 }
                 Inline::Opaque { kind, .. } => {
-                    if *kind == OpaqueKind::Object && start < span.end && span.start < end {
-                        return Err(EditError::ObjectInRange);
+                    let selected = start < span.end && span.start < end;
+                    if *kind != OpaqueKind::Object || !selected {
+                        out.push(inline.clone());
                     }
-                    out.push(inline.clone());
                 }
             }
         }
@@ -738,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn objects_survive_edits() {
+    fn only_selected_objects_are_deleted() {
         let image = Inline::Opaque {
             source: 9..10,
             kind: OpaqueKind::Object,
@@ -747,12 +743,25 @@ mod tests {
             source: 7..8,
             kind: OpaqueKind::Hidden,
         };
-        let mut d = doc(vec![text("ab", 0), bookmark.clone(), text("c", 5), image]);
+        let c = text("c", 5);
+        let mut d = doc(vec![
+            text("ab", 0),
+            bookmark.clone(),
+            c.clone(),
+            image.clone(),
+        ]);
         let before = d.clone();
-        assert_eq!(d.apply(replace(2..4, "")), Err(EditError::ObjectInRange));
-        assert_eq!(d, before);
-        d.apply(replace(0..3, "")).unwrap();
-        assert_eq!(d.paragraph(NodeId(1)).unwrap().inlines[0], bookmark);
+        for (range, new, left) in [
+            (0..3, "", vec![bookmark.clone(), image]),
+            (2..4, "", vec![text("ab", 0), bookmark.clone()]),
+            // Text in place of an object looks like the text before it.
+            (3..4, "x", vec![text("ab", 0), bookmark, text("cx", 5)]),
+        ] {
+            let undo = d.apply(replace(range, new)).unwrap();
+            assert_eq!(d.paragraphs()[0].inlines, left);
+            d.apply(undo).unwrap();
+            assert_eq!(d, before);
+        }
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::{
 
 use codec_docx::{Docx, DocxError};
 use engine::{CommitError, Origin, Store, Transaction};
-use model::{Align, CharFormat, Document, Inline, NodeId, Op, Paragraph};
+use model::{Align, CharFormat, Document, Inline, NodeId, OBJECT, Op, Paragraph};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -38,6 +38,10 @@ pub enum CommandError {
     SplitCharacter,
     #[error("an edit needs new_text or a format with at least one value")]
     NoChange,
+    #[error(
+        "the text to replace contains an object such as an image; replace the text before or after it"
+    )]
+    Object,
     #[error("there is no text to format")]
     NothingToFormat,
     #[error("color must be six hex digits such as C00000, not {0:?}")]
@@ -542,6 +546,10 @@ fn changes(document: &mut Document, edit: Edit) -> Result<Vec<Op>, CommandError>
     let before = text(document)?;
     let mut bytes = find(&before, edit.old_text.as_deref())?;
     if let Some(new) = edit.new_text {
+        // A client sees only a placeholder, so it must not delete what it stands for.
+        if before[bytes.clone()].contains(OBJECT) {
+            return Err(CommandError::Object);
+        }
         let range = characters(&before, &bytes)?;
         bytes.end = bytes.start + new.len();
         let text = new;
@@ -662,16 +670,19 @@ mod tests {
     }
 
     fn sample() -> Vec<u8> {
+        docx("<w:r><w:t>가나 가나 e\u{301}</w:t></w:r>")
+    }
+
+    /// A document of one paragraph.
+    fn docx(runs: &str) -> Vec<u8> {
+        let document = format!("<w:document><w:body><w:p>{runs}</w:p></w:body></w:document>");
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         for (name, content) in [
             (
                 "_rels/.rels",
                 r#"<Relationships><Relationship Type="x/officeDocument" Target="word/document.xml"/></Relationships>"#,
             ),
-            (
-                "word/document.xml",
-                "<w:document><w:body><w:p><w:r><w:t>가나 가나 e\u{301}</w:t></w:r></w:p></w:body></w:document>",
-            ),
+            ("word/document.xml", document.as_str()),
         ] {
             zip.start_file(name, SimpleFileOptions::default()).unwrap();
             zip.write_all(content.as_bytes()).unwrap();
@@ -749,6 +760,24 @@ mod tests {
         assert!(pieces.contains(&changed));
         let text: String = pieces.iter().filter_map(|p| p["text"].as_str()).collect();
         assert_eq!(p["text"], text);
+    }
+
+    #[test]
+    fn clients_cannot_delete_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.docx");
+        fs::write(&path, docx("<w:r><w:t>ab</w:t><w:drawing/></w:r>")).unwrap();
+        let mut s = Session::new(Origin::Cli, false);
+        call(&mut s, "open", json!({ "path": path })).unwrap();
+        let mut edit = |old: Option<&str>| {
+            let args = json!({ "doc_id": 1, "base_version": 0, "node": 1, "old_text": old, "new_text": "x" });
+            call(&mut s, "replace_text", args)
+        };
+        assert!(matches!(edit(None), Err(CommandError::Object)));
+        assert!(matches!(edit(Some("b\u{FFFC}")), Err(CommandError::Object)));
+        edit(Some("ab")).unwrap();
+        let text = s.document(1).unwrap().store.snapshot().paragraphs()[0].text();
+        assert_eq!(text, "x\u{FFFC}");
     }
 
     #[test]

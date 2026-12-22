@@ -728,6 +728,11 @@ mod tests {
         ] {
             assert!(xml.contains(kept), "{kept} missing in {xml}");
         }
+        let xml = edit(body, 0, 1..2, "");
+        assert!(
+            !xml.contains("drawing") && xml.contains("bookmarkEnd"),
+            "{xml}"
+        );
     }
 
     #[test]
