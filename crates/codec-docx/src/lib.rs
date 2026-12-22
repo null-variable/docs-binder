@@ -1,0 +1,497 @@
+//! DOCX reader and patch writer. Saving rewrites only the paragraphs that changed.
+
+mod xml;
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+    sync::Arc,
+};
+
+use codec_opc::{OpcError, Package};
+use model::{Block, Document, Inline, NodeId, Paragraph, Table};
+use quick_xml::escape::partial_escape;
+use xml::Element;
+
+#[derive(Debug, thiserror::Error)]
+pub enum DocxError {
+    #[error(transparent)]
+    Package(#[from] OpcError),
+    #[error("invalid document XML: {0}")]
+    Xml(#[from] quick_xml::Error),
+    #[error("invalid document: {0}")]
+    Malformed(&'static str),
+    #[error("text contains the character U+{0:04X}, which XML cannot store")]
+    InvalidCharacter(u32),
+}
+
+/// An opened file: the original package plus what is needed to patch it.
+pub struct Docx {
+    package: Package,
+    part: String,
+    xml: String,
+    original: Document,
+}
+
+impl Docx {
+    pub fn open(bytes: Vec<u8>) -> Result<Self, DocxError> {
+        let mut package = Package::open(bytes)?;
+        let part = package.main_part()?;
+        let xml = package.part(&part)?;
+        let original = read(&xml)?;
+        Ok(Self {
+            package,
+            part,
+            xml,
+            original,
+        })
+    }
+
+    pub fn document(&self) -> &Document {
+        &self.original
+    }
+
+    /// Returns the file with the text edits of `document` applied.
+    pub fn save(&self, document: &Document) -> Result<Vec<u8>, DocxError> {
+        let original: HashMap<NodeId, &Paragraph> = self
+            .original
+            .paragraphs()
+            .into_iter()
+            .map(|p| (p.id, p))
+            .collect();
+        let mut out = String::with_capacity(self.xml.len());
+        let mut copied = 0;
+        for p in document.paragraphs() {
+            if original.get(&p.id).is_some_and(|o| o.inlines == p.inlines) {
+                continue;
+            }
+            out.push_str(&self.xml[copied..p.source.start]);
+            write_paragraph(&self.xml, p, &mut out)?;
+            copied = p.source.end;
+        }
+        if copied == 0 {
+            return Ok(self.package.patched(&BTreeMap::new())?);
+        }
+        out.push_str(&self.xml[copied..]);
+        Ok(self
+            .package
+            .patched(&BTreeMap::from([(self.part.clone(), out)]))?)
+    }
+}
+
+/// Splits `w:p` into prefix (with colon) and local name.
+fn split(name: &str) -> (&str, &str) {
+    name.split_at(name.find(':').map_or(0, |i| i + 1))
+}
+
+fn read(xml: &str) -> Result<Document, DocxError> {
+    let root = xml::parse(xml)?;
+    let (prefix, local) = split(root.name);
+    if local != "document" {
+        return Err(DocxError::Malformed("not a word processing document"));
+    }
+    let mut reader = BlockReader {
+        xml,
+        w: prefix,
+        next_id: 0,
+    };
+    let body = root
+        .child(&format!("{prefix}body"))
+        .ok_or(DocxError::Malformed("document has no body"))?;
+    Ok(Document {
+        version: 0,
+        blocks: reader.blocks(body)?,
+    })
+}
+
+struct BlockReader<'a> {
+    xml: &'a str,
+    /// Prefix of the WordprocessingML namespace, including the colon.
+    w: &'a str,
+    next_id: u64,
+}
+
+impl<'a> BlockReader<'a> {
+    fn id(&mut self) -> NodeId {
+        self.next_id += 1;
+        NodeId(self.next_id)
+    }
+
+    fn local<'e>(&self, element: &Element<'e>) -> &'e str {
+        element.name.strip_prefix(self.w).unwrap_or("")
+    }
+
+    /// Children named `name`, looking through wrappers such as content controls.
+    fn find<'e, 'x>(
+        &self,
+        parent: &'e Element<'x>,
+        names: &[&str],
+        out: &mut Vec<&'e Element<'x>>,
+    ) {
+        for child in &parent.children {
+            let local = self.local(child);
+            if names.contains(&local) {
+                out.push(child);
+            } else if matches!(local, "sdt" | "sdtContent" | "customXml" | "ins" | "moveTo") {
+                self.find(child, names, out);
+            }
+        }
+    }
+
+    fn blocks(&mut self, parent: &Element) -> Result<Vec<Arc<Block>>, DocxError> {
+        let mut found = Vec::new();
+        self.find(parent, &["p", "tbl"], &mut found);
+        found
+            .into_iter()
+            .map(|e| {
+                Ok(Arc::new(if self.local(e) == "p" {
+                    Block::Paragraph(self.paragraph(e)?)
+                } else {
+                    Block::Table(self.table(e)?)
+                }))
+            })
+            .collect()
+    }
+
+    fn table(&mut self, element: &Element) -> Result<Table, DocxError> {
+        let id = self.id();
+        let mut rows = Vec::new();
+        let mut found = Vec::new();
+        self.find(element, &["tr"], &mut found);
+        for row in found {
+            let mut cells = Vec::new();
+            self.find(row, &["tc"], &mut cells);
+            rows.push(
+                cells
+                    .into_iter()
+                    .map(|cell| self.blocks(cell))
+                    .collect::<Result<_, _>>()?,
+            );
+        }
+        Ok(Table { id, rows })
+    }
+
+    fn paragraph(&mut self, element: &Element) -> Result<Paragraph, DocxError> {
+        let id = self.id();
+        let style = element
+            .child(&format!("{}pPr", self.w))
+            .and_then(|p| p.child(&format!("{}pStyle", self.w)))
+            .map(|s| s.attr(self.xml, &format!("{}val", self.w)))
+            .transpose()?
+            .flatten();
+        let mut inlines = Vec::new();
+        self.inlines(element, &mut inlines)?;
+        Ok(Paragraph {
+            id,
+            style,
+            inlines,
+            source: element.span.clone(),
+        })
+    }
+
+    fn inlines(&self, parent: &Element, out: &mut Vec<Inline>) -> Result<(), DocxError> {
+        let opaque = |source: Range<usize>, visible| Inline::Opaque { source, visible };
+        for child in &parent.children {
+            let content = match self.local(child) {
+                "pPr" => continue,
+                "r" => {
+                    self.run(child, out)?;
+                    continue;
+                }
+                "hyperlink" | "ins" | "moveTo" | "smartTag" | "customXml" | "fldSimple" | "dir"
+                | "bdo" => Some(child),
+                "sdt" => child.child(&format!("{}sdtContent", self.w)),
+                _ => None,
+            };
+            match content {
+                // Keep the tags verbatim and leave the text between them editable.
+                Some(inner) if !inner.is_empty_tag() => {
+                    out.push(opaque(child.span.start..inner.content.start, false));
+                    self.inlines(inner, out)?;
+                    out.push(opaque(inner.content.end..child.span.end, false));
+                }
+                _ => {
+                    let visible = matches!(
+                        split(child.name).1,
+                        "AlternateContent" | "oMath" | "oMathPara" | "subDoc"
+                    );
+                    out.push(opaque(child.span.clone(), visible));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn run(&self, run: &Element, out: &mut Vec<Inline>) -> Result<(), DocxError> {
+        let format = run.child(&format!("{}rPr", self.w)).map(|r| r.span.clone());
+        let mut text = String::new();
+        let flush = |text: &mut String, out: &mut Vec<Inline>| {
+            if !text.is_empty() {
+                out.push(Inline::Text {
+                    text: std::mem::take(text),
+                    format: format.clone(),
+                });
+            }
+        };
+        for child in &run.children {
+            match self.local(child) {
+                "rPr" | "lastRenderedPageBreak" => {}
+                "t" => {
+                    let value = child.text(self.xml)?;
+                    let keep = child.attr(self.xml, "xml:space")?.as_deref() == Some("preserve");
+                    text.push_str(if keep {
+                        &value
+                    } else {
+                        value.trim_matches([' ', '\t', '\r', '\n'])
+                    });
+                }
+                "tab" => text.push('\t'),
+                "cr" => text.push('\n'),
+                "noBreakHyphen" => text.push('\u{2011}'),
+                "br" if matches!(
+                    child.attr(self.xml, &format!("{}type", self.w))?.as_deref(),
+                    None | Some("textWrapping")
+                ) =>
+                {
+                    text.push('\n')
+                }
+                local => {
+                    flush(&mut text, out);
+                    out.push(Inline::Opaque {
+                        source: child.span.clone(),
+                        visible: !matches!(
+                            local,
+                            "fldChar"
+                                | "instrText"
+                                | "delText"
+                                | "delInstrText"
+                                | "commentReference"
+                                | "annotationRef"
+                        ),
+                    });
+                }
+            }
+        }
+        flush(&mut text, out);
+        Ok(())
+    }
+}
+
+fn write_paragraph(xml: &str, p: &Paragraph, out: &mut String) -> Result<(), DocxError> {
+    let source = &xml[p.source.clone()];
+    // The fragment was well formed when the document was read.
+    let element = xml::parse(source)?;
+    let w = split(element.name).0;
+    let at = |span: &Range<usize>| span.start + p.source.start..span.end + p.source.start;
+
+    let tag = &source[..element.content.start];
+    out.push_str(tag.strip_suffix("/>").unwrap_or(&tag[..tag.len() - 1]));
+    out.push('>');
+    if let Some(properties) = element.child(&format!("{w}pPr")) {
+        out.push_str(&source[properties.span.clone()]);
+    }
+
+    let mut runs = Vec::new();
+    collect_runs(&element, &format!("{w}r"), &mut runs);
+    for inline in &p.inlines {
+        match inline {
+            Inline::Text { text, format } => {
+                let format = format.clone().map_or("", |f| &xml[f]);
+                write_run(w, format, text, out)?;
+            }
+            Inline::Opaque { source: span, .. } => {
+                // Content taken from inside a run needs a run around it again.
+                let run = runs.iter().find(|r| {
+                    let content = at(&r.content);
+                    content.start <= span.start && span.end <= content.end
+                });
+                match run {
+                    Some(run) => {
+                        let format = run
+                            .child(&format!("{w}rPr"))
+                            .map_or("", |f| &source[f.span.clone()]);
+                        out.push_str(&format!("<{w}r>{format}{}</{w}r>", &xml[span.clone()]));
+                    }
+                    None => out.push_str(&xml[span.clone()]),
+                }
+            }
+        }
+    }
+    out.push_str(&format!("</{w}p>"));
+    Ok(())
+}
+
+/// Outermost runs of the paragraph.
+fn collect_runs<'e, 'x>(parent: &'e Element<'x>, name: &str, out: &mut Vec<&'e Element<'x>>) {
+    for child in &parent.children {
+        if child.name == name {
+            out.push(child);
+        } else {
+            collect_runs(child, name, out);
+        }
+    }
+}
+
+fn write_run(w: &str, format: &str, text: &str, out: &mut String) -> Result<(), DocxError> {
+    out.push_str(&format!("<{w}r>{format}"));
+    for piece in text.split_inclusive(['\t', '\n', '\u{2011}']) {
+        let mut chars = piece.chars();
+        let special = match chars.next_back() {
+            Some('\t') => "tab",
+            Some('\n') => "br",
+            Some('\u{2011}') => "noBreakHyphen",
+            _ => "",
+        };
+        let plain = if special.is_empty() {
+            piece
+        } else {
+            chars.as_str()
+        };
+        if let Some(c) = plain
+            .chars()
+            .find(|c| matches!(c, '\0'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}'))
+        {
+            return Err(DocxError::InvalidCharacter(c as u32));
+        }
+        if !plain.is_empty() {
+            out.push_str(&format!(
+                "<{w}t xml:space=\"preserve\">{}</{w}t>",
+                partial_escape(plain)
+            ));
+        }
+        if !special.is_empty() {
+            out.push_str(&format!("<{w}{special}/>"));
+        }
+    }
+    out.push_str(&format!("</{w}r>"));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::{OBJECT, Op};
+    use std::io::{Cursor, Write};
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    const RELS: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+
+    fn docx(body: &str) -> Vec<u8> {
+        let document = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
+        );
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, content) in [("_rels/.rels", RELS), ("word/document.xml", &document)] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn texts(document: &Document) -> Vec<String> {
+        document.paragraphs().iter().map(|p| p.text()).collect()
+    }
+
+    /// Edits the nth paragraph, saves, and returns the new document XML after checking it reopens.
+    fn edit(body: &str, nth: usize, range: Range<usize>, text: &str) -> String {
+        let file = Docx::open(docx(body)).unwrap();
+        let mut document = file.document().clone();
+        let node = document.paragraphs()[nth].id;
+        document
+            .apply(Op::ReplaceText {
+                node,
+                range,
+                text: text.into(),
+            })
+            .unwrap();
+        let reopened = Docx::open(file.save(&document).unwrap()).unwrap();
+        assert_eq!(texts(reopened.document()), texts(&document));
+        reopened.xml
+    }
+
+    #[test]
+    fn reads_text_and_nested_tables() {
+        let file = Docx::open(docx(
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>A &amp; &#48;</w:t><w:tab/><w:t xml:space="preserve"> b</w:t></w:r></w:p>
+            <w:tbl><w:tr><w:tc><w:p><w:r><w:t>셀</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl></w:tc></w:tr></w:tbl>
+            <w:sdt><w:sdtContent><w:p><w:r><w:t>control</w:t></w:r></w:p></w:sdtContent></w:sdt>"#,
+        ))
+        .unwrap();
+        assert_eq!(texts(file.document()), ["A & 0\t b", "셀", "", "control"]);
+        assert_eq!(
+            file.document().paragraphs()[0].style.as_deref(),
+            Some("Heading1")
+        );
+    }
+
+    #[test]
+    fn unchanged_save_is_byte_identical() {
+        let bytes = docx("<w:p><w:r><w:t>x</w:t></w:r></w:p>");
+        let file = Docx::open(bytes.clone()).unwrap();
+        assert_eq!(file.save(file.document()).unwrap(), bytes);
+    }
+
+    #[test]
+    fn edit_rewrites_only_its_paragraph() {
+        let first = r#"<w:p w:rsidR="1" ><w:r ><w:t>one</w:t></w:r></w:p>"#;
+        let last = "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>three</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:sectPr/>";
+        let xml = edit(
+            &format!(
+                r#"{first}<w:p w:rsidR="2"><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>two</w:t></w:r></w:p>{last}"#
+            ),
+            1,
+            0..3,
+            "<둘>\t2",
+        );
+        assert!(xml.contains(&format!(
+            r#"{first}<w:p w:rsidR="2"><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">&lt;둘&gt;</w:t><w:tab/><w:t xml:space="preserve">2</w:t></w:r></w:p>{last}"#
+        )));
+    }
+
+    #[test]
+    fn edit_keeps_objects_links_and_fields() {
+        let body = r#"<w:p><w:r><w:rPr><w:i/></w:rPr><w:t>a</w:t><w:drawing><x/></w:drawing></w:r><w:hyperlink w:anchor="h"><w:r><w:t>link</w:t></w:r></w:hyperlink><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:bookmarkEnd w:id="0"/></w:p>"#;
+        let file = Docx::open(docx(body)).unwrap();
+        assert_eq!(texts(file.document()), [format!("a{OBJECT}link")]);
+        let xml = edit(body, 0, 2..6, "text");
+        for kept in [
+            r#"<w:r><w:rPr><w:i/></w:rPr><w:drawing><x/></w:drawing></w:r>"#,
+            r#"<w:hyperlink w:anchor="h"><w:r><w:t xml:space="preserve">text</w:t></w:r></w:hyperlink>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:bookmarkEnd w:id="0"/></w:p>"#,
+        ] {
+            assert!(xml.contains(kept), "{kept} missing in {xml}");
+        }
+    }
+
+    #[test]
+    fn fills_empty_paragraph() {
+        let xml = edit(r#"<w:p w:rsidR="1"/>"#, 0, 0..0, "x");
+        assert!(
+            xml.contains(r#"<w:p w:rsidR="1"><w:r><w:t xml:space="preserve">x</w:t></w:r></w:p>"#)
+        );
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        let deep = format!("{}{}", "<w:x>".repeat(300), "</w:x>".repeat(300));
+        for body in [deep.as_str(), "<w:p>", "<w:p></w:r></w:p>"] {
+            assert!(Docx::open(docx(body)).is_err());
+        }
+        assert!(Docx::open(b"not a zip".to_vec()).is_err());
+
+        let file = Docx::open(docx("<w:p/>")).unwrap();
+        let mut document = file.document().clone();
+        let node = document.paragraphs()[0].id;
+        document
+            .apply(Op::ReplaceText {
+                node,
+                range: 0..0,
+                text: "\u{1}".into(),
+            })
+            .unwrap();
+        assert!(matches!(
+            file.save(&document),
+            Err(DocxError::InvalidCharacter(1))
+        ));
+    }
+}

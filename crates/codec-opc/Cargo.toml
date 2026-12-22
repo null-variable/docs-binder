@@ -1,0 +1,15 @@
+[package]
+name = "codec-opc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+quick-xml = "0.43.0"
+thiserror = "2.0.21"
+zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
