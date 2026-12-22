@@ -823,6 +823,40 @@ mod tests {
         assert_eq!(rows(&axis), [0, 4, MAX_ROWS - 1]);
     }
 
+    /// `cargo test --release -p workspace frames_while_scrolling -- --ignored --nocapture`
+    // shortcut: the test window neither shapes the headers nor uses the graphics card, measure a real window on a 120 Hz display for the whole frame
+    #[gpui::test]
+    #[ignore = "measures time"]
+    fn frames_while_scrolling(cx: &mut TestAppContext) {
+        let mut sheet = Sheet::new("one");
+        for row in 0..100_000 {
+            for column in 0..10 {
+                let value = Value::Number(f64::from(row * (column + 1)));
+                sheet.set(at(row, column), Cell { value, style: 0 });
+            }
+        }
+        let book = Workbook {
+            sheets: vec![sheet],
+            ..Workbook::default()
+        };
+        let (view, cx) = cx.add_window_view(|window, cx| GridView::new(book, "a.xlsx", window, cx));
+        cx.run_until_parked();
+        let mut times = Vec::new();
+        for i in 1..=1_000 {
+            let start = std::time::Instant::now();
+            view.update(cx, |view, cx| view.scroll_to((0., f64::from(i) * 100.), cx));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            times.push(start.elapsed());
+            // Tiles are drawn in the background, which is not part of the frame.
+            cx.run_until_parked();
+        }
+        times.sort();
+        println!(
+            "median {:?}, 99% {:?}, worst {:?}",
+            times[500], times[990], times[999]
+        );
+    }
+
     #[gpui::test]
     fn cells_are_drawn_selected_and_copied(cx: &mut TestAppContext) {
         cx.update(crate::bind_keys);
