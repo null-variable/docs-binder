@@ -470,7 +470,7 @@ fn raw_attributes(mut tag: &str) -> Vec<(&str, &str)> {
     out
 }
 
-fn is_on(value: &str) -> bool {
+pub fn is_on(value: &str) -> bool {
     !matches!(value, "0" | "false" | "off" | "none")
 }
 

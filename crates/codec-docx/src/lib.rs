@@ -7,8 +7,8 @@ use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use codec_opc::{OpcError, Package};
 use model::{
-    Block, CharFormat, Document, Inline, NodeId, OpaqueKind, Paragraph, ParagraphFormat, RunFormat,
-    Table,
+    Block, Cell, CharFormat, Document, Inline, NodeId, OpaqueKind, Paragraph, ParagraphFormat, Row,
+    RunFormat, Table,
 };
 use quick_xml::escape::partial_escape;
 use styles::{StyleSheet, Theme};
@@ -220,12 +220,21 @@ impl<'a> BlockReader<'a> {
         for (_, row) in found {
             let mut cells = Vec::new();
             self.find(row, &["tc"], &mut cells);
-            rows.push(
-                cells
-                    .into_iter()
-                    .map(|(_, cell)| self.blocks(cell))
-                    .collect::<Result<_, _>>()?,
-            );
+            let cells = cells.into_iter().map(|(_, cell)| self.cell(cell));
+            let cells = cells.collect::<Result<_, _>>()?;
+            let properties = row.child(&format!("{}trPr", self.w));
+            let is_on = |name: &str| -> Result<bool, DocxError> {
+                let Some(e) = properties.and_then(|p| p.child(&format!("{}{name}", self.w))) else {
+                    return Ok(false);
+                };
+                let value = e.attr(self.xml, &format!("{}val", self.w))?;
+                Ok(styles::is_on(value.as_deref().unwrap_or("1")))
+            };
+            rows.push(Row {
+                cells,
+                is_header: is_on("tblHeader")?,
+                keep_whole: is_on("cantSplit")?,
+            });
         }
         let mut columns = Vec::new();
         if let Some(grid) = element.child(&format!("{}tblGrid", self.w)) {
@@ -238,6 +247,23 @@ impl<'a> BlockReader<'a> {
             }
         }
         Ok(Table { id, columns, rows })
+    }
+
+    fn cell(&mut self, element: &Element) -> Result<Cell, DocxError> {
+        let properties = element.child(&format!("{}tcPr", self.w));
+        let value = |name: &str| -> Result<Option<Option<String>>, DocxError> {
+            let e = properties.and_then(|p| p.child(&format!("{}{name}", self.w)));
+            e.map(|e| e.attr(self.xml, &format!("{}val", self.w)))
+                .transpose()
+        };
+        let span = value("gridSpan")?.flatten().and_then(|v| v.parse().ok());
+        let merge = value("vMerge")?;
+        Ok(Cell {
+            // Word allows at most 63 columns.
+            span: span.unwrap_or(1).clamp(1, 63),
+            continues: merge.is_some_and(|v| v.as_deref() != Some("restart")),
+            blocks: self.blocks(element)?,
+        })
     }
 
     fn paragraph(&mut self, element: &Element, parent: usize) -> Result<Paragraph, DocxError> {
@@ -992,7 +1018,7 @@ mod tests {
     fn reads_page_setup_and_column_widths() {
         let file = Docx::open(docx(
             r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="16838" w:h="11906"/><w:pgMar w:top="-720" w:left="x"/></w:sectPr></w:pPr></w:p>
-            <w:tbl><w:tblGrid><w:gridCol w:w="3000"/><w:gridCol/></w:tblGrid><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>
+            <w:tbl><w:tblGrid><w:gridCol w:w="3000"/><w:gridCol/></w:tblGrid><w:tr><w:trPr><w:cantSplit w:val="0"/><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="2"/><w:vMerge w:val="restart"/></w:tcPr><w:p/></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr></w:tbl>
             <w:sectPr><w:type w:val="continuous"/><w:pgSz w:w="99999"/></w:sectPr>"#,
         ))
         .unwrap();
@@ -1015,6 +1041,10 @@ mod tests {
             panic!("no table");
         };
         assert_eq!(table.columns, [3000, 0]);
+        let rows = table.rows.iter().map(|r| (r.is_header, r.keep_whole));
+        assert!(rows.eq([(true, false), (false, false)]));
+        let cells = table.cells().map(|c| (c.span, c.continues));
+        assert!(cells.eq([(2, false), (1, true)]));
     }
 
     #[test]
