@@ -23,7 +23,7 @@ pub struct Document {
 }
 
 /// Character formatting. `None` leaves the value to the style below.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CharFormat {
     pub bold: Option<bool>,
     pub italic: Option<bool>,
@@ -32,6 +32,10 @@ pub struct CharFormat {
     /// 0xRRGGBB
     pub color: Option<u32>,
     pub half_points: Option<u32>,
+    /// Font name for Latin text, as the document has it.
+    pub latin_font: Option<Arc<str>>,
+    /// Font name for Korean, Chinese and Japanese text.
+    pub east_asian_font: Option<Arc<str>>,
 }
 
 impl CharFormat {
@@ -44,6 +48,8 @@ impl CharFormat {
             strike: over.strike.or(self.strike),
             color: over.color.or(self.color),
             half_points: over.half_points.or(self.half_points),
+            latin_font: over.latin_font.or(self.latin_font),
+            east_asian_font: over.east_asian_font.or(self.east_asian_font),
         }
     }
 }
@@ -132,10 +138,10 @@ impl Styles {
     pub fn resolve(&self, style: Option<&str>, run: &RunFormat) -> CharFormat {
         let base = style.and_then(|s| self.paragraphs.get(s));
         let source = run.source.as_ref().and_then(|r| self.runs.get(&r.start));
-        base.copied()
-            .unwrap_or(self.default)
-            .with(source.copied().unwrap_or_default())
-            .with(run.changes)
+        base.unwrap_or(&self.default)
+            .clone()
+            .with(source.cloned().unwrap_or_default())
+            .with(run.changes.clone())
     }
 }
 
@@ -597,7 +603,7 @@ impl Paragraph {
             }
             let changed = RunFormat {
                 source: format.source.clone(),
-                changes: format.changes.with(changes),
+                changes: format.changes.clone().with(changes.clone()),
             };
             for (part, format) in [
                 (&text[..from], format),
@@ -839,14 +845,14 @@ mod tests {
             .apply(Op::Format {
                 node: NodeId(1),
                 range: 1..4,
-                changes: bold,
+                changes: bold.clone(),
             })
             .unwrap();
         let bolded = |s: &str, at: usize| Inline::Text {
             text: s.into(),
             format: RunFormat {
                 source: Some(at..at + 1),
-                changes: bold,
+                changes: bold.clone(),
             },
         };
         assert_eq!(

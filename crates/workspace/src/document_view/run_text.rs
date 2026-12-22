@@ -19,6 +19,8 @@ pub struct RunText {
     highlights: Vec<(Range<usize>, HighlightStyle)>,
     /// Text size in pixels from each offset on. The first offset is 0.
     sizes: Vec<(usize, f32)>,
+    /// Font families of the parts that do not use the default one.
+    families: Vec<(Range<usize>, SharedString)>,
     format: ParagraphFormat,
     layout: RunLayout,
 }
@@ -195,12 +197,14 @@ impl RunText {
         text: String,
         highlights: Vec<(Range<usize>, HighlightStyle)>,
         sizes: Vec<(usize, f32)>,
+        families: Vec<(Range<usize>, SharedString)>,
         format: ParagraphFormat,
     ) -> Self {
         Self {
             text: text.into(),
             highlights,
             sizes,
+            families,
             format,
             layout: RunLayout::default(),
         }
@@ -214,6 +218,7 @@ impl RunText {
     fn runs(&self, style: &TextStyle) -> Vec<(usize, f32, TextRun)> {
         let mut cuts: Vec<usize> = self.sizes.iter().map(|(at, _)| *at).collect();
         cuts.extend(self.highlights.iter().flat_map(|(r, _)| [r.start, r.end]));
+        cuts.extend(self.families.iter().flat_map(|(r, _)| [r.start, r.end]));
         cuts.extend(self.text.match_indices('\n').flat_map(|(i, _)| [i, i + 1]));
         cuts.extend([0, self.text.len()]);
         cuts.sort_unstable();
@@ -226,7 +231,11 @@ impl RunText {
                     Some((_, highlight)) => style.clone().highlight(*highlight),
                     None => style.clone(),
                 };
-                let run = style.to_run(cut[1] - cut[0]);
+                let mut run = style.to_run(cut[1] - cut[0]);
+                let mut families = self.families.iter();
+                if let Some((_, family)) = families.find(|(r, _)| r.contains(&cut[0])) {
+                    run.font.family = family.clone();
+                }
                 (cut[0], size_at(&self.sizes, cut[0]), run)
             })
             .collect()
@@ -544,7 +553,7 @@ mod tests {
                 align: Some(align),
                 ..ParagraphFormat::default()
             };
-            let text = RunText::new("abc de\nf".into(), vec![], vec![(0, 16.)], format);
+            let text = RunText::new("abc de\nf".into(), vec![], vec![(0, 16.)], vec![], format);
             let layout = text.layout().clone();
             let space = size(px(300.), px(200.));
             cx.draw(point(px(10.), px(10.)), space, |_, _| {
@@ -576,7 +585,7 @@ mod tests {
             };
             // The change of size in the middle of a word must not add space.
             let sizes = vec![(0, 16.), (4, 20.)];
-            let text = RunText::new(content.into(), vec![], sizes, format);
+            let text = RunText::new(content.into(), vec![], sizes, vec![], format);
             let layout = text.layout().clone();
             cx.draw(point(px(0.), px(0.)), size(px(130.), px(900.)), |_, _| {
                 div().w(px(130.)).child(text)
