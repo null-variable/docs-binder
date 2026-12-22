@@ -1,9 +1,13 @@
 //! Reads XLSX workbooks: values as the original app saved them, and formulas.
 
+mod styles;
+
 use std::{collections::HashMap, sync::Arc};
 
 use codec_opc::{OpcError, Package};
-use model::grid::{At, Cell, CellError, Formula, MAX_COLUMNS, MAX_ROWS, Sheet, Value, Workbook};
+use model::grid::{
+    At, Cell, CellError, Formula, MAX_COLUMNS, MAX_ROWS, Sheet, Sizes, Value, Workbook,
+};
 use quick_xml::{
     Reader, XmlVersion,
     escape::resolve_predefined_entity,
@@ -35,11 +39,26 @@ pub fn read(bytes: Vec<u8>) -> Result<Workbook> {
     if let Some(r) = relations.iter().find(|r| r.is("/sharedStrings")) {
         walk(&package.part(&r.target)?, &mut strings)?;
     }
+    let target = |kind| relations.iter().find(|r| r.is(kind)).map(|r| &r.target);
+    // Values matter more than looks, so broken styles do not keep the workbook from opening.
+    let mut theme = styles::Theme::default();
+    if let Some(xml) = target("/theme").and_then(|name| package.part(name).ok())
+        && walk(&xml, &mut theme).is_err()
+    {
+        theme = styles::Theme::default();
+    }
+    let mut looks = styles::Styles::new(theme);
+    if let Some(xml) = target("/styles").and_then(|name| package.part(name).ok())
+        && walk(&xml, &mut looks).is_err()
+    {
+        looks = styles::Styles::default();
+    }
     let mut book = Workbook {
         sheets: Vec::new(),
+        styles: looks.cells,
         from_1904: list.from_1904,
     };
-    for (name, id) in list.sheets {
+    for (name, id, is_hidden) in list.sheets {
         let relation = relations.iter().find(|r| r.id == id);
         let relation = relation.ok_or(XlsxError::Malformed("a sheet has no part"))?;
         let mut sheet = SheetReader::new(name, &strings.all);
@@ -47,6 +66,7 @@ pub fn read(bytes: Vec<u8>) -> Result<Workbook> {
         if relation.is("/worksheet") {
             walk(&package.part(&relation.target)?, &mut sheet)?;
         }
+        sheet.sheet.is_hidden = is_hidden;
         book.sheets.push(sheet.sheet);
     }
     Ok(book)
@@ -113,12 +133,28 @@ fn attributes(element: &BytesStart, mut found: impl FnMut(&str, &str)) -> Result
     Ok(())
 }
 
+fn is_on(value: &str) -> bool {
+    matches!(value, "1" | "true")
+}
+
+/// Twips of a column width given in characters. A digit of the usual font is 7 pixels wide.
+// shortcut: other default fonts have other digits, measure them when columns are visibly off
+fn column_width(characters: f64) -> u32 {
+    let characters = characters.clamp(0., 255.);
+    ((characters * 256. + 18.) / 256. * 7.).trunc() as u32 * 15
+}
+
+/// Twips of a row height given in points.
+fn row_height(points: f64) -> u32 {
+    (points.clamp(0., 409.5) * 20.).round() as u32
+}
+
 #[derive(Default)]
 struct SheetList {
     is_workbook: bool,
     from_1904: bool,
-    /// Names and relationship ids.
-    sheets: Vec<(String, String)>,
+    /// Names, relationship ids and whether they are hidden.
+    sheets: Vec<(String, String, bool)>,
 }
 
 impl Visitor for SheetList {
@@ -127,17 +163,18 @@ impl Visitor for SheetList {
             "workbook" => self.is_workbook = true,
             "workbookPr" => attributes(element, |name, value| {
                 if name == "date1904" {
-                    self.from_1904 = matches!(value, "1" | "true");
+                    self.from_1904 = is_on(value);
                 }
             })?,
             "sheet" => {
-                let (mut title, mut id) = (String::new(), String::new());
+                let (mut title, mut id, mut is_hidden) = (String::new(), String::new(), false);
                 attributes(element, |name, value| match name {
                     "name" => title = value.into(),
+                    "state" => is_hidden = value != "visible",
                     _ if name.ends_with(":id") => id = value.into(),
                     _ => {}
                 })?;
-                self.sheets.push((title, id));
+                self.sheets.push((title, id, is_hidden));
             }
             _ => {}
         }
@@ -263,7 +300,7 @@ impl<'a> SheetReader<'a> {
                 Value::Text(string.clone())
             }
             Kind::Text => Value::Text(unescaped(text).into()),
-            Kind::Bool => Value::Bool(matches!(text.trim(), "1" | "true")),
+            Kind::Bool => Value::Bool(is_on(text.trim())),
             Kind::Error => match CellError::starting(text) {
                 Some((error, _)) => Value::Error(error),
                 None => Value::Text(text.into()),
@@ -294,17 +331,104 @@ impl<'a> SheetReader<'a> {
     }
 }
 
+impl SheetReader<'_> {
+    /// Reads what is about the whole sheet, its columns or areas.
+    fn property(&mut self, name: &str, element: &BytesStart) -> Result<()> {
+        let sheet = &mut self.sheet;
+        match name {
+            "sheetView" => attributes(element, |name, value| {
+                if name == "showGridLines" {
+                    sheet.has_gridlines = is_on(value);
+                }
+            }),
+            "pane" => {
+                let (mut frozen, mut is_frozen) = ((0, 0), false);
+                let count = |value: &str| value.parse::<f64>().map_or(0, |n| n as u32);
+                attributes(element, |name, value| match name {
+                    "ySplit" => frozen.0 = count(value).min(MAX_ROWS),
+                    "xSplit" => frozen.1 = count(value).min(MAX_COLUMNS),
+                    "state" => is_frozen = value.starts_with("frozen"),
+                    _ => {}
+                })?;
+                if is_frozen {
+                    sheet.frozen = frozen;
+                }
+                Ok(())
+            }
+            "sheetFormatPr" => {
+                let (mut base, mut width, mut height) = (None, None, None);
+                let mut is_hidden = false;
+                attributes(element, |name, value| match name {
+                    "baseColWidth" => base = value.parse::<f64>().ok(),
+                    "defaultColWidth" => width = value.parse().ok(),
+                    "defaultRowHeight" => height = value.parse().ok(),
+                    "zeroHeight" => is_hidden = is_on(value),
+                    _ => {}
+                })?;
+                // 5 pixels around the text, in steps of 8.
+                let from_base =
+                    |n: f64| ((n.clamp(0., 255.) * 7. + 5.) / 8.).ceil() as u32 * 8 * 15;
+                if let Some(width) = width.map(column_width).or(base.map(from_base)) {
+                    sheet.columns = Sizes::new(width);
+                }
+                if let Some(height) = height.map(row_height).or(is_hidden.then_some(0)) {
+                    sheet.rows = Sizes::new(if is_hidden { 0 } else { height });
+                }
+                Ok(())
+            }
+            "col" => {
+                let (mut first, mut last, mut width) = (0, 0, None);
+                let mut is_hidden = false;
+                attributes(element, |name, value| match name {
+                    "min" => first = value.parse().unwrap_or(0),
+                    "max" => last = value.parse().unwrap_or(0),
+                    "width" => width = value.parse().ok().map(column_width),
+                    "hidden" => is_hidden = is_on(value),
+                    _ => {}
+                })?;
+                let last = last.min(MAX_COLUMNS);
+                let width = if is_hidden { Some(0) } else { width };
+                if let (Some(width), 1..) = (width, first)
+                    && first <= last
+                {
+                    sheet.columns.push(first - 1, last - 1, width);
+                }
+                Ok(())
+            }
+            "mergeCell" => attributes(element, |name, value| {
+                let corners = value.split_once(':');
+                if let ("ref", Some((a, b))) = (name, corners)
+                    && let (Some(a), Some(b)) = (position(a), position(b))
+                    && a.row <= b.row
+                    && a.column <= b.column
+                    && b.row < MAX_ROWS
+                    && b.column < MAX_COLUMNS
+                {
+                    sheet.merged.push((a, b));
+                }
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
 impl Visitor for SheetReader<'_> {
     fn start(&mut self, name: &str, element: &BytesStart) -> Result<()> {
         match name {
             "row" => {
                 let mut row = Some(self.next.row);
-                attributes(element, |name, value| {
-                    if name == "r" {
-                        row = value.parse::<u32>().ok().and_then(|r| r.checked_sub(1));
-                    }
+                let (mut height, mut is_hidden) = (None, false);
+                attributes(element, |name, value| match name {
+                    "r" => row = value.parse::<u32>().ok().and_then(|r| r.checked_sub(1)),
+                    "ht" => height = value.parse().ok().map(row_height),
+                    "hidden" => is_hidden = is_on(value),
+                    _ => {}
                 })?;
                 let row = row.ok_or(XlsxError::Malformed("a row has a wrong number"))?;
+                let height = if is_hidden { Some(0) } else { height };
+                if let Some(height) = height.filter(|_| row < MAX_ROWS) {
+                    self.sheet.rows.push(row, row, height);
+                }
                 self.next = At { row, column: 0 };
             }
             "c" => {
@@ -345,7 +469,7 @@ impl Visitor for SheetReader<'_> {
                 self.has_formula = true;
                 self.reads = Some(Part::Formula);
             }
-            _ => {}
+            _ => self.property(name, element)?,
         }
         Ok(())
     }
@@ -405,6 +529,11 @@ mod tests {
     use zip::{ZipWriter, write::SimpleFileOptions};
 
     fn workbook(cells: &str) -> Vec<u8> {
+        sheet(&format!("<sheetData>{cells}</sheetData>"))
+    }
+
+    /// A workbook whose first sheet has this content.
+    fn sheet(content: &str) -> Vec<u8> {
         let kind = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
         let relation = |id: &str, name: &str, target: &str| {
             format!(r#"<Relationship Id="{id}" Type="{kind}/{name}" Target="{target}"/>"#)
@@ -427,7 +556,7 @@ mod tests {
                 "xl/workbook.xml",
                 r#"<workbook><workbookPr date1904="1"/><sheets>
                 <sheet name="A &amp; B" sheetId="7" r:id="rId2"/>
-                <sheet name="둘째" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+                <sheet name="둘째" sheetId="1" state="hidden" r:id="rId1"/></sheets></workbook>"#
                     .into(),
             ),
             (
@@ -438,7 +567,7 @@ mod tests {
             ),
             (
                 "xl/worksheets/first.xml",
-                format!("<worksheet><sheetData>{cells}</sheetData></worksheet>"),
+                format!("<worksheet>{content}</worksheet>"),
             ),
             (
                 "xl/worksheets/other.xml",
@@ -483,6 +612,27 @@ mod tests {
         assert_eq!(formula("B4"), ("B1*2", (1, 0)));
         assert_eq!(formula("C3"), ("A1&\"x\"", (0, 0)));
         assert_eq!(sheet.formulas.len(), 3);
+    }
+
+    #[test]
+    fn reads_sheet_properties() {
+        let content = r#"<sheetViews><sheetView showGridLines="0">
+            <pane xSplit="1" ySplit="3" state="frozen"/></sheetView></sheetViews>
+            <sheetFormatPr defaultRowHeight="16.5"/>
+            <cols><col min="2" max="3" width="15.7109375"/><col min="5" max="16384" hidden="1"/></cols>
+            <sheetData><row r="2" ht="30"/><row r="4" hidden="1" ht="30"/></sheetData>
+            <mergeCells><mergeCell ref="A1:C2"/><mergeCell ref="C2:A1"/><mergeCell ref="A1"/></mergeCells>"#;
+        let book = read(sheet(content)).unwrap();
+        let first = &book.sheets[0];
+        assert_eq!((first.is_hidden, book.sheets[1].is_hidden), (false, true));
+        assert_eq!((first.has_gridlines, first.frozen), (false, (3, 1)));
+        let widths = [0, 1, 2, 3, 4, 16383].map(|i| first.columns.size(i));
+        // 64 and 110 pixels.
+        assert_eq!(widths, [960, 1650, 1650, 960, 0, 0]);
+        let heights = [0, 1, 2, 3, 4].map(|i| first.rows.size(i));
+        assert_eq!(heights, [330, 600, 330, 0, 330]);
+        let at = |row, column| At { row, column };
+        assert_eq!(first.merged, [(at(0, 0), at(1, 2))]);
     }
 
     #[test]
