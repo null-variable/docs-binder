@@ -2,17 +2,17 @@
 
 mod editing;
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
 use editing::{Editing, Motion, Offsets};
 use engine::{ChangeStatus, CommitError, Origin, Store};
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FocusHandle, FontWeight, HighlightStyle, IntoElement,
-    ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PromptLevel, Render, Role, SharedString, Stateful, StrikethroughStyle, StyledText,
-    UnderlineStyle, Window, div, list, prelude::*, px, rgb,
+    AnyElement, ClickEvent, Context, Div, FocusHandle, FontStyle, FontWeight, HighlightStyle,
+    IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PromptLevel, Render, Role, SharedString, Stateful, StrikethroughStyle,
+    StyledText, UnderlineStyle, Window, combine_highlights, div, list, prelude::*, px, rgb,
 };
-use model::{Block, Document, NodeId, Op, Paragraph};
+use model::{Block, Document, Inline, NodeId, Op, Paragraph, Styles};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
@@ -125,6 +125,7 @@ impl DocumentView {
         let mut document = Arc::new(Document {
             version: 0,
             blocks: Vec::new(),
+            styles: Arc::default(),
         });
         if let Ok(open) = lock(&session).document(id) {
             document = open.store.snapshot();
@@ -284,15 +285,10 @@ impl DocumentView {
         }
     }
 
-    // shortcut: only headings differ in size, use the real run formatting once the layout engine exists
     fn paragraph(&self, p: &Paragraph, cx: &Context<Self>) -> Div {
         let id = p.id;
-        let size = match p.style.as_deref() {
-            Some("Title") => 24.,
-            Some("Heading1") => 20.,
-            Some("Heading2") => 17.,
-            _ => 14.,
-        };
+        let composed = self.editing.composed(p);
+        let (size, formats) = text_formats(&self.document.styles, composed.as_ref().unwrap_or(p));
         let diff = self
             .changes
             .iter()
@@ -301,11 +297,14 @@ impl DocumentView {
             .find(|(node, _)| *node == p.id);
         let (text, offsets) = if let Some((range, composition)) = self.editing.composition_in(id) {
             let text = p.text();
-            let shown = styled(&[
-                (&text[..range.start], Mark::None),
-                (&composition.text, Mark::Composing),
-                (&text[range.end..], Mark::None),
-            ]);
+            let shown = styled(
+                &[
+                    (&text[..range.start], Mark::None),
+                    (&composition.text, Mark::Composing),
+                    (&text[range.end..], Mark::None),
+                ],
+                formats,
+            );
             let added = composition.text.len();
             (
                 shown,
@@ -315,23 +314,30 @@ impl DocumentView {
                 },
             )
         } else if let Some((_, d)) = diff {
-            let shown = styled(&[
-                (&d.before, Mark::None),
-                (&d.removed, Mark::Removed),
-                (&d.added, Mark::Added),
-                (&d.after, Mark::None),
-            ]);
             let at = d.before.len() + d.removed.len();
-            let added = d.added.len();
-            (
-                shown,
-                Offsets {
-                    hidden: at..at,
-                    added,
-                },
-            )
+            let offsets = Offsets {
+                hidden: at..at,
+                added: d.added.len(),
+            };
+            let formats = formats
+                .into_iter()
+                .map(|(range, style)| (offsets.shown(range.start)..offsets.shown(range.end), style))
+                .collect();
+            let shown = styled(
+                &[
+                    (&d.before, Mark::None),
+                    (&d.removed, Mark::Removed),
+                    (&d.added, Mark::Added),
+                    (&d.after, Mark::None),
+                ],
+                formats,
+            );
+            (shown, offsets)
         } else {
-            (StyledText::new(p.text()), Offsets::default())
+            (
+                styled(&[(&p.text(), Mark::None)], formats),
+                Offsets::default(),
+            )
         };
         div()
             .relative()
@@ -432,11 +438,14 @@ impl DocumentView {
                     } else {
                         " → "
                     };
-                    div().child(styled(&[
-                        (&d.removed, Mark::Removed),
-                        (arrow, Mark::None),
-                        (&d.added, Mark::Added),
-                    ]))
+                    div().child(styled(
+                        &[
+                            (&d.removed, Mark::Removed),
+                            (arrow, Mark::None),
+                            (&d.added, Mark::Added),
+                        ],
+                        Vec::new(),
+                    ))
                 }));
                 buttons = buttons.child(
                     button(("accept", id), "Apply", true)
@@ -608,7 +617,56 @@ enum Mark {
     Composing,
 }
 
-fn styled(parts: &[(&str, Mark)]) -> StyledText {
+type Highlights = Vec<(Range<usize>, HighlightStyle)>;
+
+/// Text size of a paragraph in pixels, and the formatting of its text.
+// shortcut: one size per paragraph, use the size of each run once the layout engine exists
+fn text_formats(styles: &Styles, p: &Paragraph) -> (f32, Highlights) {
+    let style = p.style.as_deref();
+    let mut highlights = Vec::new();
+    let mut largest = None;
+    let mut at = 0;
+    for inline in &p.inlines {
+        let start = at;
+        at += inline.len();
+        let Inline::Text { format, .. } = inline else {
+            continue;
+        };
+        let format = styles.resolve(style, format.as_ref());
+        largest = largest.max(format.half_points);
+        let line = |on: Option<bool>| on == Some(true);
+        let highlight = HighlightStyle {
+            color: format.color.filter(|c| readable(*c)).map(|c| rgb(c).into()),
+            font_weight: line(format.bold).then_some(FontWeight::BOLD),
+            font_style: line(format.italic).then_some(FontStyle::Italic),
+            underline: line(format.underline).then(|| UnderlineStyle {
+                thickness: px(1.),
+                ..Default::default()
+            }),
+            strikethrough: line(format.strike).then(|| StrikethroughStyle {
+                thickness: px(1.),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        if start < at && highlight != HighlightStyle::default() {
+            highlights.push((start..at, highlight));
+        }
+    }
+    let half_points = largest.or(styles.resolve(style, None).half_points);
+    // 10 pt is what the format means when no size is given; a point is 4/3 pixels.
+    (half_points.unwrap_or(20) as f32 * 2. / 3., highlights)
+}
+
+/// Whether text in this color shows on white paper.
+// shortcut: light text falls back to the normal color, drop this when shading behind text is drawn
+fn readable(color: u32) -> bool {
+    let [_, r, g, b] = color.to_be_bytes().map(u32::from);
+    r * 299 + g * 587 + b * 114 < 200_000
+}
+
+/// Text with its formatting, and marks drawn over it.
+fn styled(parts: &[(&str, Mark)], formats: Highlights) -> StyledText {
     let mut text = String::new();
     let mut highlights = Vec::new();
     for &(part, mark) in parts {
@@ -649,7 +707,7 @@ fn styled(parts: &[(&str, Mark)]) -> StyledText {
         };
         highlights.push((start..text.len(), style));
     }
-    StyledText::new(text).with_highlights(highlights)
+    StyledText::new(text).with_highlights(combine_highlights(formats, highlights))
 }
 
 #[cfg(test)]
@@ -676,6 +734,39 @@ mod tests {
         );
         assert_eq!(diff("a a", "a a a"), ["a a", "", " a", ""]);
         assert_eq!(diff("e", "e\u{301}"), ["", "e", "e\u{301}", ""]);
+    }
+
+    #[test]
+    fn formats_follow_runs() {
+        let bold = model::CharFormat {
+            bold: Some(true),
+            color: Some(0xffffff),
+            half_points: Some(48),
+            ..Default::default()
+        };
+        let mut styles = Styles::default();
+        styles.runs.insert(7, bold);
+        let text = |text: &str, format| Inline::Text {
+            text: text.into(),
+            format,
+        };
+        let mut p = Paragraph {
+            id: NodeId(1),
+            style: None,
+            inlines: vec![text("a", None), text("한", Some(7..8))],
+            source: 0..0,
+            parent: 0,
+            ends_section: false,
+        };
+        // White text is not drawn white, because the shading behind it is not drawn yet.
+        let highlight = HighlightStyle {
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        };
+        assert_eq!(text_formats(&styles, &p), (32., vec![(1..4, highlight)]));
+        // Text typed after a bold run is bold, which is also what a composition shows.
+        p.inlines = p.replaced(2..2, "글").unwrap();
+        assert_eq!(text_formats(&styles, &p).1, [(1..7, highlight)]);
     }
 
     fn session(dir: &std::path::Path) -> SharedSession {
