@@ -1,5 +1,7 @@
 //! Format-independent document model. Snapshots share unchanged blocks through `Arc`.
 
+pub mod grid;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
