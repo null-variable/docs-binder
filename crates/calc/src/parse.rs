@@ -242,7 +242,12 @@ impl<'a> Parser<'a> {
         let (mut args, mut depth) = (Vec::new(), 0);
         self.skip_spaces();
         if self.eat(")") {
-            return Ok((Expr::Call(name, args), 1));
+            let expr = match name.as_str() {
+                "TRUE" => Expr::Bool(true),
+                "FALSE" => Expr::Bool(false),
+                _ => Expr::Call(name, args),
+            };
+            return Ok((expr, 1));
         }
         loop {
             self.skip_spaces();
