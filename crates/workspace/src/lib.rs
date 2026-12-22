@@ -58,6 +58,9 @@ actions!(
         Strikethrough,
         LargerText,
         SmallerText,
+        AlignLeft,
+        AlignCenter,
+        AlignRight,
     ]
 );
 
@@ -110,6 +113,10 @@ pub fn run(files: Vec<PathBuf>) {
                 MenuItem::separator(),
                 MenuItem::action("Larger Text", LargerText),
                 MenuItem::action("Smaller Text", SmallerText),
+                MenuItem::separator(),
+                MenuItem::action("Align Left", AlignLeft),
+                MenuItem::action("Align Center", AlignCenter),
+                MenuItem::action("Align Right", AlignRight),
             ]),
         ]);
         cx.on_action({
@@ -199,6 +206,9 @@ fn bind_keys(cx: &mut App) {
         // Shift is part of the character, so it is not named here.
         ("secondary->", Box::new(LargerText)),
         ("secondary-<", Box::new(SmallerText)),
+        ("secondary-l", Box::new(AlignLeft)),
+        ("secondary-e", Box::new(AlignCenter)),
+        ("secondary-r", Box::new(AlignRight)),
     ];
     if cfg!(target_os = "macos") {
         document.extend::<[(&str, Box<dyn Action>); 4]>([

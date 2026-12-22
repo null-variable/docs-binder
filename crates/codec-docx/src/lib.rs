@@ -237,6 +237,7 @@ impl<'a> BlockReader<'a> {
             parent,
             ends_section: properties
                 .is_some_and(|p| p.child(&format!("{}sectPr", self.w)).is_some()),
+            align: None,
         })
     }
 
@@ -369,15 +370,20 @@ fn write_paragraph(
         out.push_str(tag);
     }
     out.push('>');
+    let mut kept = String::new();
     if let Some(properties) = element.child(&format!("{w}pPr")) {
         match properties.child(&format!("{w}sectPr")) {
             // The section break moved on to the second half of a split.
             Some(section) if !p.ends_section => {
-                out.push_str(&source[properties.span.start..section.span.start]);
-                out.push_str(&source[section.span.end..properties.span.end]);
+                kept.push_str(&source[properties.span.start..section.span.start]);
+                kept.push_str(&source[section.span.end..properties.span.end]);
             }
-            _ => out.push_str(&source[properties.span.clone()]),
+            _ => kept.push_str(&source[properties.span.clone()]),
         }
+    }
+    match p.align {
+        Some(align) => out.push_str(&styles::aligned(w, &kept, align)?),
+        None => out.push_str(&kept),
     }
 
     for inline in &p.inlines {
@@ -573,6 +579,41 @@ mod tests {
             ..sub
         };
         assert_eq!(layouts, [plain, sub, own]);
+    }
+
+    #[test]
+    fn alignment_changes_nothing_else() {
+        let cases = [
+            ("", r#"<w:pPr><w:jc w:val="center"/></w:pPr>"#),
+            ("<w:pPr/>", r#"<w:pPr><w:jc w:val="center"/></w:pPr>"#),
+            (
+                r#"<w:pPr><w:ind w:left="9"/><w:jc w:val="both"/><w:rPr><w:b/></w:rPr></w:pPr>"#,
+                r#"<w:pPr><w:ind w:left="9"/><w:jc w:val="center"/><w:rPr><w:b/></w:rPr></w:pPr>"#,
+            ),
+            (
+                r#"<w:pPr><w:keepNext/><w:outlineLvl w:val="1"/><w:sectPr/></w:pPr>"#,
+                r#"<w:pPr><w:keepNext/><w:jc w:val="center"/><w:outlineLvl w:val="1"/><w:sectPr/></w:pPr>"#,
+            ),
+            (
+                r#"<w:pPr><w:keepNext/></w:pPr>"#,
+                r#"<w:pPr><w:keepNext/><w:jc w:val="center"/></w:pPr>"#,
+            ),
+        ];
+        for (before, after) in cases {
+            let file = Docx::open(docx(&format!("<w:p>{before}</w:p><w:p/>"))).unwrap();
+            let mut d = file.document().clone();
+            let node = d.paragraphs()[0].id;
+            let align = Some(model::Align::Center);
+            let undo = d.apply(Op::SetAlign { node, align }).unwrap();
+            let saved = Docx::open(file.save(&d).unwrap()).unwrap();
+            let expected = format!("<w:p>{after}</w:p><w:p/>");
+            assert!(saved.xml.contains(&expected), "{}", saved.xml);
+            let reopened = saved.document();
+            let layout = |d: &Document| d.styles.layout(d.paragraphs()[0]).align;
+            assert_eq!((layout(&d), layout(reopened)), (align, align));
+            d.apply(undo).unwrap();
+            assert_eq!(&d, file.document());
+        }
     }
 
     #[test]

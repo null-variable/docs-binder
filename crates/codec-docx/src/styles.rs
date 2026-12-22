@@ -184,6 +184,48 @@ pub fn paragraph_format(
     })
 }
 
+/// The paragraph properties `source`, which may be empty, with the alignment written into them.
+// shortcut: left and right are swapped in right-to-left paragraphs, read `bidi` when those are laid out
+pub fn aligned(w: &str, source: &str, align: Align) -> Result<String, DocxError> {
+    // What the schema puts after the alignment.
+    const AFTER: [&str; 9] = [
+        "textDirection",
+        "textAlignment",
+        "textboxTightWrap",
+        "outlineLvl",
+        "divId",
+        "cnfStyle",
+        "rPr",
+        "sectPr",
+        "pPrChange",
+    ];
+    let value = match align {
+        Align::Left => "left",
+        Align::Center => "center",
+        Align::Right => "right",
+    };
+    let new = format!("<{w}jc {w}val=\"{value}\"/>");
+    let old = match source {
+        "" => None,
+        _ => Some(xml::parse(source)?).filter(|e| !e.children.is_empty()),
+    };
+    let Some(old) = old else {
+        return Ok(format!("<{w}pPr>{new}</{w}pPr>"));
+    };
+    let is_after = |e: &&Element| e.name.strip_prefix(w).is_some_and(|n| AFTER.contains(&n));
+    let place = match old.child(&format!("{w}jc")) {
+        Some(jc) => jc.span.clone(),
+        None => {
+            let next = old.children.iter().find(is_after);
+            let at = next.map_or(old.content.end, |e| e.span.start);
+            at..at
+        }
+    };
+    let mut out = source.to_owned();
+    out.replace_range(place, &new);
+    Ok(out)
+}
+
 fn is_on(value: &str) -> bool {
     !matches!(value, "0" | "false" | "off" | "none")
 }
