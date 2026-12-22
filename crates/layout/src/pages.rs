@@ -10,6 +10,8 @@ use crate::{Line, TWIP, fonts::Fonts, paragraph};
 // shortcut: cell margins, row heights and borders of the document are not read, use them when table styles are
 const CELL_MARGIN: i32 = 108 * TWIP;
 const BORDER: i32 = 50;
+/// Cells meet in the middle of the border between them, as in LibreOffice.
+const HALF: i32 = BORDER / 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Page {
@@ -189,13 +191,15 @@ fn pieces(
             Block::Paragraph(p) => p,
             Block::Table(t) => {
                 // shortcut: rows of a table inside a cell are not split, split them when a document shows it
-                for row in rows(t, styles, width, fonts, cache) {
+                let rows = rows(t, styles, width, fonts, cache);
+                let count = rows.len();
+                for (i, row) in rows.into_iter().enumerate() {
                     let (items, height, _) = fill(row.cells, i32::MAX, true);
                     out.push(Piece {
-                        before: 0,
+                        before: if i == 0 { HALF } else { 0 },
                         height,
                         spare: 0,
-                        after: 0,
+                        after: if i + 1 == count { HALF } else { 0 },
                         items,
                         with_next: false,
                         ends_page: false,
@@ -311,9 +315,9 @@ fn rows(
     out
 }
 
-/// How many pieces of a cell fit into `room`, and the height they take below its top border.
+/// How many pieces of a cell fit into `room`, and the height they take with half of its top border.
 fn fitting(pieces: &[Piece], room: i32, force: bool) -> (usize, i32) {
-    let mut height = BORDER;
+    let mut height = HALF;
     for (i, piece) in pieces.iter().enumerate() {
         let end = height
             .saturating_add(piece.before)
@@ -343,7 +347,7 @@ fn fill(cells: Vec<CellBox>, room: i32, force: bool) -> (Vec<Item>, i32, Option<
     let mut left = Vec::new();
     for (mut cell, (count, _)) in cells.into_iter().zip(fits) {
         let rest = cell.pieces.split_off(count);
-        let mut y = BORDER;
+        let mut y = HALF;
         for piece in cell.pieces {
             y = y.saturating_add(piece.before);
             let moved = piece.items.into_iter();
@@ -359,13 +363,13 @@ fn fill(cells: Vec<CellBox>, room: i32, force: bool) -> (Vec<Item>, i32, Option<
                 color: 0,
             });
         };
-        rule(cell.x, 0, BORDER, height);
-        rule(cell.x + cell.width, 0, BORDER, height);
+        rule(cell.x - HALF, 0, BORDER, height);
+        rule(cell.x + cell.width - HALF, 0, BORDER, height);
         if cell.top {
-            rule(cell.x, 0, cell.width + BORDER, BORDER);
+            rule(cell.x - HALF, -HALF, cell.width + BORDER, BORDER);
         }
         if cell.bottom || is_split {
-            rule(cell.x, height, cell.width + BORDER, BORDER);
+            rule(cell.x - HALF, height - HALF, cell.width + BORDER, BORDER);
         }
         left.push(CellBox {
             pieces: rest,
@@ -492,6 +496,7 @@ impl Flow {
         if self.is_ended {
             self.new_page(false);
         }
+        self.open_table();
         let count = rows.iter().take_while(|r| r.is_header).count();
         let mut header = Vec::new();
         let mut header_height = 0i32;
@@ -530,10 +535,20 @@ impl Flow {
                 self.next_table_page(header, header_height);
             }
         }
+        self.y = self.y.saturating_add(HALF);
+    }
+
+    /// Leaves room for the upper half of the first border.
+    fn open_table(&mut self) {
+        if self.at_top() {
+            self.start += HALF;
+        }
+        self.y = self.y.saturating_add(HALF);
     }
 
     fn next_table_page(&mut self, header: &[Item], height: i32) {
         self.new_page(true);
+        self.open_table();
         if !header.is_empty() {
             self.draw(header.to_vec());
             self.y = self.y.saturating_add(height);
