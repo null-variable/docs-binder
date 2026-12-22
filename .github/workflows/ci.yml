@@ -74,6 +74,18 @@ jobs:
           docker run --rm -v "$PWD/target/fidelity/corpus:/work" office
           # Just below the worst page, the second of `report`. Raise it when that one gets closer.
           cargo run -q -p fidelity --locked -- target/fidelity/corpus 0.80
+      - name: Type Korean through real input methods
+        if: runner.os == 'Linux'
+        run: |
+          cargo build -p docs-binder --locked
+          docker build -q -t ime - < tests/ime/Dockerfile
+          for case in x11-ibus x11-fcitx5 wayland-fcitx5; do
+            echo "$case"
+            timeout 150 docker run --rm -v "$PWD/tests/ime:/ime:ro" \
+              -v "$PWD/target/debug/docs-binder:/app:ro" \
+              -v "$PWD/target/fidelity/corpus/latin.docx:/a.docx:ro" \
+              ime dbus-run-session -- bash /ime/check.sh "$case"
+          done
 
   licenses:
     runs-on: ubuntu-24.04
