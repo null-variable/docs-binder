@@ -43,7 +43,7 @@ pub struct OpenDocument {
     pub store: Store,
     /// Where this session saved the document before.
     saved_to: Option<PathBuf>,
-    saved_version: u64,
+    saved: std::sync::Arc<model::Document>,
 }
 
 impl OpenDocument {
@@ -54,17 +54,19 @@ impl OpenDocument {
         })?;
         let file = Docx::open(bytes)?;
         let store = Store::new(file.document().clone());
+        let saved = store.snapshot();
         Ok(Self {
             path,
             file,
             store,
             saved_to: None,
-            saved_version: 0,
+            saved,
         })
     }
 
     pub fn is_modified(&self) -> bool {
-        self.store.snapshot().version != self.saved_version
+        // Undo makes a new version, so only the content tells whether something is unsaved.
+        self.store.snapshot().blocks != self.saved.blocks
     }
 }
 
@@ -105,7 +107,7 @@ impl Session {
             }
         })?;
         doc.saved_to = Some(path.clone());
-        doc.saved_version = doc.store.snapshot().version;
+        doc.saved = doc.store.snapshot();
         Ok(path)
     }
 

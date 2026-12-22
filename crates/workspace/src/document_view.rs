@@ -738,6 +738,8 @@ mod tests {
         cx.simulate_prompt_answer("Cancel");
         cx.dispatch_action(Undo);
         assert_eq!(text(), "one");
+        // Back at the content of the file, so there is nothing to lose.
+        assert!(cx.simulate_close());
     }
 
     #[gpui::test]
