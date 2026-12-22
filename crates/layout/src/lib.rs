@@ -1,0 +1,618 @@
+//! Places document content without any platform text API, so that it breaks at the same spots on
+//! every computer. Lengths are whole numbers of 1/7200 inch.
+
+pub mod fonts;
+pub mod grid;
+pub mod names;
+pub mod pages;
+
+use std::ops::Range;
+
+use fonts::{FaceId, Fonts};
+use icu_segmenter::LineSegmenter;
+use model::{
+    Align, CharFormat, Inline, LineSpacing, OpaqueKind, Paragraph, ParagraphFormat, RunFormat,
+    Styles,
+};
+
+/// A twip in layout units.
+pub const TWIP: i32 = 5;
+/// Half a point in layout units.
+const HALF_POINT: i32 = 50;
+/// Distance between tab stops.
+// shortcut: tab stops of the document are not read, use them when a document shows it
+const TAB: i32 = 720 * TWIP;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Line {
+    /// Byte offsets in the text of the paragraph.
+    pub range: Range<usize>,
+    pub height: i32,
+    /// Distance from the top of the line.
+    pub baseline: i32,
+    /// What follows goes on a new page.
+    pub ends_page: bool,
+    pub runs: Vec<GlyphRun>,
+    /// Byte offset and left edge of each character, from the left edge of the paragraph's area.
+    stops: Vec<(usize, i32)>,
+    /// Where the last character ends.
+    end: i32,
+}
+
+impl Line {
+    /// Where the caret before the character at `index` goes.
+    pub fn x(&self, index: usize) -> i32 {
+        let i = self.stops.partition_point(|(at, _)| *at < index);
+        self.stops.get(i).map_or(self.end, |(_, x)| *x)
+    }
+
+    /// The offset whose caret is closest to `x`. In front of a line break rather than after it.
+    pub fn index_at(&self, x: i32) -> usize {
+        let stops = self.stops.iter().copied();
+        stops
+            .chain([(self.range.end, self.end)])
+            .min_by_key(|(_, stop)| stop.abs_diff(x))
+            .map_or(self.range.start, |(at, _)| at)
+    }
+}
+
+/// Glyphs of one font, size and look within a line.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GlyphRun {
+    /// `None` when no font on this computer can show the text.
+    pub face: Option<FaceId>,
+    pub size: i32,
+    /// The text is bold but the face is not, so the glyphs have to be thickened.
+    pub embolden: bool,
+    /// The text is italic but the face is not, so the glyphs have to be slanted.
+    pub slant: bool,
+    /// 0xRRGGBB
+    pub color: u32,
+    pub underline: bool,
+    pub strike: bool,
+    /// From the left edge of the paragraph's area.
+    pub x: i32,
+    pub width: i32,
+    pub glyphs: Vec<Glyph>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Glyph {
+    pub id: u32,
+    /// From the left edge of the paragraph's area.
+    pub x: i32,
+    /// Upwards from the baseline.
+    pub y: i32,
+    /// Byte offset of its character in the text of the paragraph.
+    pub at: usize,
+}
+
+/// Text of one font and look.
+struct Run {
+    face: Option<FaceId>,
+    size: i32,
+    embolden: bool,
+    slant: bool,
+    color: u32,
+    underline: bool,
+    strike: bool,
+    ascent: i32,
+    descent: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Text,
+    Space,
+    Tab,
+    Break,
+    PageBreak,
+}
+
+/// The smallest part that is never cut, usually a character.
+struct Atom {
+    at: usize,
+    kind: Kind,
+    run: usize,
+    advance: i32,
+    /// Id and offset from where the atom starts.
+    glyphs: Vec<(u32, i32, i32)>,
+}
+
+/// Breaks the paragraph into lines that fit `width`.
+pub fn paragraph(p: &Paragraph, styles: &Styles, width: i32, fonts: &mut Fonts) -> Vec<Line> {
+    let format = styles.layout(p);
+    let resolve = |format: &RunFormat| {
+        let format = styles.resolve(p.style.as_deref(), format);
+        CharFormat {
+            color: format.color.filter(|c| readable(*c)),
+            ..format
+        }
+    };
+    let text = p.text();
+    let mut shaped = Shaped::default();
+    let mut at = 0;
+    let mut last = None;
+    for inline in &p.inlines {
+        match inline {
+            Inline::Text { text, format } => {
+                let format = resolve(format);
+                shaped.text(text, at, &format, fonts);
+                last = Some(format);
+            }
+            Inline::Opaque {
+                kind: OpaqueKind::Object,
+                source,
+            } => {
+                // shortcut: images and other objects take the room of one character, read their size when they are drawn
+                let format = last.clone();
+                let format = format.unwrap_or_else(|| resolve(&RunFormat::default()));
+                let run = shaped.run(&format, None);
+                let advance = shaped.runs[run].size;
+                let kind = match styles.page_breaks.contains(&source.start) {
+                    true => Kind::PageBreak,
+                    false => Kind::Text,
+                };
+                shaped.atom(at, kind, run, advance);
+            }
+            Inline::Opaque { .. } => {}
+        }
+        at += inline.len();
+    }
+    // Decides how high a line without text is.
+    let empty = last.unwrap_or_else(|| resolve(&RunFormat::default()));
+    let face = find(fonts, &empty, false);
+    let empty = shaped.run(&empty, face.map(|id| (id, fonts)));
+    shaped.lines(&text, &format, width, empty)
+}
+
+/// Whether text in this color shows on white paper.
+// shortcut: light text is drawn black, drop this when shading behind text is drawn
+fn readable(color: u32) -> bool {
+    let [_, r, g, b] = color.to_be_bytes().map(u32::from);
+    r * 299 + g * 587 + b * 114 < 200_000
+}
+
+fn find(fonts: &mut Fonts, format: &CharFormat, east_asian: bool) -> Option<FaceId> {
+    let default = if east_asian {
+        "바탕"
+    } else {
+        "Times New Roman"
+    };
+    let name = names::font_of(format, east_asian).unwrap_or(default);
+    let (bold, italic) = (format.bold == Some(true), format.italic == Some(true));
+    fonts.find(name, east_asian, bold, italic)
+}
+
+#[derive(Default)]
+struct Shaped {
+    runs: Vec<Run>,
+    atoms: Vec<Atom>,
+}
+
+impl Shaped {
+    fn run(&mut self, format: &CharFormat, face: Option<(FaceId, &mut Fonts)>) -> usize {
+        // 10 pt is what the format means when none is given.
+        let size = format.half_points.unwrap_or(20) as i32 * HALF_POINT;
+        let (ascent, descent) = match &face {
+            Some((id, fonts)) => fonts.face(*id).extents(size),
+            None => (size, size * 3 / 10),
+        };
+        let (is_bold, is_italic) = face.as_ref().map_or((false, false), |(id, fonts)| {
+            let face = fonts.face(*id);
+            (face.is_bold, face.is_italic)
+        });
+        self.runs.push(Run {
+            face: face.map(|(id, _)| id),
+            size,
+            embolden: format.bold == Some(true) && !is_bold,
+            slant: format.italic == Some(true) && !is_italic,
+            color: format.color.unwrap_or(0),
+            underline: format.underline == Some(true),
+            strike: format.strike == Some(true),
+            ascent,
+            descent,
+        });
+        self.runs.len() - 1
+    }
+
+    fn atom(&mut self, at: usize, kind: Kind, run: usize, advance: i32) {
+        self.atoms.push(Atom {
+            at,
+            kind,
+            run,
+            advance,
+            glyphs: Vec::new(),
+        });
+    }
+
+    fn text(&mut self, text: &str, at: usize, format: &CharFormat, fonts: &mut Fonts) {
+        let (bold, italic) = (format.bold == Some(true), format.italic == Some(true));
+        for (part, east_asian) in names::scripts(text) {
+            let wanted = find(fonts, format, east_asian);
+            let mut start = part.start;
+            let mut current: Option<Option<FaceId>> = None;
+            for (i, c) in text[part.clone()].char_indices() {
+                let i = part.start + i;
+                // Spaces, breaks and marks stay with the text before them.
+                let keeps = c.is_whitespace() || names::is_mark(c);
+                let face = match current {
+                    Some(face) if keeps => face,
+                    _ if keeps => wanted,
+                    _ => fonts.covering(wanted, c, bold, italic),
+                };
+                if current.is_some_and(|current| current != face) {
+                    let face = current.flatten();
+                    self.shape(&text[start..i], at + start, format, face, east_asian, fonts);
+                    start = i;
+                }
+                current = Some(face);
+            }
+            let rest = &text[start..part.end];
+            let face = current.flatten();
+            self.shape(rest, at + start, format, face, east_asian, fonts);
+        }
+    }
+
+    /// Adds text that one face shows.
+    fn shape(
+        &mut self,
+        text: &str,
+        at: usize,
+        format: &CharFormat,
+        face: Option<FaceId>,
+        east_asian: bool,
+        fonts: &mut Fonts,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let run = self.run(format, face.map(|id| (id, &mut *fonts)));
+        let size = self.runs[run].size;
+        let kind = |i: usize| match text[i..].chars().next() {
+            Some(' ' | '\u{3000}') => Kind::Space,
+            Some('\t') => Kind::Tab,
+            Some('\n') => Kind::Break,
+            _ => Kind::Text,
+        };
+        let Some(face) = face else {
+            for (i, _) in text.char_indices() {
+                let advance = if east_asian { size } else { size / 2 };
+                self.atom(at + i, kind(i), run, advance);
+            }
+            return;
+        };
+        let buffer = fonts.face(face).shape(text, size);
+        let mut last = None;
+        for (info, position) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
+            let i = info.cluster as usize;
+            if last != Some(i) {
+                self.atom(at + i, kind(i), run, 0);
+                last = Some(i);
+            }
+            let Some(atom) = self.atoms.last_mut() else {
+                continue;
+            };
+            if matches!(atom.kind, Kind::Tab | Kind::Break) {
+                continue;
+            }
+            let x = atom.advance + position.x_offset;
+            atom.glyphs.push((info.glyph_id, x, position.y_offset));
+            atom.advance += position.x_advance;
+        }
+    }
+
+    fn lines(&self, text: &str, format: &ParagraphFormat, width: i32, empty: usize) -> Vec<Line> {
+        let twips = |v: Option<u32>| v.unwrap_or(0) as i32 * TWIP;
+        let left = twips(format.indent_left);
+        let first = (format.first_line.unwrap_or(0) * TWIP).max(-left);
+        let edge = width - twips(format.indent_right);
+        let breaks = breaks(text);
+        let at = |i: usize| self.atoms.get(i).map_or(text.len(), |a| a.at);
+
+        let mut lines: Vec<Line> = Vec::new();
+        let mut start = 0;
+        loop {
+            let left = left + if lines.is_empty() { first } else { 0 };
+            let mut x = left;
+            // Position and width of each atom.
+            let mut placed: Vec<(i32, i32)> = Vec::new();
+            let mut opportunity = None;
+            let mut end = start;
+            let mut is_broken = false;
+            while let Some(atom) = self.atoms.get(end) {
+                if end > start && breaks.binary_search(&atom.at).is_ok() {
+                    opportunity = Some(end);
+                }
+                let advance = match atom.kind {
+                    Kind::Tab => (x.div_euclid(TAB) + 1) * TAB - x,
+                    Kind::Break | Kind::PageBreak => 0,
+                    _ => atom.advance,
+                };
+                // Spaces at the end of a line may reach past the edge.
+                let fits = atom.kind == Kind::Space || x + advance <= edge;
+                if !fits && end > start {
+                    // A word longer than the line is cut where it stops fitting.
+                    end = opportunity.unwrap_or(end);
+                    break;
+                }
+                placed.push((x, advance));
+                x += advance;
+                end += 1;
+                if matches!(atom.kind, Kind::Break | Kind::PageBreak) {
+                    is_broken = true;
+                    break;
+                }
+            }
+            placed.truncate(end - start);
+            let atoms = &self.atoms[start..end];
+            let is_last = is_broken || end == self.atoms.len();
+            align(atoms, &mut placed, left, edge, format.align, is_last);
+
+            let ends_page = atoms.last().is_some_and(|a| a.kind == Kind::PageBreak);
+            let (baseline, height) = self.height(atoms, empty, format.line_spacing);
+            let room = (edge - left).max(0);
+            let end_x = match (placed.last(), format.align.unwrap_or_default()) {
+                (Some((x, advance)), _) => x + advance,
+                (None, Align::Center) => left + room / 2,
+                (None, Align::Right) => left + room,
+                (None, Align::Left | Align::Justify) => left,
+            };
+            let stops = atoms.iter().zip(&placed).map(|(a, (x, _))| (a.at, *x));
+            lines.push(Line {
+                range: at(start)..at(end),
+                height,
+                baseline,
+                ends_page,
+                runs: self.glyph_runs(atoms, &placed),
+                stops: stops.collect(),
+                end: end_x,
+            });
+            start = end;
+            // A line break at the very end is followed by an empty line, a page break is not.
+            if start == self.atoms.len() && (!is_broken || ends_page) {
+                return lines;
+            }
+        }
+    }
+
+    /// Distance from the top to the baseline and to the bottom.
+    fn height(&self, atoms: &[Atom], empty: usize, spacing: Option<LineSpacing>) -> (i32, i32) {
+        let used = atoms.iter().map(|a| &self.runs[a.run]);
+        let extents = used.map(|run| (run.ascent, run.descent));
+        let (ascent, descent) = extents
+            .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+            .unwrap_or((self.runs[empty].ascent, self.runs[empty].descent));
+        let single = ascent + descent;
+        let height = match spacing {
+            None => single,
+            Some(LineSpacing::Multiple(v)) => (i64::from(single) * i64::from(v) / 240) as i32,
+            Some(LineSpacing::AtLeast(v)) => single.max(v as i32 * TWIP),
+            Some(LineSpacing::Exactly(v)) => v as i32 * TWIP,
+        };
+        // Word adds the room of a multiple below the text, and any other room above it.
+        let is_below = matches!(spacing, Some(LineSpacing::Multiple(_))) && height > single;
+        (if is_below { ascent } else { height - descent }, height)
+    }
+
+    fn glyph_runs(&self, atoms: &[Atom], placed: &[(i32, i32)]) -> Vec<GlyphRun> {
+        let mut runs: Vec<GlyphRun> = Vec::new();
+        let mut current = None;
+        for (atom, (x, advance)) in atoms.iter().zip(placed) {
+            let run = &self.runs[atom.run];
+            if current != Some(atom.run) {
+                current = Some(atom.run);
+                runs.push(GlyphRun {
+                    face: run.face,
+                    size: run.size,
+                    embolden: run.embolden,
+                    slant: run.slant,
+                    color: run.color,
+                    underline: run.underline,
+                    strike: run.strike,
+                    x: *x,
+                    width: 0,
+                    glyphs: Vec::new(),
+                });
+            }
+            let Some(line) = runs.last_mut() else {
+                continue;
+            };
+            line.width = x + advance - line.x;
+            line.glyphs
+                .extend(atom.glyphs.iter().map(|(id, dx, dy)| Glyph {
+                    id: *id,
+                    x: x + dx,
+                    y: *dy,
+                    at: atom.at,
+                }));
+        }
+        runs
+    }
+}
+
+/// Moves the atoms of a line to where the alignment wants them.
+// shortcut: only spaces are widened, also widen the gaps between Chinese and Japanese characters when such text is laid out
+fn align(
+    atoms: &[Atom],
+    placed: &mut [(i32, i32)],
+    left: i32,
+    edge: i32,
+    align: Option<Align>,
+    is_last: bool,
+) {
+    let is_ink = |a: &Atom| !matches!(a.kind, Kind::Space | Kind::Break | Kind::PageBreak);
+    let ink = atoms.iter().rposition(is_ink).map_or(0, |i| i + 1);
+    let right = placed[..ink]
+        .last()
+        .map_or(left, |(x, advance)| x + advance);
+    let room = (edge - right).max(0);
+    let shift = match align.unwrap_or_default() {
+        Align::Left => 0,
+        Align::Center => room / 2,
+        Align::Right => room,
+        Align::Justify if is_last => 0,
+        Align::Justify => {
+            // Text before a tab stays at its stop.
+            let from = atoms.iter().rposition(|a| a.kind == Kind::Tab).unwrap_or(0);
+            let spaces = |a: &&Atom| a.kind == Kind::Space;
+            let count = atoms[from.min(ink)..ink].iter().filter(spaces).count() as i32;
+            let mut before = 0;
+            for i in from..atoms.len() {
+                if count == 0 {
+                    break;
+                }
+                let shift = |n: i32| (i64::from(room) * i64::from(n) / i64::from(count)) as i32;
+                placed[i].0 += shift(before);
+                if i < ink && atoms[i].kind == Kind::Space {
+                    placed[i].1 += shift(before + 1) - shift(before);
+                    before += 1;
+                }
+            }
+            0
+        }
+    };
+    for (x, _) in placed {
+        *x += shift;
+    }
+}
+
+/// Offsets at which a line may start. Korean words are kept whole, as Word does by default.
+fn breaks(text: &str) -> Vec<usize> {
+    let hangul = |c: char| matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7A3}');
+    let in_word = |i: usize| {
+        let (Some(a), Some(b)) = (text[..i].chars().next_back(), text[i..].chars().next()) else {
+            return false;
+        };
+        hangul(a) && (hangul(b) || b.is_ascii_alphanumeric())
+            || a.is_ascii_alphanumeric() && hangul(b)
+    };
+    let segmenter = LineSegmenter::new_for_non_complex_scripts(Default::default());
+    segmenter
+        .segment_str(text)
+        .filter(|i| !in_word(*i))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::NodeId;
+
+    /// Lays out 10 pt text without any font: a Korean character is 1000 wide, any other 500.
+    fn lines(text: &str, width: i32, format: ParagraphFormat) -> Vec<Line> {
+        let p = Paragraph {
+            id: NodeId(1),
+            style: None,
+            inlines: vec![Inline::Text {
+                text: text.into(),
+                format: RunFormat::default(),
+            }],
+            source: 0..0,
+            parent: 0,
+            ends_section: false,
+            format,
+        };
+        let mut fonts = Fonts::new(fontdb::Database::new());
+        paragraph(&p, &Styles::default(), width, &mut fonts)
+    }
+
+    fn cut<'a>(text: &'a str, lines: &[Line]) -> Vec<&'a str> {
+        lines.iter().map(|l| &text[l.range.clone()]).collect()
+    }
+
+    #[test]
+    fn lines_break_between_words() {
+        for (text, width, expected) in [
+            ("ab cd ef", 2500, vec!["ab cd ", "ef"]),
+            ("가나 다라마", 4000, vec!["가나 ", "다라마"]),
+            ("가나다라마", 2000, vec!["가나", "다라", "마"]),
+            ("가나, 다", 2500, vec!["가나, ", "다"]),
+            ("漢字漢字", 3000, vec!["漢字漢", "字"]),
+            ("a\nb\n", 9000, vec!["a\n", "b\n", ""]),
+            ("", 1000, vec![""]),
+            // Narrower than any character.
+            ("가나", 0, vec!["가", "나"]),
+        ] {
+            let lines = lines(text, width, ParagraphFormat::default());
+            assert_eq!(cut(text, &lines), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn lines_follow_indents_and_alignment() {
+        let format = ParagraphFormat {
+            indent_left: Some(200),
+            indent_right: Some(100),
+            first_line: Some(100),
+            line_spacing: Some(LineSpacing::Multiple(480)),
+            ..ParagraphFormat::default()
+        };
+        // Text runs from 1500 and then from 1000 to 4500.
+        let text = "aa aa aa aa";
+        let first = |align| {
+            let align = Some(align);
+            let lines = lines(text, 5000, ParagraphFormat { align, ..format });
+            assert_eq!(cut(text, &lines), ["aa aa ", "aa aa"]);
+            let run = |l: &Line| (l.runs[0].x, l.runs[0].width);
+            (run(&lines[0]), run(&lines[1]))
+        };
+        assert_eq!(first(Align::Left), ((1500, 3000), (1000, 2500)));
+        assert_eq!(first(Align::Right), ((2000, 3000), (2000, 2500)));
+        assert_eq!(first(Align::Center), ((1750, 3000), (1500, 2500)));
+        // The space takes up the room, except in the last line.
+        assert_eq!(first(Align::Justify), ((1500, 3500), (1000, 2500)));
+
+        let line = &lines("a", 5000, format)[0];
+        assert_eq!((line.height, line.baseline), (2600, 1000));
+        let tab = &lines("a\tb", 9000, ParagraphFormat::default())[0];
+        assert_eq!(tab.runs[0].width, TAB + 500);
+    }
+
+    #[test]
+    fn carets_are_found_where_they_are_drawn() {
+        for align in [Align::Left, Align::Center, Align::Right, Align::Justify] {
+            let format = ParagraphFormat {
+                align: Some(align),
+                ..ParagraphFormat::default()
+            };
+            let lines = lines("가 b\tc 가나\n", 5000, format);
+            for line in &lines {
+                for (at, x) in &line.stops {
+                    assert_eq!((line.x(*at), line.index_at(*x)), (*x, *at), "{align:?}");
+                }
+            }
+            // A click past the end stays in front of the line break.
+            let broken = &lines[lines.len() - 2];
+            assert_eq!(broken.index_at(9000), broken.range.end - 1);
+        }
+        let empty = |align| {
+            let align = Some(align);
+            let format = ParagraphFormat {
+                align,
+                ..ParagraphFormat::default()
+            };
+            lines("", 5000, format)[0].x(0)
+        };
+        assert_eq!(
+            [Align::Left, Align::Center, Align::Right].map(empty),
+            [0, 2500, 5000]
+        );
+    }
+
+    #[test]
+    fn installed_fonts_shape_text() {
+        let mut fonts = Fonts::system();
+        let Some(id) = fonts.find("맑은 고딕", true, false, false) else {
+            // Nothing to check on a computer without Korean fonts.
+            return;
+        };
+        let face = fonts.face(id);
+        let buffer = face.shape("한글", 1000);
+        assert_eq!(buffer.glyph_infos().len(), 2);
+        let widths = buffer.glyph_positions().iter().map(|p| p.x_advance);
+        assert!(widths.into_iter().all(|w| (500..=1200).contains(&w)));
+        let (ascent, descent) = face.extents(1000);
+        assert!(ascent > 500 && descent > 0);
+    }
+}

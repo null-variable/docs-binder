@@ -7,8 +7,8 @@ use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use codec_opc::{OpcError, Package};
 use model::{
-    Block, CharFormat, Document, Inline, NodeId, OpaqueKind, Paragraph, ParagraphFormat, RunFormat,
-    Table,
+    Block, Cell, CharFormat, Document, Inline, NodeId, OpaqueKind, Paragraph, ParagraphFormat, Row,
+    RunFormat, Table,
 };
 use quick_xml::escape::partial_escape;
 use styles::{StyleSheet, Theme};
@@ -151,6 +151,9 @@ fn read(xml: &str, sheet: StyleSheet) -> Result<Document, DocxError> {
     let body = root
         .child(&format!("{prefix}body"))
         .ok_or(DocxError::Malformed("document has no body"))?;
+    if let Some(section) = body.child(&format!("{prefix}sectPr")) {
+        reader.sheet.styles.last_section = styles::section(xml, prefix, section)?;
+    }
     Ok(Document {
         version: 0,
         blocks: reader.blocks(body)?,
@@ -217,14 +220,50 @@ impl<'a> BlockReader<'a> {
         for (_, row) in found {
             let mut cells = Vec::new();
             self.find(row, &["tc"], &mut cells);
-            rows.push(
-                cells
-                    .into_iter()
-                    .map(|(_, cell)| self.blocks(cell))
-                    .collect::<Result<_, _>>()?,
-            );
+            let cells = cells.into_iter().map(|(_, cell)| self.cell(cell));
+            let cells = cells.collect::<Result<_, _>>()?;
+            let properties = row.child(&format!("{}trPr", self.w));
+            let is_on = |name: &str| -> Result<bool, DocxError> {
+                let Some(e) = properties.and_then(|p| p.child(&format!("{}{name}", self.w))) else {
+                    return Ok(false);
+                };
+                let value = e.attr(self.xml, &format!("{}val", self.w))?;
+                Ok(styles::is_on(value.as_deref().unwrap_or("1")))
+            };
+            rows.push(Row {
+                cells,
+                is_header: is_on("tblHeader")?,
+                keep_whole: is_on("cantSplit")?,
+            });
         }
-        Ok(Table { id, rows })
+        let mut columns = Vec::new();
+        if let Some(grid) = element.child(&format!("{}tblGrid", self.w)) {
+            for column in &grid.children {
+                if self.local(column) == "gridCol" {
+                    let width = column.attr(self.xml, &format!("{}w", self.w))?;
+                    let width = width.and_then(|v| v.parse::<u32>().ok());
+                    columns.push(width.unwrap_or(0).min(31680));
+                }
+            }
+        }
+        Ok(Table { id, columns, rows })
+    }
+
+    fn cell(&mut self, element: &Element) -> Result<Cell, DocxError> {
+        let properties = element.child(&format!("{}tcPr", self.w));
+        let value = |name: &str| -> Result<Option<Option<String>>, DocxError> {
+            let e = properties.and_then(|p| p.child(&format!("{}{name}", self.w)));
+            e.map(|e| e.attr(self.xml, &format!("{}val", self.w)))
+                .transpose()
+        };
+        let span = value("gridSpan")?.flatten().and_then(|v| v.parse().ok());
+        let merge = value("vMerge")?;
+        Ok(Cell {
+            // Word allows at most 63 columns.
+            span: span.unwrap_or(1).clamp(1, 63),
+            continues: merge.is_some_and(|v| v.as_deref() != Some("restart")),
+            blocks: self.blocks(element)?,
+        })
     }
 
     fn paragraph(&mut self, element: &Element, parent: usize) -> Result<Paragraph, DocxError> {
@@ -240,6 +279,11 @@ impl<'a> BlockReader<'a> {
             if layout != ParagraphFormat::default() {
                 let own = &mut self.sheet.styles.own_layouts;
                 own.insert(element.span.start, layout);
+            }
+            if let Some(section) = properties.child(&format!("{}sectPr", self.w)) {
+                let section = styles::section(self.xml, self.w, section)?;
+                let sections = &mut self.sheet.styles.sections;
+                sections.insert(element.span.start, section);
             }
         }
         let mut inlines = Vec::new();
@@ -338,6 +382,11 @@ impl<'a> BlockReader<'a> {
                 }
                 local => {
                     flush(&mut text, out);
+                    let kind = format!("{}type", self.w);
+                    if local == "br" && child.attr(self.xml, &kind)?.as_deref() == Some("page") {
+                        let breaks = &mut self.sheet.styles.page_breaks;
+                        breaks.insert(child.span.start);
+                    }
                     let kind = match local {
                         "fldChar" => {
                             let kind = child.attr(self.xml, &format!("{}fldCharType", self.w))?;
@@ -968,6 +1017,42 @@ mod tests {
         assert!(saved.xml.contains(
             r#"<w:body><w:p><w:r><w:t xml:space="preserve">a</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">b</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:drawing/></w:r></w:p><w:sdt>"#
         ), "{}", saved.xml);
+    }
+
+    #[test]
+    fn reads_page_setup_and_column_widths() {
+        let file = Docx::open(docx(
+            r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="16838" w:h="11906"/><w:pgMar w:top="-720" w:left="x"/></w:sectPr></w:pPr><w:r><w:br w:type="page"/><w:br w:type="column"/></w:r></w:p>
+            <w:tbl><w:tblGrid><w:gridCol w:w="3000"/><w:gridCol/></w:tblGrid><w:tr><w:trPr><w:cantSplit w:val="0"/><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="2"/><w:vMerge w:val="restart"/></w:tcPr><w:p/></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr></w:tbl>
+            <w:sectPr><w:type w:val="continuous"/><w:pgSz w:w="99999"/></w:sectPr>"#,
+        ))
+        .unwrap();
+        let d = file.document();
+        let first = model::Section {
+            width: 16838,
+            height: 11906,
+            top: 720,
+            ..model::Section::default()
+        };
+        let start = d.paragraphs()[0].source.start;
+        assert_eq!(d.styles.sections, BTreeMap::from([(start, first)]));
+        let breaks = d.styles.page_breaks.iter();
+        let breaks: Vec<_> = breaks.map(|at| &file.xml[*at..][..22]).collect();
+        assert_eq!(breaks, [r#"<w:br w:type="page"/><"#]);
+        let last = model::Section {
+            width: 31680,
+            continuous: true,
+            ..model::Section::default()
+        };
+        assert_eq!(d.styles.last_section, last);
+        let Block::Table(table) = &*d.blocks[1] else {
+            panic!("no table");
+        };
+        assert_eq!(table.columns, [3000, 0]);
+        let rows = table.rows.iter().map(|r| (r.is_header, r.keep_whole));
+        assert!(rows.eq([(true, false), (false, false)]));
+        let cells = table.cells().map(|c| (c.span, c.continues));
+        assert!(cells.eq([(2, false), (1, true)]));
     }
 
     #[test]

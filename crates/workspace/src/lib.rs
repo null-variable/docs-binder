@@ -1,24 +1,32 @@
 //! The desktop app: one window per document, with AI suggestions to review beside it.
 
 mod document_view;
+mod grid_view;
 #[cfg(unix)]
 mod instance;
+mod pdf_view;
 
 use std::{
-    path::PathBuf,
+    fs::{self, File},
+    io::{self, Read},
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
+use codec_pdf::Pdf;
 use commands::{OpenDocument, Session};
 use document_view::DocumentView;
 use engine::Origin;
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    Action, App, AppContext, AsyncApp, Bounds, KeyBinding, KeyBindingContextPredicate, Menu,
-    MenuItem, PathPromptOptions, PromptLevel, TitlebarOptions, WindowBounds, WindowOptions,
-    actions, px, size,
+    Action, App, AppContext, AsyncApp, Bounds, Entity, KeyBinding, KeyBindingContextPredicate,
+    Menu, MenuItem, PathPromptOptions, PromptLevel, Render, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, actions, px, size,
 };
+use grid_view::GridView;
+use model::grid::Workbook;
+use pdf_view::PdfView;
 
 // shortcut: UI text is English only, move it to Fluent messages when the Korean UI is added
 actions!(
@@ -69,6 +77,14 @@ actions!(
         DoubleSpacing,
         SpaceBefore,
         SpaceAfter,
+        Find,
+        FindNext,
+        FindPrevious,
+        CloseFind,
+        PageUp,
+        PageDown,
+        SheetTop,
+        SheetBottom,
     ]
 );
 
@@ -113,6 +129,10 @@ pub fn run(files: Vec<PathBuf>) {
                 MenuItem::action("Cut", Cut),
                 MenuItem::action("Copy", CopyText),
                 MenuItem::action("Paste", Paste),
+                MenuItem::separator(),
+                MenuItem::action("Find…", Find),
+                MenuItem::action("Find Next", FindNext),
+                MenuItem::action("Find Previous", FindPrevious),
             ]),
             Menu::new("Format").items([
                 MenuItem::action("Bold", Bold),
@@ -190,6 +210,9 @@ fn bind_keys(cx: &mut App) {
         ("secondary-z", Box::new(Undo)),
         ("secondary-shift-z", Box::new(Redo)),
         ("secondary-q", Box::new(Quit)),
+        ("secondary-f", Box::new(Find)),
+        ("secondary-g", Box::new(FindNext)),
+        ("secondary-shift-g", Box::new(FindPrevious)),
         ("tab", Box::new(FocusNext)),
         ("shift-tab", Box::new(FocusPrevious)),
         // Tab types a tab in the document, so F6 is the way out of it.
@@ -241,16 +264,60 @@ fn bind_keys(cx: &mut App) {
             ("cmd-shift-right", Box::new(SelectLineEnd)),
         ]);
     }
-    let in_document: Rc<_> = KeyBindingContextPredicate::parse("Document")
-        .expect("built-in context")
-        .into();
-    let keys = everywhere.into_iter().map(|(k, a)| (k, a, None)).chain(
-        document
-            .into_iter()
-            .map(|(k, a)| (k, a, Some(in_document.clone()))),
-    );
+    let pdf: Vec<(&str, Box<dyn Action>)> = vec![
+        ("up", Box::new(Up)),
+        ("down", Box::new(Down)),
+        ("pageup", Box::new(PageUp)),
+        ("pagedown", Box::new(PageDown)),
+        ("home", Box::new(LineStart)),
+        ("end", Box::new(LineEnd)),
+        ("secondary-a", Box::new(SelectAll)),
+        ("secondary-c", Box::new(CopyText)),
+        ("escape", Box::new(CloseFind)),
+    ];
+    let grid: Vec<(&str, Box<dyn Action>)> = vec![
+        ("left", Box::new(Left)),
+        ("right", Box::new(Right)),
+        ("up", Box::new(Up)),
+        ("down", Box::new(Down)),
+        ("shift-left", Box::new(SelectLeft)),
+        ("shift-right", Box::new(SelectRight)),
+        ("shift-up", Box::new(SelectUp)),
+        ("shift-down", Box::new(SelectDown)),
+        ("pageup", Box::new(PageUp)),
+        ("pagedown", Box::new(PageDown)),
+        ("home", Box::new(LineStart)),
+        ("end", Box::new(LineEnd)),
+        ("secondary-up", Box::new(SheetTop)),
+        ("secondary-down", Box::new(SheetBottom)),
+        ("secondary-a", Box::new(SelectAll)),
+        ("secondary-c", Box::new(CopyText)),
+    ];
+    let find: Vec<(&str, Box<dyn Action>)> = vec![
+        ("backspace", Box::new(Backspace)),
+        ("enter", Box::new(FindNext)),
+        ("shift-enter", Box::new(FindPrevious)),
+        ("escape", Box::new(CloseFind)),
+    ];
+    let mut keys: Vec<_> = everywhere.into_iter().map(|(k, a)| (k, a, None)).collect();
+    for (name, bindings) in [
+        ("Document", document),
+        ("Pdf", pdf),
+        ("Grid", grid),
+        ("Find", find),
+    ] {
+        let context: Rc<_> = KeyBindingContextPredicate::parse(name)
+            .expect("built-in context")
+            .into();
+        keys.extend(
+            bindings
+                .into_iter()
+                .map(|(k, a)| (k, a, Some(context.clone()))),
+        );
+    }
     // Only `load` resolves `secondary` to Cmd or Ctrl.
     let bindings: Vec<_> = keys
+        .into_iter()
         .map(|(key, action, context)| {
             KeyBinding::load(key, action, context, false, None, cx).expect("built-in shortcut")
         })
@@ -332,36 +399,111 @@ fn choose_files(session: SharedSession, cx: &mut App) {
     .detach();
 }
 
+enum Opened {
+    /// With something to tell the user about it.
+    Document(Box<OpenDocument>, Option<String>),
+    Pdf(Box<Pdf>),
+    Workbook(Box<Workbook>),
+}
+
+/// Goes by the content of the file, not by its extension.
+fn read_file(path: PathBuf) -> Result<Opened, String> {
+    let is_pdf = |path: &Path| -> io::Result<bool> {
+        let mut start = Vec::new();
+        File::open(path)?.take(1024).read_to_end(&mut start)?;
+        Ok(codec_pdf::is_pdf(&start))
+    };
+    if is_pdf(&path).map_err(|e| e.to_string())? {
+        let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+        let pdf = Pdf::open(bytes).map_err(|e| e.to_string())?;
+        return Ok(Opened::Pdf(Box::new(pdf)));
+    }
+    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+    if codec_xlsx::is_workbook(bytes.clone()) {
+        let book = codec_xlsx::read(bytes).map_err(|e| e.to_string())?;
+        if book.sheets.is_empty() {
+            return Err("the workbook has no sheets".into());
+        }
+        return Ok(Opened::Workbook(Box::new(book)));
+    }
+    drop(bytes);
+    let Some(data) = dirs::data_local_dir() else {
+        let document = OpenDocument::read(path).map_err(|e| e.to_string())?;
+        let notice = document_view::not_recorded("no user data directory");
+        return Ok(Opened::Document(Box::new(document), Some(notice)));
+    };
+    let journals = data.join("docs-binder/journals");
+    let (document, recovered) =
+        OpenDocument::recover(path, &journals).map_err(|e| e.to_string())?;
+    let notice = match recovered {
+        Ok(true) => Some("Recovered changes that were not saved. Undo removes them.".into()),
+        Ok(false) => None,
+        Err(e) => Some(document_view::not_recorded(e)),
+    };
+    Ok(Opened::Document(Box::new(document), notice))
+}
+
+async fn show<V: Render>(
+    cx: &mut AsyncApp,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+) -> Result<(), String> {
+    cx.update(|cx| {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(1120.), px(820.)),
+                cx,
+            ))),
+            titlebar: Some(TitlebarOptions::default()),
+            ..Default::default()
+        };
+        cx.open_window(options, build)
+    })
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
 async fn open_all(files: Vec<PathBuf>, session: SharedSession, cx: &mut AsyncApp) {
     for path in files {
         let name = path.display().to_string();
+        let title = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         let read = cx
             .background_executor()
-            .spawn(async move { OpenDocument::read(path) })
+            .spawn(async move { read_file(path) })
             .await;
         let opened = match read {
-            Ok(document) => {
-                let id = lock(&session).add(document);
+            Ok(Opened::Document(document, notice)) => {
+                let id = lock(&session).add(*document);
                 let session = session.clone();
-                cx.update(|cx| {
-                    let options = WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                            None,
-                            size(px(1120.), px(820.)),
-                            cx,
-                        ))),
-                        titlebar: Some(TitlebarOptions::default()),
-                        ..Default::default()
-                    };
-                    cx.open_window(options, move |window, cx| {
-                        cx.new(|cx| DocumentView::new(session, id, window, cx))
+                show(cx, move |window, cx| {
+                    cx.new(|cx| {
+                        let mut view = DocumentView::new(session, id, window, cx);
+                        if let Some(notice) = notice {
+                            view.tell(notice, cx);
+                        }
+                        view
                     })
                 })
                 .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
             }
-            Err(e) => Err(e.to_string()),
+            Ok(Opened::Pdf(pdf)) => {
+                show(cx, move |window, cx| {
+                    cx.new(|cx| PdfView::new(*pdf, &title, window, cx))
+                })
+                .await
+            }
+            Ok(Opened::Workbook(book)) => {
+                show(cx, move |window, cx| {
+                    cx.new(|cx| GridView::new(*book, &title, window, cx))
+                })
+                .await
+            }
+            Err(e) => Err(e),
         };
         if let Err(e) = opened {
             cx.update(|cx| report(format!("Cannot open {name}: {e}"), cx));
@@ -400,8 +542,14 @@ fn quit(session: SharedSession, cx: &mut App) {
         }
         let modified = lock(&session).documents.values().any(|d| d.is_modified());
         let front = cx.active_window().or_else(|| cx.windows().first().copied());
+        let leave = move |cx: &mut App| {
+            for document in lock(&session).documents.values_mut() {
+                document.store.discard_journal();
+            }
+            cx.quit();
+        };
         let (true, Some(window)) = (modified, front) else {
-            return cx.quit();
+            return leave(cx);
         };
         let asked = window.update(cx, |_, window, cx| {
             window.prompt(
@@ -415,7 +563,7 @@ fn quit(session: SharedSession, cx: &mut App) {
         if let Ok(answer) = asked {
             cx.spawn(async move |cx| {
                 if answer.await == Ok(0) {
-                    cx.update(|cx| cx.quit());
+                    cx.update(leave);
                 }
             })
             .detach();

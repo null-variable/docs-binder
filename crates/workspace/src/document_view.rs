@@ -1,26 +1,25 @@
 //! Window content: the document, and the pending suggestions beside it.
 
-mod editing;
+pub(crate) mod editing;
 pub(crate) mod fonts;
-mod run_text;
+mod pages;
+mod placed;
+pub(crate) mod sheets;
 
 use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
-use editing::{Editing, Motion, Offsets, all_on, formats_in, size_of};
+use editing::{Editing, Motion, all_on, size_of};
 use engine::{ChangeStatus, CommitError, Origin, Store};
 use fonts::Fonts;
 use gpui::{
-    AnyElement, AvailableSpace, Bounds, ClickEvent, Context, Div, FocusHandle, FontStyle,
-    FontWeight, HighlightStyle, IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, Point, PromptLevel, Render, Role, SharedString, Size, Stateful,
-    StrikethroughStyle, StyledText, Toggled, UnderlineStyle, Window, canvas, combine_highlights,
-    div, list, point, prelude::*, px, rgb, uniform_list,
+    AvailableSpace, Bounds, ClickEvent, Context, Div, FocusHandle, FontWeight, HighlightStyle,
+    IntoElement, MouseButton, MouseUpEvent, Pixels, Point, PromptLevel, Render, Role, SharedString,
+    Size, Stateful, StrikethroughStyle, StyledText, Toggled, UnderlineStyle, Window, canvas,
+    combine_highlights, div, list, point, prelude::*, px, rgb, uniform_list,
 };
-use model::{
-    Align, Block, CharFormat, Document, Inline, LineSpacing, NodeId, Op, Paragraph, RunFormat,
-    Styles,
-};
-use run_text::RunText;
+use model::{Align, CharFormat, Document, LineSpacing, NodeId, Op, Paragraph};
+use pages::Pages;
+use sheets::Engine;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
@@ -32,12 +31,12 @@ use crate::{
     Strikethrough, Underline, Undo, Up, lock,
 };
 
-const SURFACE: u32 = 0xffffff;
-const CANVAS: u32 = 0xf4f4f2;
-const LINE: u32 = 0xe8e7e4;
-const TEXT: u32 = 0x1c1b19;
-const MUTED: u32 = 0x6f6c66;
-const ACCENT: u32 = 0x2563eb;
+pub(crate) const SURFACE: u32 = 0xffffff;
+pub(crate) const CANVAS: u32 = 0xf4f4f2;
+pub(crate) const LINE: u32 = 0xe8e7e4;
+pub(crate) const TEXT: u32 = 0x1c1b19;
+pub(crate) const MUTED: u32 = 0x6f6c66;
+pub(crate) const ACCENT: u32 = 0x2563eb;
 const ACCENT_SOFT: u32 = 0xe5edff;
 /// Text colors on offer, dark enough to read on white paper.
 const COLORS: [(&str, &str, u32); 4] = [
@@ -227,12 +226,21 @@ pub struct DocumentView {
     changes: Vec<Change>,
     modified: bool,
     message: Option<SharedString>,
-    // shortcut: a table is one list item, split it by rows when large tables scroll slowly
-    blocks: ListState,
+    pages: Pages,
     focus: FocusHandle,
     editing: Editing,
     /// The list of fonts in the format bar is open.
     choosing_font: bool,
+}
+
+fn discard_journal(session: &SharedSession, id: u64) {
+    if let Ok(open) = lock(session).document(id) {
+        open.store.discard_journal();
+    }
+}
+
+pub fn not_recorded(error: impl std::fmt::Display) -> String {
+    format!("Unsaved changes cannot be recovered after a crash: {error}")
 }
 
 impl DocumentView {
@@ -269,7 +277,7 @@ impl DocumentView {
         let mut this = Self {
             session,
             id,
-            blocks: ListState::new(document.blocks.len(), ListAlignment::Top, px(600.)),
+            pages: Pages::new(id, cx.default_global::<Engine>().clone()),
             document,
             changes: Vec::new(),
             modified: false,
@@ -282,28 +290,25 @@ impl DocumentView {
         this
     }
 
+    pub fn tell(&mut self, message: String, cx: &mut Context<Self>) {
+        self.message = Some(message.into());
+        cx.notify();
+    }
+
     /// Takes over the current state of the document from the session.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if let Ok(open) = lock(&self.session).document(self.id) {
-            let old = std::mem::replace(&mut self.document, open.store.snapshot());
-            let (old, new) = (&old.blocks, &self.document.blocks);
-            if old.len() != new.len() {
-                // Tell the list where blocks came or went, so that it keeps its scroll position.
-                let start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-                let end = old[start..]
-                    .iter()
-                    .rev()
-                    .zip(new[start..].iter().rev())
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                self.blocks
-                    .splice(start..old.len() - end, new.len() - end - start);
+            if let Some(e) = open.store.take_journal_error() {
+                self.message = Some(not_recorded(e).into());
             }
+            self.document = open.store.snapshot();
             self.changes = pending(&open.store);
             self.modified = open.is_modified();
         }
+        // The caret belongs to the new text, which is not laid out yet.
+        self.pages.outdated = true;
         self.repair_caret();
-        self.blocks.remeasure();
+        self.lay_out(cx);
         cx.notify();
     }
 
@@ -311,8 +316,10 @@ impl DocumentView {
         self.finish_composition(cx);
         self.refresh(cx);
         if !self.modified {
+            discard_journal(&self.session, self.id);
             return true;
         }
+        let (session, id) = (self.session.clone(), self.id);
         let answer = window.prompt(
             PromptLevel::Warning,
             "Close without saving?",
@@ -323,6 +330,7 @@ impl DocumentView {
         window
             .spawn(cx, async move |cx| {
                 if answer.await == Ok(0) {
+                    discard_journal(&session, id);
                     // Fails only when the window is already gone.
                     let _ = cx.update(|window, _| window.remove_window());
                 }
@@ -341,9 +349,10 @@ impl DocumentView {
             Ok(open) => run(&mut open.store).map_err(|e| e.to_string()),
             Err(e) => Err(e.to_string()),
         };
+        let succeeded = result.is_ok();
         self.message = result.err().map(Into::into);
         self.refresh(cx);
-        self.message.is_none()
+        succeeded
     }
 
     fn accept_all(&mut self, cx: &mut Context<Self>) {
@@ -381,117 +390,6 @@ impl DocumentView {
         .detach();
     }
 
-    fn block(&self, block: &Block, cx: &Context<Self>) -> AnyElement {
-        match block {
-            Block::Paragraph(p) => self.paragraph(p, cx).into_any_element(),
-            Block::Table(t) => div()
-                .w_full()
-                .my(px(6.))
-                .flex()
-                .flex_col()
-                .border_1()
-                .border_color(rgb(MUTED))
-                .children(t.rows.iter().map(|row| {
-                    div().flex().children(row.iter().map(|cell| {
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .px(px(8.))
-                            .border_1()
-                            .border_color(rgb(LINE))
-                            .children(cell.iter().map(|b| self.block(b, cx)))
-                    }))
-                }))
-                .into_any_element(),
-        }
-    }
-
-    fn paragraph(&self, p: &Paragraph, cx: &Context<Self>) -> Div {
-        let id = p.id;
-        let composed = self.editing.composed(p);
-        let source = composed.as_ref().unwrap_or(p);
-        let (mut sizes, formats) = text_formats(&self.document.styles, source);
-        let mut fonts = formats_in(&self.document, source, 0..source.text().len());
-        let diff = self
-            .changes
-            .iter()
-            .filter_map(|c| c.edits.as_ref().ok())
-            .flatten()
-            .find(|(node, _)| *node == p.id);
-        let (text, offsets) = if let Some((range, composition)) = self.editing.composition_in(id) {
-            let text = p.text();
-            let shown = styled(
-                &[
-                    (&text[..range.start], Mark::None),
-                    (&composition.text, Mark::Composing),
-                    (&text[range.end..], Mark::None),
-                ],
-                formats,
-            );
-            let added = composition.text.len();
-            (
-                shown,
-                Offsets {
-                    hidden: range,
-                    added,
-                },
-            )
-        } else if let Some((_, d)) = diff {
-            let at = d.before.len() + d.removed.len();
-            let offsets = Offsets {
-                hidden: at..at,
-                added: d.added.len(),
-            };
-            let formats = formats
-                .into_iter()
-                .map(|(range, style)| (offsets.shown(range.start)..offsets.shown(range.end), style))
-                .collect();
-            for (at, _) in &mut sizes {
-                *at = offsets.shown(*at);
-            }
-            for (range, _) in &mut fonts {
-                *range = offsets.shown(range.start)..offsets.shown(range.end);
-            }
-            let shown = styled(
-                &[
-                    (&d.before, Mark::None),
-                    (&d.removed, Mark::Removed),
-                    (&d.added, Mark::Added),
-                    (&d.after, Mark::None),
-                ],
-                formats,
-            );
-            (shown, offsets)
-        } else {
-            (
-                styled(&[(&p.text(), Mark::None)], formats),
-                Offsets::default(),
-            )
-        };
-        let (text, highlights) = text;
-        let layout = self.document.styles.layout(p);
-        // A twip is 1/15 of a pixel.
-        let pixels = |twips: Option<u32>| px(twips.unwrap_or(0) as f32 / 15.);
-        let installed = cx.try_global::<Fonts>();
-        let families = installed.map_or(Vec::new(), |f| f.families(&text, &fonts));
-        let text = RunText::new(text, highlights, sizes, families, layout);
-        div()
-            .relative()
-            .cursor_text()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                    this.mouse_down(id, e, window, cx);
-                }),
-            )
-            .child(self.caret_layer(id, text.layout().clone(), offsets, cx))
-            .pt(pixels(layout.space_before))
-            .pb(pixels(layout.space_after))
-            .pl(pixels(layout.indent_left))
-            .pr(pixels(layout.indent_right))
-            .child(text)
-    }
-
     /// The focusable area that takes text input and editing keys.
     fn editor(&self, cx: &Context<Self>) -> Stateful<Div> {
         macro_rules! motions {
@@ -508,6 +406,7 @@ impl DocumentView {
             .track_focus(&self.focus)
             .tab_index(0)
             .relative()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
@@ -874,7 +773,8 @@ impl DocumentView {
 impl Render for DocumentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_window_edited(self.modified);
-        self.editing.painted.clear();
+        self.pages.on_screen.clear();
+        self.pages.dpi = 96. * window.scale_factor();
         if self.bar_formats().is_none() {
             self.choosing_font = false;
         }
@@ -910,26 +810,17 @@ impl Render for DocumentView {
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_copy(cx))),
                 );
 
-        let editor = self.editor(cx).size_full().flex().justify_center().child(
-            div()
-                .w_full()
-                .max_w(px(720.))
-                .h_full()
-                .px(px(56.))
-                .bg(rgb(SURFACE))
-                .child(
-                    list(
-                        self.blocks.clone(),
-                        cx.processor(|this, i: usize, _, cx| match this.document.blocks.get(i) {
-                            Some(block) => this.block(block, cx),
-                            None => div().into_any_element(),
-                        }),
-                    )
-                    .size_full()
-                    .py(px(40.)),
-                ),
-        );
-
+        let editor = self
+            .editor(cx)
+            .size_full()
+            .child(
+                list(
+                    self.pages.list.clone(),
+                    cx.processor(|this, i: usize, _, cx| this.page(i, cx)),
+                )
+                .size_full(),
+            )
+            .child(self.overlay(cx));
         // Beside the editor, not in it: keys pressed on a button must not edit the document.
         let page = div()
             .relative()
@@ -989,7 +880,12 @@ impl Render for DocumentView {
     }
 }
 
-fn button(id: impl Into<gpui::ElementId>, label: &'static str, primary: bool) -> Stateful<Div> {
+pub(crate) fn button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    primary: bool,
+) -> Stateful<Div> {
+    let label = label.into();
     let (background, color) = if primary {
         (TEXT, SURFACE)
     } else {
@@ -998,7 +894,7 @@ fn button(id: impl Into<gpui::ElementId>, label: &'static str, primary: bool) ->
     div()
         .id(id)
         .role(Role::Button)
-        .aria_label(label)
+        .aria_label(label.clone())
         .tab_index(0)
         .flex_none()
         .px(px(10.))
@@ -1018,57 +914,9 @@ enum Mark {
     None,
     Removed,
     Added,
-    Composing,
 }
 
 type Highlights = Vec<(Range<usize>, HighlightStyle)>;
-
-/// Text sizes in pixels with the offset each starts at, and the formatting of the text.
-fn text_formats(styles: &Styles, p: &Paragraph) -> (Vec<(usize, f32)>, Highlights) {
-    // 10 pt is what the format means when no size is given; a point is 4/3 pixels.
-    let pixels = |half_points: Option<_>| half_points.unwrap_or(20) as f32 * 2. / 3.;
-    let style = p.style.as_deref();
-    let mut highlights = Vec::new();
-    let mut sizes: Vec<(usize, f32)> = Vec::new();
-    // An empty paragraph is as high as the text that would be typed there.
-    let mut empty = styles.resolve(style, &RunFormat::default()).half_points;
-    let mut at = 0;
-    for inline in &p.inlines {
-        let start = at;
-        at += inline.len();
-        let Inline::Text { format, .. } = inline else {
-            continue;
-        };
-        let format = styles.resolve(style, format);
-        empty = format.half_points;
-        let size = pixels(format.half_points);
-        if start < at && sizes.last().is_none_or(|(_, last)| *last != size) {
-            sizes.push((if sizes.is_empty() { 0 } else { start }, size));
-        }
-        let line = |on: Option<bool>| on == Some(true);
-        let highlight = HighlightStyle {
-            color: format.color.filter(|c| readable(*c)).map(|c| rgb(c).into()),
-            font_weight: line(format.bold).then_some(FontWeight::BOLD),
-            font_style: line(format.italic).then_some(FontStyle::Italic),
-            underline: line(format.underline).then(|| UnderlineStyle {
-                thickness: px(1.),
-                ..Default::default()
-            }),
-            strikethrough: line(format.strike).then(|| StrikethroughStyle {
-                thickness: px(1.),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        if start < at && highlight != HighlightStyle::default() {
-            highlights.push((start..at, highlight));
-        }
-    }
-    if sizes.is_empty() {
-        sizes.push((0, pixels(empty)));
-    }
-    (sizes, highlights)
-}
 
 /// Where the format bar goes: above the selected lines, below them when there is no room, and
 /// at the top of the page when they fill it. It starts at their left edge, which stays in place
@@ -1100,13 +948,6 @@ fn bar_origin(
     point(x.max(page.left() + gap), y)
 }
 
-/// Whether text in this color shows on white paper.
-// shortcut: light text falls back to the normal color, drop this when shading behind text is drawn
-fn readable(color: u32) -> bool {
-    let [_, r, g, b] = color.to_be_bytes().map(u32::from);
-    r * 299 + g * 587 + b * 114 < 200_000
-}
-
 /// Text with its formatting, and marks drawn over it.
 fn styled(parts: &[(&str, Mark)], formats: Highlights) -> (String, Highlights) {
     let mut text = String::new();
@@ -1123,15 +964,6 @@ fn styled(parts: &[(&str, Mark)], formats: Highlights) -> (String, Highlights) {
                 strikethrough: Some(StrikethroughStyle {
                     thickness: px(1.),
                     color: Some(rgb(RED).into()),
-                }),
-                ..Default::default()
-            }
-        } else if mark == Mark::Composing {
-            HighlightStyle {
-                underline: Some(UnderlineStyle {
-                    thickness: px(1.),
-                    color: Some(rgb(TEXT).into()),
-                    wavy: false,
                 }),
                 ..Default::default()
             }
@@ -1158,6 +990,7 @@ mod tests {
     use commands::{OpenDocument, Session};
     use engine::Transaction;
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use model::Inline;
     use std::{
         io::{Cursor, Write},
         sync::Mutex,
@@ -1195,44 +1028,6 @@ mod tests {
         assert_eq!(place(&scrolled), (50., 166.));
         assert_eq!(place(&[area(50., 0., 90., 600.)]), (50., 44.));
         assert_eq!(place(&[]), (4., 44.));
-    }
-
-    #[test]
-    fn formats_follow_runs() {
-        let bold = model::CharFormat {
-            bold: Some(true),
-            color: Some(0xffffff),
-            half_points: Some(48),
-            ..Default::default()
-        };
-        let mut styles = Styles::default();
-        styles.runs.insert(7, bold);
-        let text = |text: &str, source| Inline::Text {
-            text: text.into(),
-            format: RunFormat {
-                source,
-                ..Default::default()
-            },
-        };
-        let mut p = Paragraph {
-            id: NodeId(1),
-            style: None,
-            inlines: vec![text("a", None), text("한", Some(7..8))],
-            source: 0..0,
-            parent: 0,
-            ends_section: false,
-            format: Default::default(),
-        };
-        // White text is not drawn white, because the shading behind it is not drawn yet.
-        let highlight = HighlightStyle {
-            font_weight: Some(FontWeight::BOLD),
-            ..Default::default()
-        };
-        let sizes = vec![(0, 40. / 3.), (1, 32.)];
-        assert_eq!(text_formats(&styles, &p), (sizes, vec![(1..4, highlight)]));
-        // Text typed after a bold run is bold, which is also what a composition shows.
-        p.inlines = p.replaced(2..2, "글").unwrap();
-        assert_eq!(text_formats(&styles, &p).1, [(1..7, highlight)]);
     }
 
     fn session(dir: &std::path::Path) -> SharedSession {
@@ -1446,7 +1241,7 @@ mod tests {
 
         let first = view.read_with(cx, |view, _| {
             let id = view.document.paragraphs()[0].id;
-            view.editing.painted[&id].0.bounds()
+            view.pages.visible(id).caret(0).unwrap()
         });
         let from = point(first.left(), first.center().y);
         let below = point(first.left() + px(200.), px(500.));
@@ -1458,20 +1253,22 @@ mod tests {
         };
         let top = |cx: &mut VisualTestContext| {
             view.read_with(cx, |view, _| {
-                let top = view.blocks.logical_scroll_top();
+                let top = view.pages.list.logical_scroll_top();
                 (top.item_ix, top.offset_in_item)
             })
         };
+        assert_eq!(top(cx), (0, px(0.)));
         cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_move(below, MouseButton::Left, Modifiers::default());
         frames(cx, 10);
         let scrolled = top(cx);
-        assert!(scrolled.0 > 0, "{scrolled:?}");
+        assert!(scrolled > (0, px(0.)), "{scrolled:?}");
+        view.read_with(cx, |view, _| assert!(view.is_drawn()));
         cx.simulate_mouse_up(below, MouseButton::Left, Modifiers::default());
         frames(cx, 10);
         assert_eq!(top(cx), scrolled);
         let lines = copied(cx).unwrap().lines().count();
-        assert!(lines > scrolled.0 && lines < 100, "{lines}");
+        assert!(lines > 25 && lines < 100, "{lines}");
     }
 
     #[gpui::test]
@@ -1540,10 +1337,8 @@ mod tests {
         };
         cx.simulate_keystrokes("enter a");
         assert_eq!(texts(), ["글", "a"]);
-        view.read_with(cx, |view, _| assert_eq!(view.blocks.item_count(), 2));
         cx.simulate_keystrokes("left backspace");
         assert_eq!(texts(), ["글a"]);
-        view.read_with(cx, |view, _| assert_eq!(view.blocks.item_count(), 1));
         cx.simulate_keystrokes("secondary-z");
         assert_eq!(texts(), ["글", "a"]);
         cx.simulate_keystrokes("secondary-z secondary-z");
@@ -1581,7 +1376,8 @@ mod tests {
         cx.run_until_parked();
         let ends = view.read_with(cx, |view, _| {
             let all = view.document.paragraphs();
-            [all[0], all[2]].map(|p| view.editing.painted[&p.id].0.bounds())
+            [(all[0], 0), (all[2], all[2].text().len())]
+                .map(|(p, at)| view.pages.visible(p.id).caret(at).unwrap())
         });
         let from = gpui::point(ends[0].left() + px(1.), ends[0].center().y);
         let to = gpui::point(ends[1].right() - px(1.), ends[1].center().y);

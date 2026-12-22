@@ -1,7 +1,10 @@
 //! Transactions, undo/redo and reviewable change sets over immutable snapshots.
 
-use std::{collections::BTreeMap, sync::Arc};
+mod journal;
 
+use std::{collections::BTreeMap, io, sync::Arc};
+
+pub use journal::{Journal, JournalError};
 use model::{Document, EditError, NodeId, Op};
 use serde::{Deserialize, Serialize};
 
@@ -61,6 +64,7 @@ pub struct Store {
     touched: BTreeMap<NodeId, u64>,
     change_sets: BTreeMap<u64, ChangeSet>,
     last_id: NodeId,
+    journal: Option<Journal>,
 }
 
 impl Store {
@@ -72,7 +76,48 @@ impl Store {
             redo: Vec::new(),
             touched: BTreeMap::new(),
             change_sets: BTreeMap::new(),
+            journal: None,
         }
+    }
+
+    /// Applies what a journal kept as one undo step, and records further changes in it.
+    /// Call it before any edit. Returns whether the document changed.
+    pub fn recover(&mut self, journal: Journal, ops: Vec<Op>) -> Result<bool, JournalError> {
+        let last = ops.iter().flat_map(Op::nodes).max();
+        let before = self.current.clone();
+        let inverse = self.run(ops)?;
+        self.last_id = self.last_id.max(last.unwrap_or_default());
+        self.journal = Some(journal);
+        let changed = self.current.blocks != before.blocks;
+        if changed {
+            self.undo.push(Step {
+                ops: inverse,
+                origin: Origin::User,
+            });
+        } else {
+            self.current = before;
+            self.touched.clear();
+        }
+        Ok(changed)
+    }
+
+    /// Call it when the current state is in a saved file.
+    pub fn mark_saved(&mut self) {
+        if let Some(journal) = &mut self.journal {
+            journal.mark_saved();
+        }
+    }
+
+    /// Gives up unsaved changes, so that they are not recovered later.
+    pub fn discard_journal(&mut self) {
+        if let Some(journal) = self.journal.take() {
+            journal.discard();
+        }
+    }
+
+    /// Why changes are no longer recorded. Told once.
+    pub fn take_journal_error(&mut self) -> Option<io::Error> {
+        self.journal.as_mut()?.take_error()
     }
 
     pub fn snapshot(&self) -> Arc<Document> {
@@ -224,8 +269,12 @@ impl Store {
 
     /// Applies ops as one new version and returns the inverse ops.
     fn run(&mut self, ops: Vec<Op>) -> Result<Vec<Op>, EditError> {
+        let line = self.journal.as_ref().map(|_| Journal::line(&ops));
         let mut next = (*self.current).clone();
         let inverse = apply_all(&mut next, ops)?;
+        if let (Some(journal), Some(line)) = (&mut self.journal, line) {
+            journal.append(line);
+        }
         next.version += 1;
         for node in inverse.iter().flat_map(Op::nodes) {
             self.touched.insert(node, next.version);
@@ -358,33 +407,137 @@ mod tests {
         assert_eq!(s.change_sets()[&id].status, ChangeStatus::Pending);
     }
 
+    /// Opens the same file again, as after a crash when the store before was forgotten.
+    fn reopen(dir: &std::path::Path) -> (Store, bool) {
+        let (journal, ops) = Journal::open(dir, "a.docx".as_ref(), b"content").unwrap();
+        let mut s = store(&["hello", "안녕하세요"]);
+        let changed = s.recover(journal, ops).unwrap();
+        (s, changed)
+    }
+
+    /// Lets go of the lock like a crash, without the cleanup of a normal end.
+    fn crash(mut s: Store) {
+        if let Some(journal) = &mut s.journal {
+            journal.append(Journal::line(&[]));
+        }
+    }
+
+    #[test]
+    fn only_unsaved_changes_are_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = || std::fs::read_dir(dir.path()).unwrap().count();
+        let first = |s: &Store| s.snapshot().paragraphs()[0].text();
+
+        let (mut s, changed) = reopen(dir.path());
+        assert!(!changed);
+        s.commit(edit(0, 0..5, "one", 0)).unwrap();
+        // A second window on the same file keeps its own journal.
+        let (other, changed) = reopen(dir.path());
+        assert!(!changed);
+        assert_eq!(files(), 2);
+        drop(other);
+        assert_eq!(files(), 1);
+
+        s.mark_saved();
+        s.commit(edit(0, 3..3, "!", 1)).unwrap();
+        drop(s);
+        // The saved copy is another file, so both changes are needed. A torn line is left out.
+        let path = std::fs::read_dir(dir.path()).unwrap().next().unwrap();
+        let path = path.unwrap().path();
+        let mut torn = std::fs::read(&path).unwrap();
+        torn.extend(b"{\"Ops\":[");
+        std::fs::write(&path, torn).unwrap();
+        let (mut s, changed) = reopen(dir.path());
+        assert!(changed);
+        assert_eq!(first(&s), "one!");
+        s.undo().unwrap();
+        assert_eq!(first(&s), "hello");
+        s.redo().unwrap();
+        drop(s);
+
+        let (mut s, _) = reopen(dir.path());
+        assert_eq!(first(&s), "one!");
+        s.mark_saved();
+        drop(s);
+        assert_eq!(files(), 0);
+
+        let (mut s, changed) = reopen(dir.path());
+        assert!(!changed);
+        s.commit(edit(0, 0..5, "x", 0)).unwrap();
+        s.discard_journal();
+        drop(s);
+        assert_eq!(files(), 0);
+    }
+
+    type Edit = (usize, usize, usize, String, bool, i32);
+
+    fn edits() -> impl Strategy<Value = Vec<Edit>> {
+        let text = "[a가\u{301}\u{1F1F0}]{0,3}";
+        let edit = (0usize..9, 0usize..12, 0usize..4, text, any::<bool>(), 0..5);
+        prop::collection::vec(edit, 1..30)
+    }
+
+    fn run_edits(s: &mut Store, edits: Vec<Edit>) {
+        for (i, start, len, text, extend, kind) in edits {
+            let now = s.snapshot();
+            let ids: Vec<NodeId> = now.paragraphs().iter().map(|p| p.id).collect();
+            let node = ids[i % ids.len()];
+            let mut tx = edit(node.0, start..start + len, &text, now.version);
+            match kind {
+                0 => tx.ops.push(Op::SplitParagraph {
+                    node,
+                    at: start,
+                    new_node: s.new_id(),
+                }),
+                1 => {
+                    let next = ids[(i + 1) % ids.len()];
+                    tx.ops = vec![Op::MergeParagraphs { node, next }];
+                }
+                2 => {
+                    let changes = CharFormat {
+                        bold: Some(extend),
+                        ..CharFormat::default()
+                    };
+                    let range = start..start + len;
+                    tx.ops = vec![Op::Format {
+                        node,
+                        range,
+                        changes,
+                    }];
+                }
+                _ => {}
+            }
+            // Out-of-range edits are rejected and must leave no trace.
+            let _ = if extend { s.extend(tx) } else { s.commit(tx) };
+        }
+    }
+
     proptest! {
         #[test]
-        fn undo_all_then_redo_all(
-            edits in prop::collection::vec(
-                (0usize..9, 0usize..12, 0usize..4, "[a가\u{301}\u{1F1F0}]{0,3}", any::<bool>(), 0..5),
-                1..30,
-            )
-        ) {
+        fn a_crash_loses_nothing(before in edits(), undone in 0..6, after in edits()) {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut s, _) = reopen(dir.path());
+            run_edits(&mut s, before);
+            for _ in 0..undone {
+                s.undo().unwrap();
+            }
+            let expected = s.snapshot().blocks.clone();
+            crash(s);
+            let (mut s, _) = reopen(dir.path());
+            prop_assert_eq!(&s.snapshot().blocks, &expected);
+            // Changes after a recovery go on in the same journal.
+            run_edits(&mut s, after);
+            let expected = s.snapshot().blocks.clone();
+            crash(s);
+            let (s, _) = reopen(dir.path());
+            prop_assert_eq!(&s.snapshot().blocks, &expected);
+        }
+
+        #[test]
+        fn undo_all_then_redo_all(edits in edits()) {
             let mut s = store(&["hello", "안녕하세요"]);
             let original = s.snapshot().blocks.clone();
-            for (i, start, len, text, extend, kind) in edits {
-                let now = s.snapshot();
-                let ids: Vec<NodeId> = now.paragraphs().iter().map(|p| p.id).collect();
-                let node = ids[i % ids.len()];
-                let mut tx = edit(node.0, start..start + len, &text, now.version);
-                match kind {
-                    0 => tx.ops.push(Op::SplitParagraph { node, at: start, new_node: s.new_id() }),
-                    1 => tx.ops = vec![Op::MergeParagraphs { node, next: ids[(i + 1) % ids.len()] }],
-                    2 => {
-                        let changes = CharFormat { bold: Some(extend), ..CharFormat::default() };
-                        tx.ops = vec![Op::Format { node, range: start..start + len, changes }];
-                    }
-                    _ => {}
-                }
-                // Out-of-range edits are rejected and must leave no trace.
-                let _ = if extend { s.extend(tx) } else { s.commit(tx) };
-            }
+            run_edits(&mut s, edits);
             let edited = s.snapshot().blocks.clone();
             while s.undo().unwrap().is_some() {}
             prop_assert_eq!(&s.snapshot().blocks, &original);

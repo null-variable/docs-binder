@@ -175,6 +175,9 @@ impl StyleSheet {
                     .unwrap_or(default_layout),
                 layouts,
                 own_layouts: BTreeMap::new(),
+                sections: BTreeMap::new(),
+                last_section: model::Section::default(),
+                page_breaks: Default::default(),
                 default: default_id
                     .and_then(|id| paragraphs.get(&id).cloned())
                     .unwrap_or(defaults),
@@ -263,6 +266,32 @@ pub fn paragraph_format(
             Some("atLeast") => LineSpacing::AtLeast(v),
             _ => LineSpacing::Multiple(v),
         }),
+    })
+}
+
+/// Page setup from a `sectPr` element.
+// shortcut: text columns and even or odd page starts are not read, add them when pages show them
+pub fn section(xml: &str, w: &str, properties: &Element) -> Result<model::Section, DocxError> {
+    let value = |element: &str, name: &str| -> Result<Option<String>, DocxError> {
+        match properties.child(&format!("{w}{element}")) {
+            Some(e) => e.attr(xml, &format!("{w}{name}")),
+            None => Ok(None),
+        }
+    };
+    // At most the 22 inches Word allows. A negative margin only means that headers may overlap it.
+    let twips = |element: &str, name: &str, default: u32| -> Result<u32, DocxError> {
+        let value = value(element, name)?.and_then(|v| v.parse::<i32>().ok());
+        Ok(value.map_or(default, |v| v.unsigned_abs().min(31680)))
+    };
+    let default = model::Section::default();
+    Ok(model::Section {
+        width: twips("pgSz", "w", default.width)?,
+        height: twips("pgSz", "h", default.height)?,
+        top: twips("pgMar", "top", default.top)?,
+        right: twips("pgMar", "right", default.right)?,
+        bottom: twips("pgMar", "bottom", default.bottom)?,
+        left: twips("pgMar", "left", default.left)?,
+        continuous: value("type", "val")?.as_deref() == Some("continuous"),
     })
 }
 
@@ -442,7 +471,7 @@ fn raw_attributes(mut tag: &str) -> Vec<(&str, &str)> {
     out
 }
 
-fn is_on(value: &str) -> bool {
+pub fn is_on(value: &str) -> bool {
     !matches!(value, "0" | "false" | "off" | "none")
 }
 

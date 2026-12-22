@@ -1,6 +1,12 @@
 //! Format-independent document model. Snapshots share unchanged blocks through `Arc`.
 
-use std::{collections::BTreeMap, ops::Range, sync::Arc};
+pub mod grid;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
@@ -8,7 +14,9 @@ use unicode_segmentation::UnicodeSegmentation;
 /// Stands in for a visible object (image, field, ...) in paragraph text.
 pub const OBJECT: char = '\u{FFFC}';
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(transparent)]
 pub struct NodeId(pub u64);
 
@@ -23,7 +31,7 @@ pub struct Document {
 }
 
 /// Character formatting. `None` leaves the value to the style below.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CharFormat {
     pub bold: Option<bool>,
     pub italic: Option<bool>,
@@ -54,7 +62,7 @@ impl CharFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Align {
     #[default]
     Left,
@@ -63,7 +71,7 @@ pub enum Align {
     Justify,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LineSpacing {
     /// In 240ths of a single line.
     Multiple(u32),
@@ -73,7 +81,7 @@ pub enum LineSpacing {
 
 /// Paragraph formatting. `None` leaves the value to the style below. Lengths are in twips,
 /// 1/20 of a point.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParagraphFormat {
     pub align: Option<Align>,
     pub space_before: Option<u32>,
@@ -100,8 +108,36 @@ impl ParagraphFormat {
     }
 }
 
+/// Page setup of a section. Lengths are in twips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Section {
+    pub width: u32,
+    pub height: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub left: u32,
+    /// Goes on below the section before it instead of on a new page.
+    pub continuous: bool,
+}
+
+impl Default for Section {
+    /// US Letter with margins of one inch, which Word uses when the file says nothing.
+    fn default() -> Self {
+        Self {
+            width: 12240,
+            height: 15840,
+            top: 1440,
+            right: 1440,
+            bottom: 1440,
+            left: 1440,
+            continuous: false,
+        }
+    }
+}
+
 /// Formatting of a piece of text: what the file says, and what was changed since.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunFormat {
     /// Source run properties.
     pub source: Option<SourceSpan>,
@@ -122,6 +158,11 @@ pub struct Styles {
     pub layouts: BTreeMap<String, ParagraphFormat>,
     /// What paragraphs set themselves, by the start of `Paragraph::source`.
     pub own_layouts: BTreeMap<usize, ParagraphFormat>,
+    /// Sections that end in a paragraph, by the start of its `Paragraph::source`.
+    pub sections: BTreeMap<usize, Section>,
+    pub last_section: Section,
+    /// Objects that are page breaks, by the start of their source.
+    pub page_breaks: BTreeSet<usize>,
 }
 
 impl Styles {
@@ -151,7 +192,7 @@ pub enum Block {
     Table(Table),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Paragraph {
     pub id: NodeId,
     pub style: Option<String>,
@@ -169,11 +210,40 @@ pub struct Paragraph {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
     pub id: NodeId,
-    /// Rows of cells; each cell holds blocks.
-    pub rows: Vec<Vec<Vec<Arc<Block>>>>,
+    /// Widths of the grid columns in twips, as far as the file gives them.
+    pub columns: Vec<u32>,
+    pub rows: Vec<Row>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Row {
+    pub cells: Vec<Cell>,
+    /// Shown again at the top of every page the table goes on to.
+    pub is_header: bool,
+    /// Moves to the next page as a whole instead of being split.
+    pub keep_whole: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cell {
+    pub blocks: Vec<Arc<Block>>,
+    /// How many grid columns it covers, at least 1.
+    pub span: usize,
+    /// Merged with the cell above it.
+    pub continues: bool,
+}
+
+impl Table {
+    pub fn cells(&self) -> impl Iterator<Item = &Cell> {
+        self.rows.iter().flat_map(|row| &row.cells)
+    }
+
+    fn cells_mut(&mut self) -> impl Iterator<Item = &mut Cell> {
+        self.rows.iter_mut().flat_map(|row| &mut row.cells)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Inline {
     Text {
         text: String,
@@ -186,7 +256,7 @@ pub enum Inline {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OpaqueKind {
     /// Seen by the user, such as an image.
     Object,
@@ -211,7 +281,7 @@ impl Inline {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Op {
     /// Replaces a range of grapheme clusters. An empty range inserts, empty text deletes.
     ReplaceText {
@@ -292,7 +362,7 @@ impl Document {
             for block in blocks {
                 match &**block {
                     Block::Paragraph(p) => out.push(p),
-                    Block::Table(t) => t.rows.iter().flatten().for_each(|cell| walk(cell, out)),
+                    Block::Table(t) => t.cells().for_each(|cell| walk(&cell.blocks, out)),
                 }
             }
         }
@@ -395,8 +465,8 @@ impl Block {
         match self {
             Block::Paragraph(p) => p.id.0,
             Block::Table(t) => {
-                let cells = t.rows.iter().flatten().flatten();
-                cells.map(|b| b.last_id()).fold(t.id.0, u64::max)
+                let blocks = t.cells().flat_map(|cell| &cell.blocks);
+                blocks.map(|b| b.last_id()).fold(t.id.0, u64::max)
             }
         }
     }
@@ -405,10 +475,8 @@ impl Block {
         match self {
             Block::Paragraph(p) => (p.id == id).then_some(p),
             Block::Table(t) => t
-                .rows
-                .iter()
-                .flatten()
-                .flatten()
+                .cells()
+                .flat_map(|cell| &cell.blocks)
                 .find_map(|b| b.paragraph(id)),
         }
     }
@@ -420,10 +488,8 @@ fn paragraph_mut(blocks: &mut [Arc<Block>], id: NodeId) -> Option<&mut Paragraph
     match Arc::make_mut(block) {
         Block::Paragraph(p) => Some(p),
         Block::Table(t) => t
-            .rows
-            .iter_mut()
-            .flatten()
-            .find_map(|cell| paragraph_mut(cell, id)),
+            .cells_mut()
+            .find_map(|cell| paragraph_mut(&mut cell.blocks, id)),
     }
 }
 
@@ -436,10 +502,8 @@ fn siblings_mut(blocks: &mut Vec<Arc<Block>>, id: NodeId) -> Option<(&mut Vec<Ar
     match Arc::make_mut(&mut blocks[i]) {
         Block::Paragraph(_) => None,
         Block::Table(t) => t
-            .rows
-            .iter_mut()
-            .flatten()
-            .find_map(|cell| siblings_mut(cell, id)),
+            .cells_mut()
+            .find_map(|cell| siblings_mut(&mut cell.blocks, id)),
     }
 }
 
