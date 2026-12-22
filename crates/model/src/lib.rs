@@ -202,8 +202,35 @@ pub struct Table {
     pub id: NodeId,
     /// Widths of the grid columns in twips, as far as the file gives them.
     pub columns: Vec<u32>,
-    /// Rows of cells; each cell holds blocks.
-    pub rows: Vec<Vec<Vec<Arc<Block>>>>,
+    pub rows: Vec<Row>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Row {
+    pub cells: Vec<Cell>,
+    /// Shown again at the top of every page the table goes on to.
+    pub is_header: bool,
+    /// Moves to the next page as a whole instead of being split.
+    pub keep_whole: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cell {
+    pub blocks: Vec<Arc<Block>>,
+    /// How many grid columns it covers, at least 1.
+    pub span: usize,
+    /// Merged with the cell above it.
+    pub continues: bool,
+}
+
+impl Table {
+    pub fn cells(&self) -> impl Iterator<Item = &Cell> {
+        self.rows.iter().flat_map(|row| &row.cells)
+    }
+
+    fn cells_mut(&mut self) -> impl Iterator<Item = &mut Cell> {
+        self.rows.iter_mut().flat_map(|row| &mut row.cells)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,7 +352,7 @@ impl Document {
             for block in blocks {
                 match &**block {
                     Block::Paragraph(p) => out.push(p),
-                    Block::Table(t) => t.rows.iter().flatten().for_each(|cell| walk(cell, out)),
+                    Block::Table(t) => t.cells().for_each(|cell| walk(&cell.blocks, out)),
                 }
             }
         }
@@ -428,8 +455,8 @@ impl Block {
         match self {
             Block::Paragraph(p) => p.id.0,
             Block::Table(t) => {
-                let cells = t.rows.iter().flatten().flatten();
-                cells.map(|b| b.last_id()).fold(t.id.0, u64::max)
+                let blocks = t.cells().flat_map(|cell| &cell.blocks);
+                blocks.map(|b| b.last_id()).fold(t.id.0, u64::max)
             }
         }
     }
@@ -438,10 +465,8 @@ impl Block {
         match self {
             Block::Paragraph(p) => (p.id == id).then_some(p),
             Block::Table(t) => t
-                .rows
-                .iter()
-                .flatten()
-                .flatten()
+                .cells()
+                .flat_map(|cell| &cell.blocks)
                 .find_map(|b| b.paragraph(id)),
         }
     }
@@ -453,10 +478,8 @@ fn paragraph_mut(blocks: &mut [Arc<Block>], id: NodeId) -> Option<&mut Paragraph
     match Arc::make_mut(block) {
         Block::Paragraph(p) => Some(p),
         Block::Table(t) => t
-            .rows
-            .iter_mut()
-            .flatten()
-            .find_map(|cell| paragraph_mut(cell, id)),
+            .cells_mut()
+            .find_map(|cell| paragraph_mut(&mut cell.blocks, id)),
     }
 }
 
@@ -469,10 +492,8 @@ fn siblings_mut(blocks: &mut Vec<Arc<Block>>, id: NodeId) -> Option<(&mut Vec<Ar
     match Arc::make_mut(&mut blocks[i]) {
         Block::Paragraph(_) => None,
         Block::Table(t) => t
-            .rows
-            .iter_mut()
-            .flatten()
-            .find_map(|cell| siblings_mut(cell, id)),
+            .cells_mut()
+            .find_map(|cell| siblings_mut(&mut cell.blocks, id)),
     }
 }
 

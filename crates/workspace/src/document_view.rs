@@ -392,14 +392,14 @@ impl DocumentView {
                 .border_1()
                 .border_color(rgb(MUTED))
                 .children(t.rows.iter().map(|row| {
-                    div().flex().children(row.iter().map(|cell| {
+                    div().flex().children(row.cells.iter().map(|cell| {
                         div()
                             .flex_1()
                             .min_w_0()
                             .px(px(8.))
                             .border_1()
                             .border_color(rgb(LINE))
-                            .children(cell.iter().map(|b| self.block(b, cx)))
+                            .children(cell.blocks.iter().map(|b| self.block(b, cx)))
                     }))
                 }))
                 .into_any_element(),

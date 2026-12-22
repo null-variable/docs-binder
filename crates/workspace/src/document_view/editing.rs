@@ -1452,13 +1452,18 @@ mod tests {
                 format: ParagraphFormat::default(),
             }))
         };
+        let cell = |block| model::Cell {
+            blocks: vec![block],
+            span: 1,
+            continues: false,
+        };
         let table = Arc::new(Block::Table(Table {
             id: NodeId(2),
             columns: Vec::new(),
-            rows: vec![vec![
-                vec![paragraph(3, "cd", 1)],
-                vec![paragraph(4, "ef", 2)],
-            ]],
+            rows: vec![model::Row {
+                cells: vec![cell(paragraph(3, "cd", 1)), cell(paragraph(4, "ef", 2))],
+                ..Default::default()
+            }],
         }));
         let mut document = Document {
             version: 0,
