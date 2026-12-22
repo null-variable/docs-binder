@@ -8,18 +8,18 @@ use editing::{Editing, Motion, Offsets};
 use engine::{ChangeStatus, CommitError, Origin, Store};
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FocusHandle, FontWeight, HighlightStyle, IntoElement,
-    ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, PromptLevel, Render,
-    Role, SharedString, Stateful, StrikethroughStyle, StyledText, UnderlineStyle, Window, div,
-    list, prelude::*, px, rgb,
+    ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PromptLevel, Render, Role, SharedString, Stateful, StrikethroughStyle, StyledText,
+    UnderlineStyle, Window, div, list, prelude::*, px, rgb,
 };
 use model::{Block, Document, NodeId, Op, Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     Backspace, CopyText, Cut, Delete, Down, FocusNext, FocusPrevious, InsertTab, Left, LineBreak,
-    LineEnd, LineStart, NewParagraph, Paste, Redo, Right, SaveCopy, SelectDown, SelectLeft,
-    SelectLineEnd, SelectLineStart, SelectParagraph, SelectRight, SelectUp, SharedSession, Undo,
-    Up, lock,
+    LineEnd, LineStart, NewParagraph, Paste, Redo, Right, SaveCopy, SelectAll, SelectDown,
+    SelectLeft, SelectLineEnd, SelectLineStart, SelectRight, SelectUp, SharedSession, Undo, Up,
+    lock,
 };
 
 const SURFACE: u32 = 0xffffff;
@@ -369,6 +369,14 @@ impl DocumentView {
             .track_focus(&self.focus)
             .tab_index(0)
             .relative()
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, _| this.editing.selecting = false),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, _| this.editing.selecting = false),
+            )
             .child(self.input_layer(cx));
         motions!(area,
             Left => Left, false;
@@ -384,7 +392,7 @@ impl DocumentView {
             SelectLineStart => LineStart, true;
             SelectLineEnd => LineEnd, true;
         )
-        .on_action(cx.listener(|this, _: &SelectParagraph, _, cx| this.select_paragraph(cx)))
+        .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
         .on_action(cx.listener(|this, _: &Backspace, _, cx| this.delete(false, cx)))
         .on_action(cx.listener(|this, _: &Delete, _, cx| this.delete(true, cx)))
         .on_action(cx.listener(|this, _: &CopyText, _, cx| this.copy(false, cx)))
@@ -829,5 +837,48 @@ mod tests {
         assert_eq!(texts(), ["글", "b"]);
         cx.simulate_keystrokes("left delete");
         assert_eq!(texts(), ["글b"]);
+
+        // Pasted lines become paragraphs, and a selection can cover several of them.
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("x\r\ny\nz".into()));
+        cx.simulate_keystrokes("secondary-v");
+        assert_eq!(texts(), ["글x", "y", "zb"]);
+        cx.simulate_keystrokes("shift-left shift-left shift-left shift-left secondary-c");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("\ny\nz"));
+        cx.simulate_keystrokes("q r");
+        assert_eq!(texts(), ["글xqrb"]);
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(texts(), ["글x", "y", "zb"]);
+
+        // Composing over all of it is one undo step as well.
+        cx.simulate_keystrokes("secondary-a");
+        compose(cx, "하");
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.replace_text_in_range(None, "한", window, cx);
+            });
+        });
+        assert_eq!(texts(), ["한"]);
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(texts(), ["글x", "y", "zb"]);
+
+        // Dragging selects across paragraphs, and only while the button is held.
+        cx.run_until_parked();
+        let ends = view.read_with(cx, |view, _| {
+            let all = view.document.paragraphs();
+            [all[0], all[2]].map(|p| view.editing.painted[&p.id].0.bounds())
+        });
+        let from = gpui::point(ends[0].left() + px(1.), ends[0].center().y);
+        let to = gpui::point(ends[1].right() - px(1.), ends[1].center().y);
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(from, MouseButton::Left, Modifiers::default());
+        cx.simulate_keystrokes("secondary-c");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("글x\ny\nzb"));
+
+        cx.simulate_keystrokes("secondary-a backspace");
+        assert_eq!(texts(), [""]);
     }
 }

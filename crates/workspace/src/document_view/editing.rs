@@ -10,26 +10,106 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, Pixels, Point, TextLayout, UTF16Selection, Window, canvas,
     fill, point, prelude::*, px, rgb, rgba, size,
 };
-use model::{EditError, NodeId, OBJECT, Op, Paragraph};
+use model::{Document, EditError, NodeId, OBJECT, Op, Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{ACCENT, DocumentView, TEXT};
 
 const SELECTION: u32 = 0x2563eb33;
 
-/// Byte offsets into the text of one paragraph.
-// shortcut: a selection stays inside one paragraph, extend it when users need to edit several at once
+/// A selection from the anchor to the head, as byte offsets into the text of their paragraphs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Caret {
     node: NodeId,
-    anchor: usize,
     head: usize,
+    anchor_node: NodeId,
+    anchor: usize,
 }
 
 impl Caret {
+    fn at(node: NodeId, head: usize) -> Self {
+        Self {
+            node,
+            head,
+            anchor_node: node,
+            anchor: head,
+        }
+    }
+
+    fn spans_paragraphs(&self) -> bool {
+        self.anchor_node != self.node
+    }
+
+    /// The selection when it is inside one paragraph.
     fn range(&self) -> Range<usize> {
         self.anchor.min(self.head)..self.anchor.max(self.head)
     }
+}
+
+/// The selected part of a paragraph.
+type Span = (NodeId, Range<usize>);
+
+/// The selected part of every paragraph the selection touches, in reading order.
+fn selected_spans(document: &Document, caret: Caret) -> Vec<Span> {
+    if !caret.spans_paragraphs() {
+        return vec![(caret.node, caret.range())];
+    }
+    let all = document.paragraphs();
+    let find = |node| all.iter().position(|p| p.id == node);
+    let (Some(anchor), Some(head)) = (find(caret.anchor_node), find(caret.node)) else {
+        return vec![(caret.node, caret.head..caret.head)];
+    };
+    let (anchor, head) = ((anchor, caret.anchor), (head, caret.head));
+    let (from, to) = (anchor.min(head), anchor.max(head));
+    (from.0..=to.0)
+        .map(|i| {
+            let start = if i == from.0 { from.1 } else { 0 };
+            let end = if i == to.0 { to.1 } else { all[i].text().len() };
+            (all[i].id, start..end)
+        })
+        .collect()
+}
+
+/// Ops that delete the spans and join what is left where the document allows it, and the
+/// paragraph that then holds the start of the first span. Table cells are only emptied.
+// shortcut: every op searches the block list, index it when deleting thousands of paragraphs is slow
+fn deletion(document: &Document, spans: &[Span]) -> Option<(Vec<Op>, NodeId)> {
+    let mut left = document.clone();
+    let mut ops = Vec::new();
+    for (node, range) in spans.iter().filter(|(_, range)| !range.is_empty()) {
+        let text = document.paragraph(*node)?.text();
+        let at = count(&text[..range.start]);
+        let op = Op::ReplaceText {
+            node: *node,
+            range: at..at + count(&text[range.clone()]),
+            text: String::new(),
+        };
+        // An error here comes up again, and is shown, when the ops are committed.
+        let _ = left.apply(op.clone());
+        ops.push(op);
+    }
+    let mut start = spans.first()?.0;
+    let mut last = start;
+    for &(next, _) in &spans[1..] {
+        let op = Op::MergeParagraphs { node: last, next };
+        if left.apply(op.clone()).is_err() {
+            last = next;
+            continue;
+        }
+        ops.push(op);
+        // An empty first paragraph gives way to the second one.
+        if left.paragraph(last).is_none() {
+            if start == last {
+                start = next;
+            }
+            last = next;
+        }
+    }
+    Some((ops, start))
+}
+
+fn count(text: &str) -> usize {
+    text.graphemes(true).count()
 }
 
 /// Uncommitted input method text, shown in place of the selection.
@@ -80,6 +160,10 @@ impl Offsets {
 #[derive(Default)]
 pub(super) struct Editing {
     caret: Option<Caret>,
+    /// What `caret` selects.
+    selected: Vec<Span>,
+    /// The mouse button went down in the document and is still held.
+    pub selecting: bool,
     composition: Option<Composition>,
     typing: Option<Typing>,
     /// Paragraphs on screen in the last frame.
@@ -200,39 +284,54 @@ impl DocumentView {
             .unwrap_or_default()
     }
 
+    fn set_caret(&mut self, caret: Option<Caret>) {
+        self.editing.selected = caret.map_or(Vec::new(), |c| selected_spans(&self.document, c));
+        self.editing.caret = caret;
+    }
+
+    fn selected_in(&self, node: NodeId) -> Range<usize> {
+        let found = self.editing.selected.iter().find(|(n, _)| *n == node);
+        found.map_or(0..0, |(_, range)| range.clone())
+    }
+
+    fn spans_paragraphs(&self) -> bool {
+        self.editing.caret.is_some_and(|c| c.spans_paragraphs())
+    }
+
     /// Keeps the caret on an existing character after the document changed.
     pub(super) fn repair_caret(&mut self) {
         let caret = self
             .editing
             .caret
             .filter(|c| self.document.paragraph(c.node).is_some());
-        self.editing.caret = match caret {
+        let caret = match caret {
             Some(c) => {
-                let text = self.paragraph_text(c.node);
-                Some(Caret {
-                    anchor: snap(&text, c.anchor),
-                    head: snap(&text, c.head),
-                    ..c
+                let head = snap(&self.paragraph_text(c.node), c.head);
+                Some(match self.document.paragraph(c.anchor_node) {
+                    Some(p) => Caret {
+                        head,
+                        anchor: snap(&p.text(), c.anchor),
+                        ..c
+                    },
+                    None => Caret::at(c.node, head),
                 })
             }
             None => {
                 self.editing.composition = None;
-                self.document.paragraphs().first().map(|p| Caret {
-                    node: p.id,
-                    anchor: 0,
-                    head: 0,
-                })
+                let first = self.document.paragraphs().first().map(|p| p.id);
+                first.map(|node| Caret::at(node, 0))
             }
         };
+        self.set_caret(caret);
     }
 
     fn place(&mut self, node: NodeId, head: usize, extend: bool, cx: &mut Context<Self>) {
         let head = snap(&self.paragraph_text(node), head);
-        let anchor = match self.editing.caret {
-            Some(c) if extend && c.node == node => c.anchor,
-            _ => head,
+        let caret = match self.editing.caret {
+            Some(c) if extend => Caret { node, head, ..c },
+            _ => Caret::at(node, head),
         };
-        self.editing.caret = Some(Caret { node, anchor, head });
+        self.set_caret(Some(caret));
         self.editing.typing = None;
         cx.notify();
     }
@@ -273,34 +372,35 @@ impl DocumentView {
         let Some(caret) = self.editing.caret else {
             return;
         };
-        let text = self.paragraph_text(caret.node);
-        let forward = matches!(motion, Motion::Right | Motion::Down | Motion::LineEnd);
-        let selected = caret.range();
-        let (node, head) = match motion {
-            Motion::Left if !extend && !selected.is_empty() => (caret.node, selected.start),
-            Motion::Right if !extend && !selected.is_empty() => (caret.node, selected.end),
-            Motion::Left if caret.head > 0 => (caret.node, snap(&text, caret.head - 1)),
-            Motion::Right if caret.head < text.len() => {
-                (caret.node, next_boundary(&text, caret.head))
-            }
-            Motion::Left | Motion::Right => self.beside(caret, forward, extend, None),
-            Motion::Up | Motion::Down => self.vertical(caret, forward, extend),
-            Motion::LineStart | Motion::LineEnd => {
-                (caret.node, self.line_edge(caret, forward, &text))
-            }
+        let collapses = !extend && (caret.spans_paragraphs() || caret.anchor != caret.head);
+        let selected = &self.editing.selected;
+        let (node, head) = match (motion, selected.first(), selected.last()) {
+            (Motion::Left, Some((node, range)), _) if collapses => (*node, range.start),
+            (Motion::Right, _, Some((node, range))) if collapses => (*node, range.end),
+            _ => self.destination(caret, motion),
         };
         self.place(node, head, extend, cx);
         self.reveal_caret();
     }
 
+    fn destination(&self, caret: Caret, motion: Motion) -> (NodeId, usize) {
+        let text = self.paragraph_text(caret.node);
+        let forward = matches!(motion, Motion::Right | Motion::Down | Motion::LineEnd);
+        match motion {
+            Motion::Left if caret.head > 0 => (caret.node, snap(&text, caret.head - 1)),
+            Motion::Right if caret.head < text.len() => {
+                (caret.node, next_boundary(&text, caret.head))
+            }
+            Motion::Left | Motion::Right => self.beside(caret, forward, None),
+            Motion::Up | Motion::Down => self.vertical(caret, forward),
+            Motion::LineStart | Motion::LineEnd => {
+                (caret.node, self.line_edge(caret, forward, &text))
+            }
+        }
+    }
+
     /// The near end of the next paragraph, or the position under `x` on its nearest line.
-    fn beside(
-        &self,
-        caret: Caret,
-        forward: bool,
-        extend: bool,
-        x: Option<Pixels>,
-    ) -> (NodeId, usize) {
+    fn beside(&self, caret: Caret, forward: bool, x: Option<Pixels>) -> (NodeId, usize) {
         let end = |node| {
             if forward {
                 self.paragraph_text(node).len()
@@ -308,7 +408,7 @@ impl DocumentView {
                 0
             }
         };
-        let Some(node) = self.neighbour(caret.node, forward).filter(|_| !extend) else {
+        let Some(node) = self.neighbour(caret.node, forward) else {
             return (caret.node, end(caret.node));
         };
         if let (Some(x), Some((layout, offsets))) = (x, self.editing.painted.get(&node)) {
@@ -330,19 +430,19 @@ impl DocumentView {
     }
 
     // shortcut: the column is not remembered across short lines, store it when users miss it
-    fn vertical(&self, caret: Caret, down: bool, extend: bool) -> (NodeId, usize) {
+    fn vertical(&self, caret: Caret, down: bool) -> (NodeId, usize) {
         let Some((layout, offsets)) = self.editing.painted.get(&caret.node) else {
-            return self.beside(caret, down, extend, None);
+            return self.beside(caret, down, None);
         };
         let Some(at) = layout.position_for_index(offsets.shown(caret.head)) else {
-            return self.beside(caret, down, extend, None);
+            return self.beside(caret, down, None);
         };
         let y = at.y + layout.line_height() * if down { 1.5 } else { -0.5 };
         if y > layout.bounds().top() && y < layout.bounds().bottom() {
             let i = index_at(layout, point(at.x, y));
             (caret.node, offsets.paragraph(i))
         } else {
-            self.beside(caret, down, extend, Some(at.x))
+            self.beside(caret, down, Some(at.x))
         }
     }
 
@@ -372,11 +472,13 @@ impl DocumentView {
         edge.unwrap_or(if end { text.len() } else { 0 })
     }
 
-    pub(super) fn select_paragraph(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn select_all(&mut self, cx: &mut Context<Self>) {
         self.finish_composition(cx);
-        if let Some(caret) = self.editing.caret {
-            self.place(caret.node, 0, false, cx);
-            self.place(caret.node, usize::MAX, true, cx);
+        let all = self.document.paragraphs();
+        if let (Some(first), Some(last)) = (all.first(), all.last()) {
+            let (first, last) = (first.id, last.id);
+            self.place(first, 0, false, cx);
+            self.place(last, usize::MAX, true, cx);
         }
     }
 
@@ -394,6 +496,7 @@ impl DocumentView {
             window.notify_text_input_changed(&self.focus);
         }
         if let Some(head) = head {
+            self.editing.selecting = true;
             self.place(node, head, event.modifiers.shift, cx);
             window.notify_text_selection_changed(&self.focus);
         }
@@ -407,7 +510,7 @@ impl DocumentView {
     ) {
         if event.dragging()
             && self.editing.composition.is_none()
-            && self.editing.caret.is_some_and(|c| c.node == node)
+            && self.editing.selecting
             && let Some(head) = self.hit(node, event.position)
         {
             self.place(node, head, true, cx);
@@ -446,7 +549,6 @@ impl DocumentView {
         if start == end && new.is_empty() {
             return;
         }
-        let count = |s: &str| s.graphemes(true).count();
         let first = count(&text[..start]);
         let tx = Transaction {
             ops: vec![Op::ReplaceText {
@@ -491,9 +593,65 @@ impl DocumentView {
 
     pub(super) fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
         self.finish_composition(cx);
-        if let Some(caret) = self.editing.caret {
+        self.replace_selection(text, cx);
+    }
+
+    fn replace_selection(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.spans_paragraphs() {
+            self.replace_with_lines(&[&storable(text)], cx);
+        } else if let Some(caret) = self.editing.caret {
             self.replace(caret.range(), text, cx);
         }
+    }
+
+    /// Replaces the selection, starting a new paragraph between lines, as one undo step.
+    fn replace_with_lines(&mut self, lines: &[&str], cx: &mut Context<Self>) -> bool {
+        let selected = &self.editing.selected;
+        let Some((mut ops, node)) = deletion(&self.document, selected) else {
+            return false;
+        };
+        let (first, start) = (selected[0].0, selected[0].1.start);
+        let at = count(&self.paragraph_text(first)[..start]);
+        let base_version = self.document.version;
+        let mut end = (node, at);
+        let done = self.edit(cx, |store| {
+            for (i, line) in lines.iter().enumerate() {
+                let (node, at) = end;
+                // Split before inserting: new text can change where characters begin.
+                if i + 1 < lines.len() {
+                    let new_node = store.new_id();
+                    ops.push(Op::SplitParagraph { node, at, new_node });
+                    end = (new_node, 0);
+                }
+                if !line.is_empty() {
+                    ops.push(Op::ReplaceText {
+                        node,
+                        range: at..at,
+                        text: (*line).to_owned(),
+                    });
+                }
+            }
+            store.commit(Transaction {
+                ops,
+                origin: Origin::User,
+                base_version,
+            })
+        });
+        if done {
+            let before = if lines.len() == 1 { start } else { 0 };
+            let head = before + lines.last().map_or(0, |l| l.len());
+            self.place(end.0, head, false, cx);
+            if lines.len() == 1 {
+                // Typing goes on in the same undo step.
+                self.editing.typing = self.editing.caret.map(|caret| Typing {
+                    caret,
+                    version: self.document.version,
+                    inserting: true,
+                });
+            }
+            self.reveal_caret();
+        }
+        done
     }
 
     pub(super) fn delete(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -501,6 +659,11 @@ impl DocumentView {
         let Some(caret) = self.editing.caret else {
             return;
         };
+        if caret.spans_paragraphs() {
+            self.replace_with_lines(&[""], cx);
+            self.editing.typing = None;
+            return;
+        }
         let mut range = caret.range();
         if range.is_empty() {
             let text = self.paragraph_text(caret.node);
@@ -518,40 +681,7 @@ impl DocumentView {
 
     pub(super) fn new_paragraph(&mut self, cx: &mut Context<Self>) {
         self.finish_composition(cx);
-        let Some(caret) = self.editing.caret else {
-            return;
-        };
-        let (node, range) = (caret.node, caret.range());
-        let text = self.paragraph_text(node);
-        let count = |s: &str| s.graphemes(true).count();
-        let at = count(&text[..range.start]);
-        let mut ops = Vec::new();
-        if !range.is_empty() {
-            ops.push(Op::ReplaceText {
-                node,
-                range: at..at + count(&text[range]),
-                text: String::new(),
-            });
-        }
-        let base_version = self.document.version;
-        let mut created = node;
-        let done = self.edit(cx, |store| {
-            created = store.new_id();
-            ops.push(Op::SplitParagraph {
-                node,
-                at,
-                new_node: created,
-            });
-            store.commit(Transaction {
-                ops,
-                origin: Origin::User,
-                base_version,
-            })
-        });
-        if done {
-            self.place(created, 0, false, cx);
-            self.reveal_caret();
-        }
+        self.replace_with_lines(&["", ""], cx);
     }
 
     /// Joins the paragraph with the next or previous one. Does nothing next to a table or cell edge.
@@ -584,24 +714,31 @@ impl DocumentView {
 
     pub(super) fn copy(&mut self, cut: bool, cx: &mut Context<Self>) {
         self.finish_composition(cx);
-        let Some(caret) = self.editing.caret else {
-            return;
-        };
-        let range = caret.range();
-        if range.is_empty() {
+        let selected = &self.editing.selected;
+        if selected.iter().all(|(_, r)| r.is_empty()) && !self.spans_paragraphs() {
             return;
         }
-        let text = self.paragraph_text(caret.node)[range.clone()].replace(OBJECT, "");
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let lines: Vec<String> = selected
+            .iter()
+            .map(|(node, range)| self.paragraph_text(*node)[range.clone()].replace(OBJECT, ""))
+            .collect();
+        cx.write_to_clipboard(ClipboardItem::new_string(lines.join("\n")));
         if cut {
-            self.replace(range, "", cx);
+            self.replace_selection("", cx);
+            self.editing.typing = None;
         }
     }
 
     pub(super) fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let text = storable(&text);
+            self.finish_composition(cx);
             self.editing.typing = None;
-            self.insert(&text, cx);
+            if text.contains('\n') {
+                self.replace_with_lines(&text.split('\n').collect::<Vec<_>>(), cx);
+            } else {
+                self.replace_selection(&text, cx);
+            }
             self.editing.typing = None;
         }
     }
@@ -633,25 +770,23 @@ impl DocumentView {
         let view = cx.entity();
         let focus = self.focus.clone();
         let caret = self.editing.caret.filter(|c| c.node == node);
+        let selected = self.selected_in(node);
         let composed = self.editing.composition.as_ref().map(|c| c.selected.end);
         canvas(
             |_, _, _| (),
             move |_, _, window, cx| {
-                if let Some(caret) = caret
-                    && focus.is_focused(window)
-                {
-                    let selected = caret.range();
+                if focus.is_focused(window) {
                     if composed.is_none() && !selected.is_empty() {
                         let range = offsets.shown(selected.start)..offsets.shown(selected.end);
                         for bounds in selection_bounds(&layout, range) {
                             window.paint_quad(fill(bounds, rgba(SELECTION)));
                         }
                     }
-                    let head = match composed {
+                    let head = caret.map(|caret| match composed {
                         Some(end) => selected.start + end,
                         None => offsets.shown(caret.head),
-                    };
-                    if let Some(at) = layout.position_for_index(head) {
+                    });
+                    if let Some(at) = head.and_then(|head| layout.position_for_index(head)) {
                         let bounds = Bounds::new(at, size(px(1.5), layout.line_height()));
                         let color = if composed.is_some() { ACCENT } else { TEXT };
                         window.paint_quad(fill(bounds, rgb(color)));
@@ -767,11 +902,13 @@ impl EntityInputHandler for DocumentView {
         let (text, marked) = self.input_text()?;
         let range = match (&self.editing.composition, marked) {
             (Some(c), Some(m)) => m.start + c.selected.start..m.start + c.selected.end,
-            _ => caret.range(),
+            _ => self.selected_in(caret.node),
         };
         Some(UTF16Selection {
             range: to_utf16(&text, range.start)..to_utf16(&text, range.end),
-            reversed: self.editing.composition.is_none() && caret.head < caret.anchor,
+            reversed: self.editing.composition.is_none()
+                && !range.is_empty()
+                && caret.head == range.start,
         })
     }
 
@@ -791,7 +928,10 @@ impl EntityInputHandler for DocumentView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(target) = self.input_target(range) {
+        // The input method knows only the caret's paragraph, so its range cannot cover this.
+        if self.spans_paragraphs() {
+            self.replace_selection(text, cx);
+        } else if let Some(target) = self.input_target(range) {
             self.editing.composition = None;
             self.replace(target, text, cx);
         }
@@ -805,6 +945,14 @@ impl EntityInputHandler for DocumentView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let range = if self.spans_paragraphs() {
+            if !self.replace_with_lines(&[""], cx) {
+                return;
+            }
+            None
+        } else {
+            range
+        };
         let Some(target) = self.input_target(range) else {
             return;
         };
@@ -813,8 +961,9 @@ impl EntityInputHandler for DocumentView {
         if text.is_empty() {
             return self.replace(target, "", cx);
         }
-        if let Some(caret) = &mut self.editing.caret {
+        if let Some(mut caret) = self.editing.caret {
             (caret.anchor, caret.head) = (target.start, target.end);
+            self.set_caret(Some(caret));
         }
         let selected = match selected {
             Some(s) => from_utf16(&text, s.start)..from_utf16(&text, s.end),
@@ -863,6 +1012,8 @@ impl EntityInputHandler for DocumentView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use model::{Block, Inline, Table};
+    use std::sync::Arc;
 
     #[test]
     fn offsets_skip_text_that_is_only_shown() {
@@ -880,6 +1031,54 @@ mod tests {
         };
         assert_eq!([2, 3, 4, 5].map(|i| composing.shown(i)), [2, 2, 5, 6]);
         assert_eq!([2, 4, 5, 6].map(|i| composing.paragraph(i)), [2, 2, 4, 5]);
+    }
+
+    #[test]
+    fn deleting_across_a_table_empties_cells_and_joins_the_rest() {
+        let paragraph = |id, text: &str, parent| {
+            Arc::new(Block::Paragraph(Paragraph {
+                id: NodeId(id),
+                style: None,
+                inlines: vec![Inline::Text {
+                    text: text.into(),
+                    format: None,
+                }],
+                source: 0..0,
+                parent,
+                ends_section: false,
+            }))
+        };
+        let table = Arc::new(Block::Table(Table {
+            id: NodeId(2),
+            rows: vec![vec![
+                vec![paragraph(3, "cd", 1)],
+                vec![paragraph(4, "ef", 2)],
+            ]],
+        }));
+        let mut document = Document {
+            version: 0,
+            blocks: vec![
+                paragraph(1, "ab", 0),
+                table,
+                paragraph(5, "gh", 0),
+                paragraph(6, "ij", 0),
+            ],
+        };
+        // Selected backwards.
+        let caret = Caret {
+            node: NodeId(1),
+            head: 1,
+            anchor_node: NodeId(6),
+            anchor: 1,
+        };
+        let spans = selected_spans(&document, caret);
+        let (ops, start) = deletion(&document, &spans).unwrap();
+        for op in ops {
+            document.apply(op).unwrap();
+        }
+        assert_eq!(start, NodeId(1));
+        let texts: Vec<_> = document.paragraphs().iter().map(|p| p.text()).collect();
+        assert_eq!(texts, ["a", "", "", "j"]);
     }
 
     #[test]
