@@ -10,7 +10,10 @@ use std::{
 
 use codec_docx::{Docx, DocxError};
 use engine::{CommitError, Origin, Store, Transaction};
-use model::{Align, CharFormat, Document, Inline, NodeId, OBJECT, Op, Paragraph};
+use model::{
+    Align, CharFormat, Document, Inline, LineSpacing, NodeId, OBJECT, Op, Paragraph,
+    ParagraphFormat,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -50,6 +53,10 @@ pub enum CommandError {
     Object,
     #[error("there is no text to format")]
     NothingToFormat,
+    #[error("spacing and indents must be 0 to 1584 points, or from -1584 for first_line, not {0}")]
+    Length(f64),
+    #[error("line_spacing must be 0.05 to 132 lines, not {0}")]
+    LineSpacing(f64),
     #[error("color must be six hex digits such as C00000, not {0:?}")]
     Color(String),
     #[error("size must be 1 to 1638 points in steps of 0.5, not {0}")]
@@ -180,7 +187,7 @@ pub fn commands(review: bool) -> Vec<Command> {
         ),
         command(
             "format_text",
-            "Change the character format of text in one paragraph, or the alignment of the paragraph. Values that are left out stay as they are. Reviewed and saved like replace_text.",
+            "Change the character format of text in one paragraph, or the alignment, spacing and indents of the paragraph. Values that are left out stay as they are. Reviewed and saved like replace_text.",
             false,
             format_text,
         ),
@@ -272,7 +279,7 @@ struct ReadArgs {
     /// Maximum number of paragraphs to return.
     #[serde(default = "default_limit")]
     limit: usize,
-    /// Also return the alignment and the character format of each piece of text.
+    /// Also return the alignment, spacing and indents, and the character format of each piece of text.
     #[serde(default)]
     formats: bool,
 }
@@ -287,9 +294,27 @@ fn read(session: &mut Session, args: ReadArgs) -> Result<Value, CommandError> {
         .map(|p| {
             let mut value = json!({ "node": p.id, "style": p.style, "text": p.text() });
             if args.formats {
-                value["align"] = json!(Alignment::from(
-                    document.styles.layout(p).align.unwrap_or_default()
-                ));
+                let layout = document.styles.layout(p);
+                value["align"] = json!(Alignment::from(layout.align.unwrap_or_default()));
+                let points = |twips: u32| f64::from(twips) / 20.;
+                for (name, length) in [
+                    ("space_before", layout.space_before.map(points)),
+                    ("space_after", layout.space_after.map(points)),
+                    ("indent_left", layout.indent_left.map(points)),
+                    ("indent_right", layout.indent_right.map(points)),
+                    ("first_line", layout.first_line.map(|v| f64::from(v) / 20.)),
+                ] {
+                    if let Some(length) = length {
+                        value[name] = json!(length);
+                    }
+                }
+                if let Some(spacing) = layout.line_spacing {
+                    value["line_spacing"] = match spacing {
+                        LineSpacing::Multiple(v) => json!(f64::from(v) / 240.),
+                        LineSpacing::AtLeast(v) => json!(format!("at least {} pt", points(v))),
+                        LineSpacing::Exactly(v) => json!(format!("exactly {} pt", points(v))),
+                    };
+                }
                 value["formats"] = formats(&document, p);
             }
             value
@@ -456,8 +481,20 @@ struct Format {
     color: Option<String>,
     /// Text size in points, in steps of 0.5.
     size: Option<f64>,
-    /// Applies to the whole paragraph.
+    /// Applies to the whole paragraph, like all values below.
     align: Option<Alignment>,
+    /// Space above the paragraph in points.
+    space_before: Option<f64>,
+    /// Space below the paragraph in points.
+    space_after: Option<f64>,
+    /// In points.
+    indent_left: Option<f64>,
+    /// In points.
+    indent_right: Option<f64>,
+    /// Extra indent of the first line in points. Negative lets it hang out to the left.
+    first_line: Option<f64>,
+    /// Line spacing in lines, such as 1.5.
+    line_spacing: Option<f64>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, JsonSchema)]
@@ -481,6 +518,36 @@ impl From<Align> for Alignment {
 }
 
 impl Format {
+    fn paragraph(&self) -> Result<ParagraphFormat, CommandError> {
+        const MAX: f64 = 1584.;
+        let twips = |points: f64| match (0. ..=MAX).contains(&points) {
+            true => Ok((points * 20.).round() as u32),
+            false => Err(CommandError::Length(points)),
+        };
+        let first_line = |points: f64| match (-MAX..=MAX).contains(&points) {
+            true => Ok((points * 20.).round() as i32),
+            false => Err(CommandError::Length(points)),
+        };
+        let line_spacing = |lines: f64| match (0.05..=132.).contains(&lines) {
+            true => Ok(LineSpacing::Multiple((lines * 240.).round() as u32)),
+            false => Err(CommandError::LineSpacing(lines)),
+        };
+        Ok(ParagraphFormat {
+            align: self.align.map(|align| match align {
+                Alignment::Left => Align::Left,
+                Alignment::Center => Align::Center,
+                Alignment::Right => Align::Right,
+                Alignment::Justify => Align::Justify,
+            }),
+            space_before: self.space_before.map(twips).transpose()?,
+            space_after: self.space_after.map(twips).transpose()?,
+            indent_left: self.indent_left.map(twips).transpose()?,
+            indent_right: self.indent_right.map(twips).transpose()?,
+            first_line: self.first_line.map(first_line).transpose()?,
+            line_spacing: self.line_spacing.map(line_spacing).transpose()?,
+        })
+    }
+
     fn characters(&self) -> Result<CharFormat, CommandError> {
         let color = |hex: &String| {
             let is_hex = hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit());
@@ -655,14 +722,11 @@ fn changes(
             };
             add(document, op)?;
         }
-        if let Some(align) = format.align {
-            let align = Some(match align {
-                Alignment::Left => Align::Left,
-                Alignment::Center => Align::Center,
-                Alignment::Right => Align::Right,
-                Alignment::Justify => Align::Justify,
-            });
-            add(document, Op::SetAlign { node, align })?;
+        let changes = format.paragraph()?;
+        if changes != ParagraphFormat::default() {
+            let set = document.paragraph(node).map(|p| p.format);
+            let format = set.unwrap_or_default().with(changes);
+            add(document, Op::FormatParagraph { node, format })?;
         }
     }
     let mut last = node;
@@ -890,16 +954,29 @@ mod tests {
             let result = format(&mut s, None, json!({ "size": size }));
             assert!(matches!(result, Err(CommandError::Size(_))));
         }
+        for (name, value) in [
+            ("indent_left", -1.),
+            ("space_after", 1585.),
+            ("first_line", -1585.),
+        ] {
+            let result = format(&mut s, None, json!({ name: value }));
+            assert!(matches!(result, Err(CommandError::Length(_))));
+        }
+        let result = format(&mut s, None, json!({ "line_spacing": 0 }));
+        assert!(matches!(result, Err(CommandError::LineSpacing(_))));
         let nothing = format(&mut s, None, json!({}));
         assert!(matches!(nothing, Err(CommandError::NoChange)));
 
-        let all = json!({ "bold": true, "color": "c00000", "size": 10.5, "align": "center" });
+        let all = json!({ "bold": true, "color": "c00000", "size": 10.5, "align": "center", "indent_left": 36, "first_line": -18, "space_after": 6, "line_spacing": 1.5 });
         format(&mut s, Some("나 가"), all).unwrap();
         let saved = call(&mut s, "save", json!({ "doc_id": 1 })).unwrap();
         call(&mut s, "open", json!({ "path": saved["path"] })).unwrap();
         let read = call(&mut s, "read", json!({ "doc_id": 2, "formats": true })).unwrap();
         let p = &read["paragraphs"][0];
         assert_eq!(p["align"], "center");
+        let layout = ["indent_left", "first_line", "space_after", "line_spacing"].map(|n| &p[n]);
+        assert_eq!(layout, [36., -18., 6., 1.5].map(|v| json!(v)).each_ref());
+        assert!(p.get("space_before").is_none());
         let pieces = p["formats"].as_array().unwrap();
         let changed = json!({ "text": "나 가", "bold": true, "color": "C00000", "size": 10.5 });
         assert_eq!(pieces.iter().filter(|p| p["bold"] == true).count(), 1);

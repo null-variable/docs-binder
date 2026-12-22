@@ -200,11 +200,100 @@ pub fn paragraph_format(
     })
 }
 
-/// The paragraph properties `source`, which may be empty, with the alignment written into them.
+/// The paragraph properties `source`, which may be empty, with `changes` written into them.
 // shortcut: left and right are swapped in right-to-left paragraphs, read `bidi` when those are laid out
-pub fn aligned(w: &str, source: &str, align: Align) -> Result<String, DocxError> {
-    // What the schema puts after the alignment.
-    const AFTER: [&str; 9] = [
+// shortcut: indents a style gives in characters (`leftChars`) still win in Word, read them when that shows up
+pub fn paragraph_properties(
+    w: &str,
+    source: &str,
+    changes: ParagraphFormat,
+) -> Result<String, DocxError> {
+    let mut spacing = Attributes::default();
+    let mut indent = Attributes::default();
+    let mut align = Attributes::default();
+    if let Some(v) = changes.space_before {
+        spacing.drop(&["before", "beforeLines", "beforeAutospacing"]);
+        spacing.set("before", v);
+    }
+    if let Some(v) = changes.space_after {
+        spacing.drop(&["after", "afterLines", "afterAutospacing"]);
+        spacing.set("after", v);
+    }
+    if let Some(v) = changes.line_spacing {
+        let (line, rule) = match v {
+            LineSpacing::Multiple(v) => (v, "auto"),
+            LineSpacing::AtLeast(v) => (v, "atLeast"),
+            LineSpacing::Exactly(v) => (v, "exact"),
+        };
+        spacing.drop(&["line", "lineRule"]);
+        spacing.set("line", line);
+        spacing.set("lineRule", rule);
+    }
+    if let Some(v) = changes.indent_left {
+        indent.drop(&["left", "start", "leftChars", "startChars"]);
+        indent.set("left", v);
+    }
+    if let Some(v) = changes.indent_right {
+        indent.drop(&["right", "end", "rightChars", "endChars"]);
+        indent.set("right", v);
+    }
+    if let Some(v) = changes.first_line {
+        indent.drop(&["firstLine", "hanging", "firstLineChars", "hangingChars"]);
+        let name = if v < 0 { "hanging" } else { "firstLine" };
+        indent.set(name, v.unsigned_abs());
+    }
+    if let Some(v) = changes.align {
+        let value = match v {
+            Align::Left => "left",
+            Align::Center => "center",
+            Align::Right => "right",
+            Align::Justify => "both",
+        };
+        align.drop(&["val"]);
+        align.set("val", value);
+    }
+    let mut out = source.to_owned();
+    for (name, attributes) in [("spacing", spacing), ("ind", indent), ("jc", align)] {
+        if !attributes.new.is_empty() {
+            out = with_attributes(w, &out, name, &attributes)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Changes to the attributes of one element.
+#[derive(Default)]
+struct Attributes {
+    dropped: Vec<&'static str>,
+    new: Vec<(&'static str, String)>,
+}
+
+impl Attributes {
+    fn drop(&mut self, names: &[&'static str]) {
+        self.dropped.extend(names);
+    }
+
+    fn set(&mut self, name: &'static str, value: impl ToString) {
+        self.new.push((name, value.to_string()));
+    }
+}
+
+/// The paragraph properties `source` with changed attributes in the child `name`, which is added
+/// when it is missing.
+fn with_attributes(
+    w: &str,
+    source: &str,
+    name: &str,
+    changes: &Attributes,
+) -> Result<String, DocxError> {
+    // The end of the order the schema requires.
+    const ORDER: [&str; 15] = [
+        "spacing",
+        "ind",
+        "contextualSpacing",
+        "mirrorIndents",
+        "suppressOverlap",
+        "jc",
         "textDirection",
         "textAlignment",
         "textboxTightWrap",
@@ -215,24 +304,36 @@ pub fn aligned(w: &str, source: &str, align: Align) -> Result<String, DocxError>
         "sectPr",
         "pPrChange",
     ];
-    let value = match align {
-        Align::Left => "left",
-        Align::Center => "center",
-        Align::Right => "right",
-        Align::Justify => "both",
-    };
-    let new = format!("<{w}jc {w}val=\"{value}\"/>");
     let old = match source {
         "" => None,
         _ => Some(xml::parse(source)?).filter(|e| !e.children.is_empty()),
     };
-    let Some(old) = old else {
+    let element = old.as_ref().and_then(|e| e.child(&format!("{w}{name}")));
+    let mut new = format!("<{w}{name}");
+    if let Some(element) = element {
+        let tag = &source[element.span.start + 1 + element.name.len()..element.content.start];
+        for (key, attribute) in raw_attributes(tag) {
+            let local = key.strip_prefix(w).unwrap_or("");
+            if !changes.dropped.contains(&local) {
+                new.push(' ');
+                new.push_str(attribute);
+            }
+        }
+    }
+    for (key, value) in &changes.new {
+        new.push_str(&format!(" {w}{key}=\"{value}\""));
+    }
+    new.push_str("/>");
+    let Some(old) = &old else {
         return Ok(format!("<{w}pPr>{new}</{w}pPr>"));
     };
-    let is_after = |e: &&Element| e.name.strip_prefix(w).is_some_and(|n| AFTER.contains(&n));
-    let place = match old.child(&format!("{w}jc")) {
-        Some(jc) => jc.span.clone(),
+    let place = match element {
+        Some(element) => element.span.clone(),
         None => {
+            let after = ORDER.iter().skip_while(|n| **n != name).skip(1);
+            let after: Vec<&str> = after.copied().collect();
+            let is_after =
+                |e: &&Element| e.name.strip_prefix(w).is_some_and(|n| after.contains(&n));
             let next = old.children.iter().find(is_after);
             let at = next.map_or(old.content.end, |e| e.span.start);
             at..at
@@ -241,6 +342,26 @@ pub fn aligned(w: &str, source: &str, align: Align) -> Result<String, DocxError>
     let mut out = source.to_owned();
     out.replace_range(place, &new);
     Ok(out)
+}
+
+/// Names of the attributes in a well-formed tag, each with the attribute as written.
+fn raw_attributes(mut tag: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    loop {
+        tag = tag.trim_start();
+        let Some(equals) = tag.find('=') else { break };
+        let Some(open) = tag.find(['"', '\'']) else {
+            break;
+        };
+        let quote = &tag[open..=open];
+        let Some(length) = tag[open + 1..].find(quote) else {
+            break;
+        };
+        let end = open + 1 + length + 1;
+        out.push((tag[..equals].trim_end(), &tag[..end]));
+        tag = &tag[end..];
+    }
+    out
 }
 
 fn is_on(value: &str) -> bool {

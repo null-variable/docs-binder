@@ -62,6 +62,13 @@ actions!(
         AlignCenter,
         AlignRight,
         AlignJustify,
+        IndentMore,
+        IndentLess,
+        SingleSpacing,
+        OneAndHalfSpacing,
+        DoubleSpacing,
+        SpaceBefore,
+        SpaceAfter,
     ]
 );
 
@@ -119,6 +126,16 @@ pub fn run(files: Vec<PathBuf>) {
                 MenuItem::action("Align Center", AlignCenter),
                 MenuItem::action("Align Right", AlignRight),
                 MenuItem::action("Justify", AlignJustify),
+                MenuItem::separator(),
+                MenuItem::action("Increase Indent", IndentMore),
+                MenuItem::action("Decrease Indent", IndentLess),
+                MenuItem::submenu(Menu::new("Line Spacing").items([
+                    MenuItem::action("Single", SingleSpacing),
+                    MenuItem::action("1.5 Lines", OneAndHalfSpacing),
+                    MenuItem::action("Double", DoubleSpacing),
+                ])),
+                MenuItem::action("Add or Remove Space Before", SpaceBefore),
+                MenuItem::action("Add or Remove Space After", SpaceAfter),
             ]),
         ]);
         cx.on_action({
@@ -212,6 +229,8 @@ fn bind_keys(cx: &mut App) {
         ("secondary-e", Box::new(AlignCenter)),
         ("secondary-r", Box::new(AlignRight)),
         ("secondary-j", Box::new(AlignJustify)),
+        ("secondary-]", Box::new(IndentMore)),
+        ("secondary-[", Box::new(IndentLess)),
     ];
     if cfg!(target_os = "macos") {
         document.extend::<[(&str, Box<dyn Action>); 4]>([
