@@ -10,7 +10,7 @@ A fast, cross-platform document app built with [GPUI](https://www.gpui.rs) in Ru
 - **Simple by default**: a page and one bar. Tools appear when you need them.
 - **Protected documents**: optional self-hosted server so certain documents open only through your organization.
 
-> Status: design stage. No release yet.
+> Status: early development. No release yet.
 
 ## License
 
