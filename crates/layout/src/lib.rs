@@ -40,6 +40,10 @@ pub struct GlyphRun {
     /// `None` when no font on this computer can show the text.
     pub face: Option<FaceId>,
     pub size: i32,
+    /// The text is bold but the face is not, so the glyphs have to be thickened.
+    pub embolden: bool,
+    /// The text is italic but the face is not, so the glyphs have to be slanted.
+    pub slant: bool,
     /// 0xRRGGBB
     pub color: u32,
     pub underline: bool,
@@ -65,6 +69,8 @@ pub struct Glyph {
 struct Run {
     face: Option<FaceId>,
     size: i32,
+    embolden: bool,
+    slant: bool,
     color: u32,
     underline: bool,
     strike: bool,
@@ -157,9 +163,15 @@ impl Shaped {
             Some((id, fonts)) => fonts.face(*id).extents(size),
             None => (size, size * 3 / 10),
         };
+        let (is_bold, is_italic) = face.as_ref().map_or((false, false), |(id, fonts)| {
+            let face = fonts.face(*id);
+            (face.is_bold, face.is_italic)
+        });
         self.runs.push(Run {
             face: face.map(|(id, _)| id),
             size,
+            embolden: format.bold == Some(true) && !is_bold,
+            slant: format.italic == Some(true) && !is_italic,
             color: format.color.unwrap_or(0),
             underline: format.underline == Some(true),
             strike: format.strike == Some(true),
@@ -347,6 +359,8 @@ impl Shaped {
                 runs.push(GlyphRun {
                     face: run.face,
                     size: run.size,
+                    embolden: run.embolden,
+                    slant: run.slant,
                     color: run.color,
                     underline: run.underline,
                     strike: run.strike,

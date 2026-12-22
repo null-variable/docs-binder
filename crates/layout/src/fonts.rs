@@ -19,6 +19,8 @@ pub struct Face {
     /// The whole file, which may hold several faces.
     pub data: Arc<Vec<u8>>,
     pub index: u32,
+    pub is_bold: bool,
+    pub is_italic: bool,
     shaper: ShaperData,
     units_per_em: f32,
     ascent: f32,
@@ -135,6 +137,8 @@ impl Fonts {
     }
 
     fn load(&mut self, id: ID) -> Option<Face> {
+        let info = self.db.face(id)?;
+        let (is_bold, is_italic) = (info.weight >= Weight::SEMIBOLD, info.style != Style::Normal);
         let (source, index) = self.db.face_source(id)?;
         let path = match source {
             Source::File(path) | Source::SharedFile(path, _) => Some(path),
@@ -158,6 +162,8 @@ impl Fonts {
         let shaper = ShaperData::new(&font);
         Some(Face {
             index,
+            is_bold,
+            is_italic,
             shaper,
             units_per_em: metrics.units_per_em.into(),
             // Word puts the recommended gap between lines above the text.
