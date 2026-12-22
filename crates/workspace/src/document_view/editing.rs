@@ -876,6 +876,26 @@ impl DocumentView {
         Some(self.current_formats()).filter(|f| !f.is_empty())
     }
 
+    /// The lines of the selection that are drawn in this frame, or the caret without one.
+    pub(super) fn selection_on_screen(&self) -> Vec<Bounds<Pixels>> {
+        let painted = |node| self.editing.painted.get(node);
+        match self.editing.caret {
+            Some(caret) if caret.is_empty() => painted(&caret.node)
+                .and_then(|(layout, offsets)| layout.caret(offsets.shown(caret.head)))
+                .into_iter()
+                .collect(),
+            _ => self
+                .editing
+                .selected
+                .iter()
+                .filter_map(|(node, range)| Some((painted(node)?, range)))
+                .flat_map(|((layout, offsets), range)| {
+                    layout.selection(offsets.shown(range.start)..offsets.shown(range.end))
+                })
+                .collect(),
+        }
+    }
+
     /// The format that text typed at the caret takes over.
     fn format_at(&self, caret: Caret) -> CharFormat {
         let typed = self.document.paragraph(caret.node).and_then(|p| {
@@ -977,8 +997,15 @@ impl DocumentView {
         let selected = self.selected_in(node);
         let composed = self.editing.composition.as_ref().map(|c| c.selected.end);
         canvas(
-            |_, _, _| (),
-            move |_, _, window, cx| {
+            {
+                let (layout, offsets) = (layout.clone(), offsets.clone());
+                move |_, _, cx| {
+                    view.update(cx, |this, _| {
+                        this.editing.painted.insert(node, (layout, offsets))
+                    });
+                }
+            },
+            move |_, _, window, _| {
                 if focus.is_focused(window) {
                     if composed.is_none() && !selected.is_empty() {
                         let range = offsets.shown(selected.start)..offsets.shown(selected.end);
@@ -995,9 +1022,6 @@ impl DocumentView {
                         window.paint_quad(fill(bounds, rgb(color)));
                     }
                 }
-                view.update(cx, |this, _| {
-                    this.editing.painted.insert(node, (layout, offsets))
-                });
             },
         )
         .absolute()

@@ -8,11 +8,11 @@ use std::{collections::BTreeSet, ops::Range, sync::Arc};
 use editing::{Editing, Motion, Offsets, all_on, size_of};
 use engine::{ChangeStatus, CommitError, Origin, Store};
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FocusHandle, FontStyle, FontWeight, HighlightStyle,
-    IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PromptLevel, Render, Role, SharedString, Stateful, StrikethroughStyle,
-    StyledText, Toggled, UnderlineStyle, Window, combine_highlights, div, list, prelude::*, px,
-    rgb,
+    AnyElement, AvailableSpace, Bounds, ClickEvent, Context, Div, FocusHandle, FontStyle,
+    FontWeight, HighlightStyle, IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, PromptLevel, Render, Role, SharedString, Size,
+    Stateful, StrikethroughStyle, StyledText, Toggled, UnderlineStyle, Window, canvas,
+    combine_highlights, div, list, point, prelude::*, px, rgb,
 };
 use model::{Block, CharFormat, Document, Inline, NodeId, Op, Paragraph, RunFormat, Styles};
 use run_text::RunText;
@@ -439,8 +439,7 @@ impl DocumentView {
         )
     }
 
-    // shortcut: covers a line at the top of a scrolled page, place it next to the selection when that gets in the way
-    fn format_bar(&self, cx: &Context<Self>) -> Option<Div> {
+    fn format_bar(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         let formats = self.bar_formats()?;
         let tool = |id: &'static str, name: &'static str, label: Div| {
             div()
@@ -555,9 +554,19 @@ impl DocumentView {
             ))
             .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(rgb(LINE)))
             .children(colors);
-        // It fits in the empty space above the first line.
-        let place = div().absolute().top(px(4.)).left_0().right_0();
-        Some(place.flex().justify_center().child(bar))
+        let view = cx.entity();
+        // Placed once the text has its position in this frame, so it follows scrolling.
+        let place = canvas(
+            move |page, window, cx| {
+                let mut bar = bar.into_any_element();
+                let size = bar.layout_as_root(AvailableSpace::min_size(), window, cx);
+                let at = bar_origin(page, size, &view.read(cx).selection_on_screen());
+                bar.prepaint_at(at, window, cx);
+                bar
+            },
+            |_, mut bar, window, cx| bar.paint(window, cx),
+        );
+        Some(place.absolute().top_0().left_0().size_full())
     }
 
     fn card(&self, change: &Change, cx: &mut Context<Self>) -> Div {
@@ -818,6 +827,36 @@ fn text_formats(styles: &Styles, p: &Paragraph) -> (Vec<(usize, f32)>, Highlight
     (sizes, highlights)
 }
 
+/// Where the format bar goes: above the selected lines, below them when there is no room, and
+/// at the top of the page when they fill it. It starts at their left edge, which stays in place
+/// while the text changes size.
+fn bar_origin(
+    page: Bounds<Pixels>,
+    bar: Size<Pixels>,
+    selection: &[Bounds<Pixels>],
+) -> Point<Pixels> {
+    let gap = px(4.);
+    let on_page = |b: &&Bounds<Pixels>| b.bottom() > page.top() && b.top() < page.bottom();
+    let mut lines = selection.iter().filter(on_page);
+    let Some(first) = lines.next() else {
+        return page.origin + point(gap, gap);
+    };
+    let (top, bottom) = lines.fold((first.top(), first.bottom()), |(top, bottom), line| {
+        (top.min(line.top()), bottom.max(line.bottom()))
+    });
+    let above = top - gap - bar.height;
+    let below = bottom + gap;
+    let y = if above >= page.top() {
+        above
+    } else if below + bar.height <= page.bottom() {
+        below
+    } else {
+        page.top() + gap
+    };
+    let x = first.left().min(page.right() - gap - bar.width);
+    point(x.max(page.left() + gap), y)
+}
+
 /// Whether text in this color shows on white paper.
 // shortcut: light text falls back to the normal color, drop this when shading behind text is drawn
 fn readable(color: u32) -> bool {
@@ -894,6 +933,25 @@ mod tests {
         );
         assert_eq!(diff("a a", "a a a"), ["a a", "", " a", ""]);
         assert_eq!(diff("e", "e\u{301}"), ["", "e", "e\u{301}", ""]);
+    }
+
+    #[test]
+    fn the_format_bar_keeps_off_the_selection() {
+        let area = |x, y, w, h| Bounds::new(point(px(x), px(y)), gpui::size(px(w), px(h)));
+        let page = area(0., 40., 500., 400.);
+        let place = |selection: &[Bounds<Pixels>]| {
+            let at = bar_origin(page, gpui::size(px(200.), px(30.)), selection);
+            (f32::from(at.x), f32::from(at.y))
+        };
+        assert_eq!(place(&[area(60., 200., 50., 20.)]), (60., 166.));
+        assert_eq!(place(&[area(450., 200., 9., 20.)]), (296., 166.));
+        let two = [area(60., 50., 90., 20.), area(50., 70., 9., 20.)];
+        assert_eq!(place(&two), (60., 94.));
+        // Lines scrolled off the page do not count.
+        let scrolled = [area(60., 0., 90., 20.), area(50., 200., 9., 20.)];
+        assert_eq!(place(&scrolled), (50., 166.));
+        assert_eq!(place(&[area(50., 0., 90., 600.)]), (50., 44.));
+        assert_eq!(place(&[]), (4., 44.));
     }
 
     #[test]
