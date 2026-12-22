@@ -4,15 +4,16 @@ mod editing;
 
 use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
-use editing::{Editing, Motion, Offsets};
+use editing::{Editing, Motion, Offsets, all_on};
 use engine::{ChangeStatus, CommitError, Origin, Store};
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FocusHandle, FontStyle, FontWeight, HighlightStyle,
     IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PromptLevel, Render, Role, SharedString, Stateful, StrikethroughStyle,
-    StyledText, UnderlineStyle, Window, combine_highlights, div, list, prelude::*, px, rgb,
+    StyledText, Toggled, UnderlineStyle, Window, combine_highlights, div, list, prelude::*, px,
+    rgb,
 };
-use model::{Block, Document, Inline, NodeId, Op, Paragraph, RunFormat, Styles};
+use model::{Block, CharFormat, Document, Inline, NodeId, Op, Paragraph, RunFormat, Styles};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
@@ -28,6 +29,7 @@ const LINE: u32 = 0xe8e7e4;
 const TEXT: u32 = 0x1c1b19;
 const MUTED: u32 = 0x6f6c66;
 const ACCENT: u32 = 0x2563eb;
+const ACCENT_SOFT: u32 = 0xe5edff;
 const AI: u32 = 0x7c3aed;
 const AI_SOFT: u32 = 0xf4efff;
 const RED: u32 = 0xc2261d;
@@ -377,11 +379,17 @@ impl DocumentView {
             .relative()
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, _| this.editing.selecting = false),
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    this.editing.selecting = false;
+                    cx.notify();
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, _| this.editing.selecting = false),
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    this.editing.selecting = false;
+                    cx.notify();
+                }),
             )
             .child(self.input_layer(cx));
         motions!(area,
@@ -412,6 +420,73 @@ impl DocumentView {
         .on_action(
             cx.listener(|this, _: &Underline, _, cx| this.toggle_format(|f| &mut f.underline, cx)),
         )
+    }
+
+    // shortcut: covers a line at the top of a scrolled page, place it next to the selection when that gets in the way
+    fn format_bar(&self, cx: &Context<Self>) -> Option<Div> {
+        let formats = self.bar_formats()?;
+        type Field = fn(&mut CharFormat) -> &mut Option<bool>;
+        let item = |id: &'static str, name: &'static str, label: Div, field: Field| {
+            let on = all_on(&formats, field);
+            div()
+                .id(id)
+                .debug_selector(|| id.into())
+                .role(Role::Button)
+                .aria_label(name)
+                .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                .tab_index(0)
+                .w(px(28.))
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(if on { ACCENT_SOFT } else { SURFACE }))
+                .focus_visible(|s| s.border_color(rgb(ACCENT)))
+                .bg(rgb(if on { ACCENT_SOFT } else { SURFACE }))
+                .text_color(rgb(if on { ACCENT } else { TEXT }))
+                .cursor_pointer()
+                .child(label)
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.toggle_format(field, cx);
+                    // Typing goes on in the document.
+                    window.focus(&this.focus, cx);
+                }))
+        };
+        let bar = div()
+            .occlude()
+            .h(px(32.))
+            .px(px(4.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .rounded(px(10.))
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(LINE))
+            .shadow_md()
+            .child(item(
+                "format-bold",
+                "Bold",
+                div().font_weight(FontWeight::BOLD).child("B"),
+                |f| &mut f.bold,
+            ))
+            .child(item(
+                "format-italic",
+                "Italic",
+                div().italic().child("I"),
+                |f| &mut f.italic,
+            ))
+            .child(item(
+                "format-underline",
+                "Underline",
+                div().underline().child("U"),
+                |f| &mut f.underline,
+            ));
+        // It fits in the empty space above the first line.
+        let place = div().absolute().top(px(4.)).left_0().right_0();
+        Some(place.flex().justify_center().child(bar))
     }
 
     fn card(&self, change: &Change, cx: &mut Context<Self>) -> Div {
@@ -511,34 +586,34 @@ impl Render for DocumentView {
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_copy(cx))),
                 );
 
-        let page = self
-            .editor(cx)
+        let editor = self.editor(cx).size_full().flex().justify_center().child(
+            div()
+                .w_full()
+                .max_w(px(720.))
+                .h_full()
+                .px(px(56.))
+                .bg(rgb(SURFACE))
+                .child(
+                    list(
+                        self.blocks.clone(),
+                        cx.processor(|this, i: usize, _, cx| match this.document.blocks.get(i) {
+                            Some(block) => this.block(block, cx),
+                            None => div().into_any_element(),
+                        }),
+                    )
+                    .size_full()
+                    .py(px(40.)),
+                ),
+        );
+
+        // Beside the editor, not in it: keys pressed on a button must not edit the document.
+        let page = div()
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(720.))
-                    .h_full()
-                    .px(px(56.))
-                    .bg(rgb(SURFACE))
-                    .child(
-                        list(
-                            self.blocks.clone(),
-                            cx.processor(|this, i: usize, _, cx| {
-                                match this.document.blocks.get(i) {
-                                    Some(block) => this.block(block, cx),
-                                    None => div().into_any_element(),
-                                }
-                            }),
-                        )
-                        .size_full()
-                        .py(px(40.)),
-                    ),
-            );
+            .child(editor)
+            .children(self.format_bar(cx));
 
         let mut body = div().flex_1().min_h_0().flex().child(page);
         if !self.changes.is_empty() {
@@ -1013,5 +1088,26 @@ mod tests {
             });
         });
         assert_eq!((texts(), bold()), (vec!["abcde한".into()], "cd한".into()));
+
+        // The bar is there for a selection, and typing goes on in the document after a click.
+        assert!(cx.debug_bounds("format-bold").is_none());
+        cx.simulate_keystrokes("secondary-a");
+        click(cx, "format-bold");
+        assert_eq!(bold(), "abcde한");
+        click(cx, "format-bold");
+        assert_eq!(bold(), "");
+        cx.simulate_keystrokes("x");
+        assert_eq!(texts(), ["x"]);
+        assert!(cx.debug_bounds("format-bold").is_none());
+        // It also shows a format chosen for the text typed next.
+        cx.simulate_keystrokes("secondary-b");
+        click(cx, "format-italic");
+        view.read_with(cx, |view, _| {
+            let formats = view.bar_formats().unwrap();
+            assert!(all_on(&formats, |f| &mut f.bold) && all_on(&formats, |f| &mut f.italic));
+        });
+        cx.simulate_keystrokes("y");
+        assert_eq!((texts(), bold()), (vec!["xy".into()], "y".into()));
+        assert!(cx.debug_bounds("format-bold").is_none());
     }
 }
