@@ -131,6 +131,7 @@ mod tests {
                 y: 0,
                 width: 10,
                 height: 10,
+                color: 0,
             }],
         };
         assert_eq!(content(&page(1)), content(&page(1)));
