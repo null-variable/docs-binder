@@ -48,24 +48,33 @@ impl CharFormat {
     }
 }
 
+/// Formatting of a piece of text: what the file says, and what was changed since.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunFormat {
+    /// Source run properties.
+    pub source: Option<SourceSpan>,
+    pub changes: CharFormat,
+}
+
 /// Formatting of the opened file, for display only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Styles {
     /// For paragraphs without a known style.
     pub default: CharFormat,
     pub paragraphs: BTreeMap<String, CharFormat>,
-    /// By the start of the source span in `Inline::Text::format`.
+    /// By the start of `RunFormat::source`.
     pub runs: BTreeMap<usize, CharFormat>,
 }
 
 impl Styles {
     /// The format of text in a paragraph with this style.
-    pub fn resolve(&self, style: Option<&str>, run: Option<&SourceSpan>) -> CharFormat {
+    pub fn resolve(&self, style: Option<&str>, run: &RunFormat) -> CharFormat {
         let base = style.and_then(|s| self.paragraphs.get(s));
-        let run = run.and_then(|r| self.runs.get(&r.start));
+        let source = run.source.as_ref().and_then(|r| self.runs.get(&r.start));
         base.copied()
             .unwrap_or(self.default)
-            .with(run.copied().unwrap_or_default())
+            .with(source.copied().unwrap_or_default())
+            .with(run.changes)
     }
 }
 
@@ -99,8 +108,7 @@ pub struct Table {
 pub enum Inline {
     Text {
         text: String,
-        /// Source run whose formatting this text carries.
-        format: Option<SourceSpan>,
+        format: RunFormat,
     },
     /// Content the codec does not interpret, written back verbatim.
     Opaque {
@@ -142,7 +150,13 @@ pub enum Op {
         range: Range<usize>,
         text: String,
     },
-    /// Restores exact paragraph content. This is the inverse of every text edit.
+    /// Sets the given values on a range of grapheme clusters.
+    Format {
+        node: NodeId,
+        range: Range<usize>,
+        changes: CharFormat,
+    },
+    /// Restores exact paragraph content. This is the inverse of every text and format edit.
     SetInlines { node: NodeId, inlines: Vec<Inline> },
     /// Moves the text from grapheme cluster `at` on into a new paragraph after this one.
     SplitParagraph {
@@ -163,7 +177,9 @@ impl Op {
     /// Every paragraph the op changes, adds or removes.
     pub fn nodes(&self) -> Vec<NodeId> {
         match self {
-            Op::ReplaceText { node, .. } | Op::SetInlines { node, .. } => vec![*node],
+            Op::ReplaceText { node, .. }
+            | Op::Format { node, .. }
+            | Op::SetInlines { node, .. } => vec![*node],
             Op::SplitParagraph { node, new_node, .. } => vec![*node, *new_node],
             Op::MergeParagraphs { node, next } => vec![*node, *next],
             Op::ReplaceParagraphs { nodes, paragraphs } => {
@@ -227,6 +243,14 @@ impl Document {
         match op {
             Op::ReplaceText { node, range, text } => {
                 let inlines = get(node)?.replaced(range, &text)?;
+                self.set_inlines(node, inlines)
+            }
+            Op::Format {
+                node,
+                range,
+                changes,
+            } => {
+                let inlines = get(node)?.formatted(range, changes)?;
                 self.set_inlines(node, inlines)
             }
             Op::SetInlines { node, inlines } => self.set_inlines(node, inlines),
@@ -464,8 +488,7 @@ impl Paragraph {
         })
     }
 
-    /// The content after replacing a range of grapheme clusters.
-    pub fn replaced(&self, range: Range<usize>, new: &str) -> Result<Vec<Inline>, EditError> {
+    fn byte_range(&self, range: Range<usize>) -> Result<Range<usize>, EditError> {
         let bounds = self.bounds();
         if range.start > range.end || range.end >= bounds.len() {
             return Err(EditError::OutOfRange {
@@ -474,7 +497,54 @@ impl Paragraph {
                 len: bounds.len() - 1,
             });
         }
-        let (start, end) = (bounds[range.start], bounds[range.end]);
+        Ok(bounds[range.start]..bounds[range.end])
+    }
+
+    /// The content after setting format values on a range of grapheme clusters.
+    pub fn formatted(
+        &self,
+        range: Range<usize>,
+        changes: CharFormat,
+    ) -> Result<Vec<Inline>, EditError> {
+        let range = self.byte_range(range)?;
+        let mut out = Vec::with_capacity(self.inlines.len() + 2);
+        let mut end = 0;
+        for inline in &self.inlines {
+            let start = end;
+            end += inline.len();
+            let Inline::Text { text, format } = inline else {
+                out.push(inline.clone());
+                continue;
+            };
+            let from = range.start.clamp(start, end) - start;
+            let to = range.end.clamp(start, end) - start;
+            if from == to {
+                out.push(inline.clone());
+                continue;
+            }
+            let changed = RunFormat {
+                source: format.source.clone(),
+                changes: format.changes.with(changes),
+            };
+            for (part, format) in [
+                (&text[..from], format),
+                (&text[from..to], &changed),
+                (&text[to..], format),
+            ] {
+                if !part.is_empty() {
+                    out.push(Inline::Text {
+                        text: part.to_owned(),
+                        format: format.clone(),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The content after replacing a range of grapheme clusters.
+    pub fn replaced(&self, range: Range<usize>, new: &str) -> Result<Vec<Inline>, EditError> {
+        let Range { start, end } = self.byte_range(range)?;
 
         let mut spans = Vec::with_capacity(self.inlines.len());
         let mut pos = 0;
@@ -502,7 +572,7 @@ impl Paragraph {
         let mut pending = host.is_none() && !new.is_empty();
         let unformatted = || Inline::Text {
             text: new.to_owned(),
-            format: None,
+            format: RunFormat::default(),
         };
         for (i, (inline, span)) in self.inlines.iter().zip(&spans).enumerate() {
             if pending && span.start >= start {
@@ -544,7 +614,10 @@ mod tests {
     fn text(s: &str, format: usize) -> Inline {
         Inline::Text {
             text: s.into(),
-            format: Some(format..format + 1),
+            format: RunFormat {
+                source: Some(format..format + 1),
+                ..RunFormat::default()
+            },
         }
     }
 
@@ -663,6 +736,40 @@ mod tests {
         })
         .unwrap();
         assert_eq!(d.paragraphs()[1].inlines, [text("x", 5)]);
+    }
+
+    #[test]
+    fn formatting_splits_runs_and_undoes_exactly() {
+        let bold = CharFormat {
+            bold: Some(true),
+            ..CharFormat::default()
+        };
+        let image = Inline::Opaque {
+            source: 9..10,
+            kind: OpaqueKind::Object,
+        };
+        let mut d = doc(vec![text("가나", 0), image.clone(), text("다", 5)]);
+        let before = d.clone();
+        let undo = d
+            .apply(Op::Format {
+                node: NodeId(1),
+                range: 1..4,
+                changes: bold,
+            })
+            .unwrap();
+        let bolded = |s: &str, at: usize| Inline::Text {
+            text: s.into(),
+            format: RunFormat {
+                source: Some(at..at + 1),
+                changes: bold,
+            },
+        };
+        assert_eq!(
+            d.paragraphs()[0].inlines,
+            [text("가", 0), bolded("나", 0), image, bolded("다", 5)]
+        );
+        d.apply(undo).unwrap();
+        assert_eq!(d, before);
     }
 
     #[test]

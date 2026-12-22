@@ -10,7 +10,7 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, Pixels, Point, TextLayout, UTF16Selection, Window, canvas,
     fill, point, prelude::*, px, rgb, rgba, size,
 };
-use model::{Document, EditError, NodeId, OBJECT, Op, Paragraph};
+use model::{CharFormat, Document, EditError, Inline, NodeId, OBJECT, Op, Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{ACCENT, DocumentView, TEXT};
@@ -166,6 +166,8 @@ pub(super) struct Editing {
     pub selecting: bool,
     composition: Option<Composition>,
     typing: Option<Typing>,
+    /// Format chosen at the caret for the text typed next.
+    next_format: Option<CharFormat>,
     /// Paragraphs on screen in the last frame.
     pub painted: HashMap<NodeId, (TextLayout, Offsets)>,
 }
@@ -180,12 +182,17 @@ impl Editing {
     pub fn composed(&self, p: &Paragraph) -> Option<Paragraph> {
         let (range, composition) = self.composition_in(p.id)?;
         let text = p.text();
-        let at = count(&text[..range.start]);
-        let range = at..at + count(&text[range]);
-        Some(Paragraph {
-            inlines: p.replaced(range, &composition.text).ok()?,
-            ..p.clone()
-        })
+        let start = &text[..range.start];
+        let at = count(start);
+        let end = count(&[start, &composition.text].concat());
+        let mut composed = p.clone();
+        composed.inlines = p
+            .replaced(at..at + count(&text[range]), &composition.text)
+            .ok()?;
+        if let Some(changes) = self.next_format {
+            composed.inlines = composed.formatted(at..end, changes).ok()?;
+        }
+        Some(composed)
     }
 }
 
@@ -240,9 +247,27 @@ fn storable(text: &str) -> String {
         .collect()
 }
 
-/// Where the changed text ends in `new`, or `None` when nothing changed.
+/// The formats of the text in a byte range of the paragraph.
+fn formats_in(document: &Document, p: &Paragraph, range: Range<usize>) -> Vec<CharFormat> {
+    let mut end = 0;
+    let mut formats = Vec::new();
+    for inline in &p.inlines {
+        let start = end;
+        end += inline.len();
+        if let Inline::Text { format, .. } = inline
+            && start.max(range.start) < end.min(range.end)
+        {
+            formats.push(document.styles.resolve(p.style.as_deref(), format));
+        }
+    }
+    formats
+}
+
+/// Where the changed text ends in `new`, or `None` when no text changed.
 fn end_of_change(old: &[&Paragraph], new: &[&Paragraph]) -> Option<(NodeId, usize)> {
-    let same = |(a, b): &(&&Paragraph, &&Paragraph)| a.id == b.id && a.inlines == b.inlines;
+    let same = |(a, b): &(&&Paragraph, &&Paragraph)| {
+        a.id == b.id && (a.inlines == b.inlines || a.text() == b.text())
+    };
     let start = old.iter().zip(new).take_while(same).count();
     let (old, rest) = (&old[start..], &new[start..]);
     if old.is_empty() && rest.is_empty() {
@@ -345,6 +370,7 @@ impl DocumentView {
         };
         self.set_caret(Some(caret));
         self.editing.typing = None;
+        self.editing.next_format = None;
         cx.notify();
     }
 
@@ -562,12 +588,20 @@ impl DocumentView {
             return;
         }
         let first = count(&text[..start]);
-        let tx = Transaction {
-            ops: vec![Op::ReplaceText {
+        let mut ops = vec![Op::ReplaceText {
+            node,
+            range: first..first + count(&text[start..end]),
+            text: new.clone(),
+        }];
+        if let Some(changes) = self.editing.next_format.filter(|_| !new.is_empty()) {
+            ops.push(Op::Format {
                 node,
-                range: first..first + count(&text[start..end]),
-                text: new.clone(),
-            }],
+                range: first..count(&[&text[..start], &new].concat()),
+                changes,
+            });
+        }
+        let tx = Transaction {
+            ops,
             origin: Origin::User,
             base_version: self.document.version,
         };
@@ -694,6 +728,69 @@ impl DocumentView {
     pub(super) fn new_paragraph(&mut self, cx: &mut Context<Self>) {
         self.finish_composition(cx);
         self.replace_with_lines(&["", ""], cx);
+    }
+
+    /// Turns a format on for the selection, or off when all of it has it. Without a selection it
+    /// applies to the text typed next.
+    pub(super) fn toggle_format(
+        &mut self,
+        field: fn(&mut CharFormat) -> &mut Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_composition(cx);
+        let Some(caret) = self.editing.caret else {
+            return;
+        };
+        let is_on = |mut format: CharFormat| *field(&mut format) == Some(true);
+        if !caret.spans_paragraphs() && caret.anchor == caret.head {
+            let mut next = self.editing.next_format.unwrap_or_default();
+            let current = self.format_at(caret).with(next);
+            *field(&mut next) = Some(!is_on(current));
+            self.editing.next_format = Some(next);
+            return;
+        }
+        let mut formats = Vec::new();
+        let mut ranges = Vec::new();
+        for (node, range) in &self.editing.selected {
+            let Some(p) = self.document.paragraph(*node) else {
+                continue;
+            };
+            let found = formats_in(&self.document, p, range.clone());
+            if !found.is_empty() {
+                let text = p.text();
+                let at = count(&text[..range.start]);
+                ranges.push((*node, at..at + count(&text[range.clone()])));
+                formats.extend(found);
+            }
+        }
+        if ranges.is_empty() {
+            return;
+        }
+        let mut changes = CharFormat::default();
+        *field(&mut changes) = Some(!formats.into_iter().all(is_on));
+        let format = |(node, range)| Op::Format {
+            node,
+            range,
+            changes,
+        };
+        let tx = Transaction {
+            ops: ranges.into_iter().map(format).collect(),
+            origin: Origin::User,
+            base_version: self.document.version,
+        };
+        self.edit(cx, |store| store.commit(tx));
+    }
+
+    /// The format that text typed at the caret takes over.
+    fn format_at(&self, caret: Caret) -> CharFormat {
+        let typed = self.document.paragraph(caret.node).and_then(|p| {
+            let at = count(&p.text()[..caret.head]);
+            let mut typed = p.clone();
+            typed.inlines = p.replaced(at..at, "x").ok()?;
+            let formats = formats_in(&self.document, &typed, caret.head..caret.head + 1);
+            formats.first().copied()
+        });
+        typed.unwrap_or_default()
     }
 
     /// Joins the paragraph with the next or previous one. Does nothing next to a table or cell edge.
@@ -1024,7 +1121,7 @@ impl EntityInputHandler for DocumentView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use model::{Block, Inline, Table};
+    use model::{Block, Table};
     use std::sync::Arc;
 
     #[test]
@@ -1053,7 +1150,7 @@ mod tests {
                 style: None,
                 inlines: vec![Inline::Text {
                     text: text.into(),
-                    format: None,
+                    format: Default::default(),
                 }],
                 source: 0..0,
                 parent,
