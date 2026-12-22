@@ -135,7 +135,7 @@ impl Document {
 }
 
 impl Block {
-    fn paragraph(&self, id: NodeId) -> Option<&Paragraph> {
+    pub fn paragraph(&self, id: NodeId) -> Option<&Paragraph> {
         match self {
             Block::Paragraph(p) => (p.id == id).then_some(p),
             Block::Table(t) => t

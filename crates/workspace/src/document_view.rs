@@ -1,17 +1,26 @@
 //! Window content: the document, and the pending suggestions beside it.
 
+mod editing;
+
 use std::{collections::BTreeSet, sync::Arc};
 
+use editing::{Editing, Motion, Offsets};
 use engine::{ChangeStatus, CommitError, Origin, Store};
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FocusHandle, FontWeight, HighlightStyle, IntoElement,
-    ListAlignment, ListState, PromptLevel, Render, Role, SharedString, Stateful,
-    StrikethroughStyle, StyledText, UnderlineStyle, Window, div, list, prelude::*, px, rgb,
+    ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, PromptLevel, Render,
+    Role, SharedString, Stateful, StrikethroughStyle, StyledText, UnderlineStyle, Window, div,
+    list, prelude::*, px, rgb,
 };
 use model::{Block, Document, NodeId, Op, Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{Redo, SaveCopy, SharedSession, Undo, lock};
+use crate::{
+    Backspace, CopyText, Cut, Delete, Down, FocusNext, FocusPrevious, InsertTab, Left, LineBreak,
+    LineEnd, LineStart, NewParagraph, Paste, Redo, Right, SaveCopy, SelectDown, SelectLeft,
+    SelectLineEnd, SelectLineStart, SelectParagraph, SelectRight, SelectUp, SharedSession, Undo,
+    Up, lock,
+};
 
 const SURFACE: u32 = 0xffffff;
 const CANVAS: u32 = 0xf4f4f2;
@@ -102,6 +111,7 @@ pub struct DocumentView {
     // shortcut: a table is one list item, split it by rows when large tables scroll slowly
     blocks: ListState,
     focus: FocusHandle,
+    editing: Editing,
 }
 
 impl DocumentView {
@@ -143,6 +153,7 @@ impl DocumentView {
             modified: false,
             message: None,
             focus,
+            editing: Editing::default(),
         };
         this.refresh(cx);
         this
@@ -155,11 +166,13 @@ impl DocumentView {
             self.changes = pending(&open.store);
             self.modified = open.is_modified();
         }
+        self.repair_caret();
         self.blocks.remeasure();
         cx.notify();
     }
 
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.finish_composition(cx);
         self.refresh(cx);
         if !self.modified {
             return true;
@@ -182,20 +195,23 @@ impl DocumentView {
         false
     }
 
+    /// Runs an edit, shows its error if any, and returns whether it succeeded.
     fn edit<T>(
         &mut self,
         cx: &mut Context<Self>,
         run: impl FnOnce(&mut Store) -> Result<T, CommitError>,
-    ) {
+    ) -> bool {
         let result = match lock(&self.session).document(self.id) {
             Ok(open) => run(&mut open.store).map_err(|e| e.to_string()),
             Err(e) => Err(e.to_string()),
         };
         self.message = result.err().map(Into::into);
         self.refresh(cx);
+        self.message.is_none()
     }
 
     fn accept_all(&mut self, cx: &mut Context<Self>) {
+        self.finish_composition(cx);
         let ids: Vec<u64> = self
             .changes
             .iter()
@@ -210,6 +226,7 @@ impl DocumentView {
     }
 
     fn save_copy(&mut self, cx: &mut Context<Self>) {
+        self.finish_composition(cx);
         let (session, id) = (self.session.clone(), self.id);
         let saved = cx
             .background_executor()
@@ -228,9 +245,9 @@ impl DocumentView {
         .detach();
     }
 
-    fn block(&self, block: &Block) -> AnyElement {
+    fn block(&self, block: &Block, cx: &Context<Self>) -> AnyElement {
         match block {
-            Block::Paragraph(p) => self.paragraph(p).into_any_element(),
+            Block::Paragraph(p) => self.paragraph(p, cx).into_any_element(),
             Block::Table(t) => div()
                 .w_full()
                 .my(px(6.))
@@ -246,7 +263,7 @@ impl DocumentView {
                             .px(px(8.))
                             .border_1()
                             .border_color(rgb(LINE))
-                            .children(cell.iter().map(|b| self.block(b)))
+                            .children(cell.iter().map(|b| self.block(b, cx)))
                     }))
                 }))
                 .into_any_element(),
@@ -254,7 +271,8 @@ impl DocumentView {
     }
 
     // shortcut: only headings differ in size, use the real run formatting once the layout engine exists
-    fn paragraph(&self, p: &Paragraph) -> Div {
+    fn paragraph(&self, p: &Paragraph, cx: &Context<Self>) -> Div {
+        let id = p.id;
         let size = match p.style.as_deref() {
             Some("Title") => 24.,
             Some("Heading1") => 20.,
@@ -267,21 +285,105 @@ impl DocumentView {
             .filter_map(|c| c.edits.as_ref().ok())
             .flatten()
             .find(|(node, _)| *node == p.id);
-        let text = match diff {
-            Some((_, d)) => styled(&[
+        let (text, offsets) = if let Some((range, composition)) = self.editing.composition_in(id) {
+            let text = p.text();
+            let shown = styled(&[
+                (&text[..range.start], Mark::None),
+                (&composition.text, Mark::Composing),
+                (&text[range.end..], Mark::None),
+            ]);
+            let added = composition.text.len();
+            (
+                shown,
+                Offsets {
+                    hidden: range,
+                    added,
+                },
+            )
+        } else if let Some((_, d)) = diff {
+            let shown = styled(&[
                 (&d.before, Mark::None),
                 (&d.removed, Mark::Removed),
                 (&d.added, Mark::Added),
                 (&d.after, Mark::None),
-            ]),
-            None => StyledText::new(p.text()),
+            ]);
+            let at = d.before.len() + d.removed.len();
+            let added = d.added.len();
+            (
+                shown,
+                Offsets {
+                    hidden: at..at,
+                    added,
+                },
+            )
+        } else {
+            (StyledText::new(p.text()), Offsets::default())
         };
         div()
+            .relative()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    this.mouse_down(id, e, window, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                this.mouse_drag(id, e, cx);
+            }))
+            .child(self.caret_layer(id, text.layout().clone(), offsets, cx))
             .py(px(4.))
             .min_h(px(size * 1.7 + 8.))
             .text_size(px(size))
             .line_height(px(size * 1.7))
             .child(text)
+    }
+
+    /// The focusable area that takes text input and editing keys.
+    fn editor(&self, cx: &Context<Self>) -> Stateful<Div> {
+        macro_rules! motions {
+            ($element:expr, $($action:ident => $motion:ident, $extend:literal;)*) => {
+                $element$(.on_action(cx.listener(|this, _: &$action, _, cx| {
+                    this.move_caret(Motion::$motion, $extend, cx);
+                })))*
+            };
+        }
+        let area = div()
+            .id("document")
+            .role(Role::Document)
+            .key_context("Document")
+            .track_focus(&self.focus)
+            .tab_index(0)
+            .relative()
+            .child(self.input_layer(cx));
+        motions!(area,
+            Left => Left, false;
+            Right => Right, false;
+            Up => Up, false;
+            Down => Down, false;
+            LineStart => LineStart, false;
+            LineEnd => LineEnd, false;
+            SelectLeft => Left, true;
+            SelectRight => Right, true;
+            SelectUp => Up, true;
+            SelectDown => Down, true;
+            SelectLineStart => LineStart, true;
+            SelectLineEnd => LineEnd, true;
+        )
+        .on_action(cx.listener(|this, _: &SelectParagraph, _, cx| this.select_paragraph(cx)))
+        .on_action(cx.listener(|this, _: &Backspace, _, cx| this.delete(false, cx)))
+        .on_action(cx.listener(|this, _: &Delete, _, cx| this.delete(true, cx)))
+        .on_action(cx.listener(|this, _: &CopyText, _, cx| this.copy(false, cx)))
+        .on_action(cx.listener(|this, _: &Cut, _, cx| this.copy(true, cx)))
+        .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste_clipboard(cx)))
+        .on_action(cx.listener(|this, _: &InsertTab, _, cx| this.insert("\t", cx)))
+        .on_action(cx.listener(|this, _: &LineBreak, _, cx| this.insert("\n", cx)))
+        // shortcut: Enter only explains itself, split the paragraph when the model has an op for it
+        .on_action(cx.listener(|this, _: &NewParagraph, _, cx| {
+            this.message =
+                Some("New paragraphs are not supported yet. Shift+Enter adds a line.".into());
+            cx.notify();
+        }))
     }
 
     fn card(&self, change: &Change, cx: &mut Context<Self>) -> Div {
@@ -323,6 +425,7 @@ impl DocumentView {
                     button(("accept", id), "Apply", true)
                         .debug_selector(|| format!("accept-{id}"))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.finish_composition(cx);
                             this.edit(cx, |store| store.accept(id));
                         })),
                 );
@@ -344,6 +447,7 @@ impl DocumentView {
 impl Render for DocumentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_window_edited(self.modified);
+        self.editing.painted.clear();
         let status = match &self.message {
             Some(message) => message.clone(),
             None if self.modified => "Not saved".into(),
@@ -369,14 +473,15 @@ impl Render for DocumentView {
                         .child(status),
                 )
                 .child(button("undo", "Undo", false).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.edit(cx, Store::undo)),
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.step(Store::undo, cx)),
                 ))
                 .child(
                     button("save", "Save a Copy", false)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_copy(cx))),
                 );
 
-        let page = div()
+        let page = self
+            .editor(cx)
             .flex_1()
             .min_w_0()
             .h_full()
@@ -392,9 +497,9 @@ impl Render for DocumentView {
                     .child(
                         list(
                             self.blocks.clone(),
-                            cx.processor(|this, i: usize, _, _| {
+                            cx.processor(|this, i: usize, _, cx| {
                                 match this.document.blocks.get(i) {
-                                    Some(block) => this.block(block),
+                                    Some(block) => this.block(block, cx),
                                     None => div().into_any_element(),
                                 }
                             }),
@@ -437,9 +542,11 @@ impl Render for DocumentView {
         }
 
         div()
-            .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &Undo, _, cx| this.edit(cx, Store::undo)))
-            .on_action(cx.listener(|this, _: &Redo, _, cx| this.edit(cx, Store::redo)))
+            .key_context("Window")
+            .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
+            .on_action(cx.listener(|this, _: &Undo, _, cx| this.step(Store::undo, cx)))
+            .on_action(cx.listener(|this, _: &Redo, _, cx| this.step(Store::redo, cx)))
             .on_action(cx.listener(|this, _: &SaveCopy, _, cx| this.save_copy(cx)))
             .size_full()
             .flex()
@@ -481,6 +588,7 @@ enum Mark {
     None,
     Removed,
     Added,
+    Composing,
 }
 
 fn styled(parts: &[(&str, Mark)]) -> StyledText {
@@ -498,6 +606,15 @@ fn styled(parts: &[(&str, Mark)]) -> StyledText {
                 strikethrough: Some(StrikethroughStyle {
                     thickness: px(1.),
                     color: Some(rgb(RED).into()),
+                }),
+                ..Default::default()
+            }
+        } else if mark == Mark::Composing {
+            HighlightStyle {
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(rgb(TEXT).into()),
+                    wavy: false,
                 }),
                 ..Default::default()
             }
@@ -621,5 +738,67 @@ mod tests {
         cx.simulate_prompt_answer("Cancel");
         cx.dispatch_action(Undo);
         assert_eq!(text(), "one");
+    }
+
+    #[gpui::test]
+    fn typing_and_composing_edit_the_document(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler;
+
+        cx.update(crate::bind_keys);
+        let dir = tempfile::tempdir().unwrap();
+        let session = session(dir.path());
+        propose(&session, "two");
+        let (view, cx) =
+            cx.add_window_view(|window, cx| DocumentView::new(session.clone(), 1, window, cx));
+        let text = || {
+            lock(&session)
+                .document(1)
+                .unwrap()
+                .store
+                .snapshot()
+                .paragraphs()[0]
+                .text()
+        };
+        let compose = |cx: &mut VisualTestContext, part: &str| {
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.replace_and_mark_text_in_range(None, part, None, window, cx);
+                });
+            });
+        };
+
+        // Typed characters undo as one group, one word at a time.
+        cx.simulate_keystrokes("right right right space a b space c d");
+        assert_eq!(text(), "one ab cd");
+        view.read_with(cx, |view, _| assert!(view.changes[0].edits.is_err()));
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(), "one ab ");
+
+        // Composed text reaches the document only when it is committed.
+        for part in ["ㅎ", "하", "한"] {
+            compose(cx, part);
+            assert_eq!(text(), "one ab ");
+        }
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                assert_eq!(view.marked_text_range(window, cx), Some(7..8));
+                view.replace_text_in_range(None, "한", window, cx);
+                assert_eq!(view.marked_text_range(window, cx), None);
+            });
+        });
+        assert_eq!(text(), "one ab 한");
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(text(), "one ab ");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(), "one ab 한");
+
+        // Composing over a selection, then leaving it to another command, keeps the text.
+        cx.simulate_keystrokes("secondary-a");
+        compose(cx, "글");
+        assert_eq!(text(), "one ab 한");
+        cx.dispatch_action(SaveCopy);
+        assert_eq!(text(), "글");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(text(), "글");
     }
 }
