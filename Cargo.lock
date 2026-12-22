@@ -4584,6 +4584,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29c02dfcabcb2d496f41c9cdf9d5a33e115455225c68012e1a98f589e04dbffd"
 
 [[package]]
+name = "raster"
+version = "0.1.0"
+dependencies = [
+ "codec-docx",
+ "fontdb 0.24.0",
+ "layout",
+ "model",
+ "swash",
+ "tiny-skia",
+]
+
+[[package]]
 name = "rav1e"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
