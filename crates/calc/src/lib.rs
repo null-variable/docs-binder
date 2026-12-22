@@ -275,6 +275,10 @@ mod tests {
             assert_eq!(result(formula), Some(number(expected)), "{formula}");
         }
         assert_eq!(result("\"a\"\"b\"&1.5&TRUE"), Some(text("a\"b1.5TRUE")));
+        // Only the last step is taken for 0.
+        assert_eq!(result("0.1+0.2-0.3"), Some(number(0.)));
+        assert_ne!(result("(0.1+0.2-0.3)*1"), Some(number(0.)));
+        assert_eq!(result("1E-20-0"), Some(number(1e-20)));
         assert_eq!(result("VLOOKUP(3,A1:B3,2,FALSE)"), Some(text("plum")));
         assert_eq!(result("MID(\"abcdef\",2,3)"), Some(text("bcd")));
         assert_eq!(result("TRIM(\"  a   b \")"), Some(text("a b")));

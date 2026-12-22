@@ -80,7 +80,9 @@ enum Operand {
 
 /// The value of a formula, or `None` when it is not known.
 pub fn evaluate(book: &Workbook, expr: &Expr) -> Option<Value> {
-    match (Evaluator { book }).value(expr) {
+    let evaluator = Evaluator { book };
+    match evaluator.value(expr) {
+        Ok(Value::Number(n)) if evaluator.is_rounding_error(expr, n) => Some(Value::Number(0.)),
         // A formula that refers to an empty cell shows 0.
         Ok(Value::Empty) => Some(Value::Number(0.)),
         Ok(value) => Some(value),
@@ -109,6 +111,16 @@ impl Evaluator<'_> {
             Expr::Call(name, args) => return self.call(name, args),
         };
         Ok(Operand::Value(value))
+    }
+
+    /// Excel shows 0 when the last step of a formula adds or subtracts and leaves next to nothing.
+    // shortcut: `=(0.1+0.2-0.3)` is not 0 in Excel, keep parentheses in `Expr` when that matters
+    fn is_rounding_error(&self, expr: &Expr, n: f64) -> bool {
+        let Expr::Binary(Operator::Add | Operator::Subtract, a, _) = expr else {
+            return false;
+        };
+        let limit = 2f64.powi(-48);
+        n != 0. && self.number(a).is_ok_and(|a| n.abs() < a.abs() * limit)
     }
 
     fn value(&self, expr: &Expr) -> Result<Value> {

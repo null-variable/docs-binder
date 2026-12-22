@@ -26,7 +26,8 @@ DATA = [
 ]
 
 # Left out, as LibreOffice saves #VALUE! where Excel has another error: SQRT(-1) with #NUM! and
-# VLOOKUP of a column past the area with #REF!.
+# VLOOKUP of a column past the area with #REF!. It also counts truth values in cells with COUNT, and
+# rounds before INT(4.35*100), for which the value of Excel is not known here.
 FILES = {
     "operators": [
         "1+2*3^2", "-2^2", "2^-1", "2^3^2", "(1+2)*3", "10%", "50%*B2", "7/2", "1/3", "0.1+0.2", "0.1+0.2=0.3", "1/0",
@@ -60,44 +61,91 @@ FILES = {
 }
 
 
+def numbered(first, count, line):
+    return [line(n) for n in range(first, first + count)]
+
+
+NAMES = ("Kim", "이영희", "park", "Choi", "박민수")
+TEAMS = ("Sales", "개발부", "Support")
+
+# Whole workbooks: the rows of each sheet from A1. Text that starts with `=` is a formula.
+BOOKS = {
+    "invoice": {"Invoice": [("Item", "Qty", "Price", "Total")] + numbered(2, 12, lambda n: (f"Item {n}", n * 3 % 7, n * 1250.5, f"=B{n}*C{n}")) + [("Sum", None, None, "=SUM(D2:D13)"), ("VAT", None, 0.1, "=ROUND(D14*C15,0)"), ("Total", None, None, "=D14+D15")]},
+    "payroll": {"급여": [("이름", "기본급", "세율", "세금", "실수령액")] + numbered(2, 10, lambda n: (NAMES[n % 5], 2500000 + n * 123456, 0.033, f"=ROUNDDOWN(B{n}*C{n},-1)", f"=B{n}-D{n}")) + [("합계", "=SUM(B2:B11)", None, "=SUM(D2:D11)", "=SUM(E2:E11)")]},
+    "grades": {"Grades": [("Name", "Score", "Grade")] + numbered(2, 15, lambda n: (NAMES[n % 5], n * 37 % 101, f'=IF(B{n}>=90,"A",IF(B{n}>=80,"B",IF(B{n}>=70,"C","F")))')) + [("A", '=COUNTIF(C2:C16,"A")'), ("F", '=COUNTIF(C2:C16,"F")'), ("Mean", "=AVERAGE(B2:B16)")]},
+    "loan": {"Loan": [("Rate", 0.045), ("Months", 24), ("Amount", 30000000), ("Payment", "=B3*(B1/12)/(1-(1+B1/12)^-B2)"), ("Month", "Interest", "Principal", "Left"), (0, None, None, "=B3")] + numbered(7, 24, lambda n: (n - 6, f"=D{n - 1}*$B$1/12", f"=$B$4-B{n}", f"=ROUND(D{n - 1}-C{n},2)"))},
+    "compound": {"Growth": [("Year", "Value"), (0, 1000)] + numbered(3, 30, lambda n: (f"=A{n - 1}+1", f"=B{n - 1}*1.07"))},
+    "fibonacci": {"Sheet1": [(1,), (1,)] + numbered(3, 70, lambda n: (f"=A{n - 1}+A{n - 2}",))},
+    "running-total": {"Sheet1": numbered(1, 40, lambda n: (n * 1.1, f"=SUM(A$1:A{n})", f"=B{n}/SUM(A:A)"))},
+    "multiplication": {"Sheet1": [(None, *range(1, 10))] + numbered(2, 9, lambda n: (n - 1, *(f"=$A{n}*{c}$1" for c in "BCDEFGHIJ")))},
+    "two-sheets": {"Data": numbered(1, 10, lambda n: (n, n * n)), "Summary": [("=SUM(Data!B1:B10)",), ("=Data!A3+Data!B4",), ("=A1/A2",), ("=AVERAGE(Data!A:A)",)]},
+    "quoted-sheets": {"2026 매출": [(100,), (200,)], "It's": [(3,)], "합계": [("='2026 매출'!A1+'2026 매출'!A2",), ("='It''s'!A1*2",), ("=SUM('2026 매출'!A1:A2)*'It''s'!A1",)]},
+    "sheets-both-ways": {"One": [(5,), ("=Two!A1+1",), ("=Two!A2*2",)], "Two": [("=One!A1*10",), ("=One!A2+One!A1",)]},
+    "price-lookup": {"Prices": [("Code", "Name", "Price")] + numbered(2, 8, lambda n: (f"P{n:03}", f"품목 {n}", n * 990)), "Orders": numbered(1, 10, lambda n: (f"P{n % 9 + 1:03}", n, f"=IFERROR(VLOOKUP(A{n},Prices!A:C,3,FALSE)*B{n},0)", f'=IFERROR(INDEX(Prices!B:B,MATCH(A{n},Prices!A:A,0)),"없음")'))},
+    "tax-brackets": {"Brackets": [(0, 0.06), (14000000, 0.15), (50000000, 0.24), (88000000, 0.35)], "Tax": numbered(1, 12, lambda n: (n * 9000000, f"=VLOOKUP(A{n},Brackets!A1:B4,2,TRUE)", f"=A{n}*B{n}", f"=MATCH(A{n},Brackets!A1:A4,1)"))},
+    "sum-by-team": {"Sheet1": numbered(1, 20, lambda n: (TEAMS[n % 3], n * 1000 - 7000)) + [(t, f"=SUMIF(A1:A20,A{21 + i},B1:B20)", f"=COUNTIF(A1:A20,A{21 + i})", f"=AVERAGEIF(A1:A20,A{21 + i},B1:B20)") for i, t in enumerate(TEAMS)]},
+    "text-parts": {"Sheet1": numbered(1, 10, lambda n: (f" {NAMES[n % 5]}-{n:03} ", f"=TRIM(A{n})", f"=RIGHT(B{n},3)", f"=LEFT(B{n},LEN(B{n})-4)", f'=UPPER(D{n})&"/"&C{n}', f"=C{n}+0"))},
+    "calendar": {"Sheet1": numbered(1, 36, lambda n: (f"=DATE(2023,{n},1)", f"=DAY(DATE(YEAR(A{n}),MONTH(A{n})+1,0))", f"=YEAR(A{n})*100+MONTH(A{n})"))},
+    "leap-years": {"Sheet1": numbered(1, 12, lambda n: (1892 + n * 12 + n % 2, f"=IF(OR(MOD(A{n},400)=0,AND(MOD(A{n},4)=0,MOD(A{n},100)<>0)),29,28)", f"=DAY(DATE(A{n},3,0))=B{n}"))},
+    "dates-from-1904": {"Sheet1": [(43538,), ("=YEAR(A1)",), ("=MONTH(A1)",), ("=DAY(A1)",), ("=DATE(2026,1,1)-A1",)]},
+    "errors-spread": {"Sheet1": [(0, "=1/A1", "=B1+1", '=IFERROR(C1,"none")'), ('=MATCH("x",A1:A1,0)', "=A2&1", "=ISERROR(B2)", "=_xlfn.IFNA(A2,7)"), ("=SUM(B1:B1)", "=IF(A1=0,5,B1)", "=COUNT(A1:B2)", "=AND(A1=0,TRUE)")]},
+    "blank-cells": {"Sheet1": [(None, "=A1+1", '=A1=""', "=A1=0"), (None, '=A2&"x"', "=ISBLANK(A2)", "=LEN(A2)"), ("", "=ISBLANK(A3)", "=COUNTA(A1:A3)", "=COUNTBLANK(A1:A3)")]},
+    "precision": {"Sheet1": [("=0.1+0.2-0.3",), ("=1-0.9-0.1",), ("=4.35*100",), ("=ROUND(1.005,2)",), ("=1E+15+0.3",), ("=1/3*3=1",), ("=22/7",), ("=2^0.5*2^0.5=2",), ("=1E-300*1E-300",)]},
+    "budget": {f"{m}월": [("Rent", 900000), ("Food", 400000 + m * 13500), ("합계", "=SUM(B1:B2)")] for m in range(1, 7)} | {"연간": [(f"{m}월", f"='{m}월'!B3", f"=B{m}/B$7") for m in range(1, 7)] + [("합계", "=SUM(B1:B6)"), ("최대", "=MAX(B1:B6)"), ("최소", "=MIN(B1:B6)")]},
+}
+
+
 def cell(at, value):
     if value is None:
         return ""
+    if isinstance(value, str) and value.startswith("="):
+        return f'<c r="{at}"><f>{escape(value[1:])}</f></c>'
     if isinstance(value, str):
         return f'<c r="{at}" t="inlineStr"><is><t xml:space="preserve">{escape(value)}</t></is></c>'
     return f'<c r="{at}"><v>{value!r}</v></c>'
 
 
-def sheet(formulas):
+def with_data(formulas):
+    """The formulas beside the data, and a sorted list for lookups of the closest value."""
     rows = []
     for i in range(max(len(DATA), len(formulas))):
-        n = i + 1
-        cells = [cell(f"{c}{n}", v) for c, v in zip("ABCD", DATA[i])] if i < len(DATA) else []
-        if i < len(formulas):
-            cells.append(f'<c r="F{n}"><f>{escape(formulas[i])}</f></c>')
-        # A sorted list for lookups of the closest value.
-        if i < 4:
-            cells += [cell(f"H{n}", n), cell(f"I{n}", n * 100)]
-        rows.append(f'<row r="{n}">{"".join(cells)}</row>')
-    return f'<worksheet xmlns="{MAIN}"><sheetData>{"".join(rows)}</sheetData></worksheet>'
+        data = DATA[i] if i < len(DATA) else (None,) * 4
+        formula = f"={formulas[i]}" if i < len(formulas) else None
+        rows.append((*data, None, formula, None, *((i + 1, (i + 1) * 100) if i < 4 else ())))
+    return rows
 
 
-TYPES = f"""<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+def sheet(rows):
+    lines = []
+    for n, values in enumerate(rows, 1):
+        cells = "".join(cell(f"{chr(65 + i)}{n}", v) for i, v in enumerate(values))
+        lines.append(f'<row r="{n}">{cells}</row>')
+    return f'<worksheet xmlns="{MAIN}"><sheetData>{"".join(lines)}</sheetData></worksheet>'
+
+
+def types(count):
+    sheets = "".join(f'<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="{SHEET}.worksheet+xml"/>' for i in range(1, count + 1))
+    return f"""<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
 <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-<Override PartName="/xl/workbook.xml" ContentType="{SHEET}.sheet.main+xml"/>
-<Override PartName="/xl/worksheets/sheet1.xml" ContentType="{SHEET}.worksheet+xml"/></Types>"""
+<Override PartName="/xl/workbook.xml" ContentType="{SHEET}.sheet.main+xml"/>{sheets}</Types>"""
 
 
-def relation(kind, target):
-    return f'<Relationships xmlns="{R}"><Relationship Id="rId1" Type="{OFFICE}/{kind}" Target="{target}"/></Relationships>'
+def relations(kind, targets):
+    each = "".join(f'<Relationship Id="rId{i}" Type="{OFFICE}/{kind}" Target="{t}"/>' for i, t in enumerate(targets, 1))
+    return f'<Relationships xmlns="{R}">{each}</Relationships>'
 
 
 folder.mkdir(parents=True, exist_ok=True)
-for name, formulas in FILES.items():
+books = {name: {"Sheet1": with_data(formulas)} for name, formulas in FILES.items()} | BOOKS
+for name, sheets in books.items():
     with zipfile.ZipFile(folder / f"{name}.xlsx", "w", zipfile.ZIP_DEFLATED) as file:
-        file.writestr("[Content_Types].xml", TYPES)
-        file.writestr("_rels/.rels", relation("officeDocument", "xl/workbook.xml"))
-        file.writestr("xl/_rels/workbook.xml.rels", relation("worksheet", "worksheets/sheet1.xml"))
-        file.writestr("xl/workbook.xml", f'<workbook xmlns="{MAIN}" xmlns:r="{OFFICE}"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>')
-        file.writestr("xl/worksheets/sheet1.xml", sheet(formulas))
-print(sum(map(len, FILES.values())), "formulas in", len(FILES), "files")
+        file.writestr("[Content_Types].xml", types(len(sheets)))
+        file.writestr("_rels/.rels", relations("officeDocument", ["xl/workbook.xml"]))
+        file.writestr("xl/_rels/workbook.xml.rels", relations("worksheet", [f"worksheets/sheet{i}.xml" for i in range(1, len(sheets) + 1)]))
+        titles = "".join(f'<sheet name="{escape(t)}" sheetId="{i}" r:id="rId{i}"/>' for i, t in enumerate(sheets, 1))
+        properties = '<workbookPr date1904="1"/>' if name == "dates-from-1904" else ""
+        file.writestr("xl/workbook.xml", f'<workbook xmlns="{MAIN}" xmlns:r="{OFFICE}">{properties}<sheets>{titles}</sheets></workbook>')
+        for i, rows in enumerate(sheets.values(), 1):
+            file.writestr(f"xl/worksheets/sheet{i}.xml", sheet(rows))
+values = [v for sheets in books.values() for rows in sheets.values() for row in rows for v in row]
+print(sum(isinstance(v, str) and v.startswith("=") for v in values), "formulas in", len(books), "files")
