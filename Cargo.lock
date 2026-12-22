@@ -6855,6 +6855,7 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_platform",
+ "icu_segmenter",
  "mcp-server",
  "model",
  "tempfile",
