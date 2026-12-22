@@ -383,10 +383,15 @@ impl Shaped {
         let (ascent, descent) = extents
             .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
             .unwrap_or((self.runs[empty].ascent, self.runs[empty].descent));
+        // The reference PDFs have lines of whole twips. Smaller parts add up to a line on a long page.
+        let whole = |v: i32| (v + TWIP / 2) / TWIP * TWIP;
+        let (ascent, descent) = (whole(ascent), whole(descent));
         let single = ascent + descent;
         let height = match spacing {
             None => single,
-            Some(LineSpacing::Multiple(v)) => (i64::from(single) * i64::from(v) / 240) as i32,
+            Some(LineSpacing::Multiple(v)) => {
+                (i64::from(single / TWIP) * i64::from(v) / 240) as i32 * TWIP
+            }
             Some(LineSpacing::AtLeast(v)) => single.max(v as i32 * TWIP),
             Some(LineSpacing::Exactly(v)) => v as i32 * TWIP,
         };
