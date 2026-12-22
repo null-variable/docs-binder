@@ -512,13 +512,13 @@ fn may_hang(text: &str, i: usize) -> bool {
 }
 
 /// Offsets at which a line may start. Korean words are kept whole, as Word does by default.
-/// Between Korean and Latin text a line may end, as in LibreOffice.
+/// Between Korean and Latin text a line may end, as in LibreOffice, but not after the slash of `a/b`.
 fn breaks(text: &str) -> Vec<usize> {
     let in_word = |i: usize| {
         let (Some(a), Some(b)) = (text[..i].chars().next_back(), text[i..].chars().next()) else {
             return false;
         };
-        hangul(a) && hangul(b)
+        (hangul(a) && hangul(b)) || (a == '/' && b.is_ascii_alphanumeric())
     };
     let segmenter = LineSegmenter::new_for_non_complex_scripts(Default::default());
     segmenter
@@ -565,6 +565,7 @@ mod tests {
             ("가 가나. 다", 3500, vec!["가 가나. ", "다"]),
             ("a bc. d", 2000, vec!["a ", "bc. ", "d"]),
             ("가 12나다", 3500, vec!["가 12", "나다"]),
+            ("a bc/de", 2500, vec!["a ", "bc/de"]),
             ("漢字漢字", 3000, vec!["漢字漢", "字"]),
             ("a\nb\n", 9000, vec!["a\n", "b\n", ""]),
             ("", 1000, vec![""]),
