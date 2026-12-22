@@ -10,9 +10,9 @@ use std::{
 
 use codec_docx::{Docx, DocxError};
 use engine::{CommitError, Origin, Store, Transaction};
-use model::{Align, CharFormat, Document, NodeId, Op, Paragraph};
+use model::{Align, CharFormat, Document, Inline, NodeId, Op, Paragraph};
 use schemars::JsonSchema;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -250,6 +250,9 @@ struct ReadArgs {
     /// Maximum number of paragraphs to return.
     #[serde(default = "default_limit")]
     limit: usize,
+    /// Also return the alignment and the character format of each piece of text.
+    #[serde(default)]
+    formats: bool,
 }
 
 fn read(session: &mut Session, args: ReadArgs) -> Result<Value, CommandError> {
@@ -259,9 +262,54 @@ fn read(session: &mut Session, args: ReadArgs) -> Result<Value, CommandError> {
         .iter()
         .skip(args.start)
         .take(args.limit)
-        .map(|p| json!({ "node": p.id, "style": p.style, "text": p.text() }))
+        .map(|p| {
+            let mut value = json!({ "node": p.id, "style": p.style, "text": p.text() });
+            if args.formats {
+                value["align"] = json!(Alignment::from(
+                    document.styles.layout(p).align.unwrap_or_default()
+                ));
+                value["formats"] = formats(&document, p);
+            }
+            value
+        })
         .collect();
     Ok(json!({ "version": document.version, "total": all.len(), "paragraphs": paragraphs }))
+}
+
+/// The text in pieces of one format each, with only the values that are on or given.
+fn formats(document: &Document, p: &Paragraph) -> Value {
+    let mut pieces: Vec<(String, CharFormat)> = Vec::new();
+    for inline in &p.inlines {
+        let Inline::Text { text, format } = inline else {
+            continue;
+        };
+        let format = document.styles.resolve(p.style.as_deref(), format);
+        match pieces.last_mut() {
+            Some((before, same)) if *same == format => before.push_str(text),
+            _ => pieces.push((text.clone(), format)),
+        }
+    }
+    let pieces = pieces.into_iter().map(|(text, format)| {
+        let mut piece = json!({ "text": text });
+        for (name, value) in [
+            ("bold", format.bold),
+            ("italic", format.italic),
+            ("underline", format.underline),
+            ("strikethrough", format.strike),
+        ] {
+            if value == Some(true) {
+                piece[name] = json!(true);
+            }
+        }
+        if let Some(color) = format.color {
+            piece["color"] = json!(format!("{color:06X}"));
+        }
+        if let Some(half_points) = format.half_points {
+            piece["size"] = json!(f64::from(half_points) / 2.);
+        }
+        piece
+    });
+    pieces.collect()
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -337,12 +385,22 @@ struct Format {
     align: Option<Alignment>,
 }
 
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum Alignment {
     Left,
     Center,
     Right,
+}
+
+impl From<Align> for Alignment {
+    fn from(align: Align) -> Self {
+        match align {
+            Align::Left => Self::Left,
+            Align::Center => Self::Center,
+            Align::Right => Self::Right,
+        }
+    }
 }
 
 impl Format {
@@ -682,21 +740,15 @@ mod tests {
         format(&mut s, Some("나 가"), all).unwrap();
         let saved = call(&mut s, "save", json!({ "doc_id": 1 })).unwrap();
         call(&mut s, "open", json!({ "path": saved["path"] })).unwrap();
-        let d = s.document(2).unwrap().store.snapshot();
-        let p = d.paragraphs()[0];
-        assert_eq!(d.styles.layout(p).align, Some(Align::Center));
-        let bold: Vec<_> = p
-            .inlines
-            .iter()
-            .filter_map(|i| match i {
-                model::Inline::Text { text, format } => {
-                    let f = d.styles.resolve(None, format);
-                    (f.bold == Some(true)).then_some((text.as_str(), f.color, f.half_points))
-                }
-                model::Inline::Opaque { .. } => None,
-            })
-            .collect();
-        assert_eq!(bold, [("나 가", Some(0xc00000), Some(21))]);
+        let read = call(&mut s, "read", json!({ "doc_id": 2, "formats": true })).unwrap();
+        let p = &read["paragraphs"][0];
+        assert_eq!(p["align"], "center");
+        let pieces = p["formats"].as_array().unwrap();
+        let changed = json!({ "text": "나 가", "bold": true, "color": "C00000", "size": 10.5 });
+        assert_eq!(pieces.iter().filter(|p| p["bold"] == true).count(), 1);
+        assert!(pieces.contains(&changed));
+        let text: String = pieces.iter().filter_map(|p| p["text"].as_str()).collect();
+        assert_eq!(p["text"], text);
     }
 
     #[test]
