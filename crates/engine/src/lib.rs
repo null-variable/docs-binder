@@ -89,6 +89,24 @@ impl Store {
         Ok(self.current.version)
     }
 
+    /// Commits like `commit`, but as part of the last undo step, so typing undoes in groups.
+    pub fn extend(&mut self, tx: Transaction) -> Result<u64, CommitError> {
+        let Some(mut step) = self.undo.pop_if(|step| step.origin == tx.origin) else {
+            return self.commit(tx);
+        };
+        let result = self.commit(tx);
+        if result.is_ok()
+            && let Some(newer) = self.undo.pop()
+        {
+            // An inverse restores a whole paragraph, so the older one already covers its paragraph.
+            let old: Vec<NodeId> = step.ops.iter().map(Op::node).collect();
+            step.ops
+                .extend(newer.ops.into_iter().filter(|op| !old.contains(&op.node())));
+        }
+        self.undo.push(step);
+        result
+    }
+
     /// Undoes the last transaction and returns who made it.
     pub fn undo(&mut self) -> Result<Option<Origin>, CommitError> {
         let Some(step) = self.undo.pop() else {
@@ -269,6 +287,26 @@ mod tests {
     }
 
     #[test]
+    fn extended_step_undoes_at_once() {
+        let mut s = store(&["", "b"]);
+        s.commit(edit(1, 0..1, "c", 0)).unwrap();
+        s.commit(edit(0, 0..0, "x", 1)).unwrap();
+        s.extend(edit(0, 1..1, "y", 2)).unwrap();
+        assert!(s.extend(edit(0, 9..9, "z", 3)).is_err());
+        s.undo().unwrap();
+        let texts = |s: &Store| {
+            s.snapshot()
+                .paragraphs()
+                .iter()
+                .map(|p| p.text())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(texts(&s), ["", "c"]);
+        s.redo().unwrap();
+        assert_eq!(texts(&s), ["xy", "c"]);
+    }
+
+    #[test]
     fn failed_transaction_changes_nothing() {
         let mut s = store(&["one"]);
         let mut tx = edit(0, 0..1, "x", 0);
@@ -303,16 +341,16 @@ mod tests {
         #[test]
         fn undo_all_then_redo_all(
             edits in prop::collection::vec(
-                (0u64..2, 0usize..12, 0usize..4, "[a가\u{301}\u{1F1F0}]{0,3}"),
+                (0u64..2, 0usize..12, 0usize..4, "[a가\u{301}\u{1F1F0}]{0,3}", any::<bool>()),
                 1..30,
             )
         ) {
             let mut s = store(&["hello", "안녕하세요"]);
             let original = s.snapshot().blocks.clone();
-            for (node, start, len, text) in edits {
-                let version = s.snapshot().version;
+            for (node, start, len, text, extend) in edits {
+                let tx = edit(node, start..start + len, &text, s.snapshot().version);
                 // Out-of-range edits are rejected and must leave no trace.
-                let _ = s.commit(edit(node, start..start + len, &text, version));
+                let _ = if extend { s.extend(tx) } else { s.commit(tx) };
             }
             let edited = s.snapshot().blocks.clone();
             while s.undo().unwrap().is_some() {}
