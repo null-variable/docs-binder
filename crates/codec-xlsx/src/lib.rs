@@ -26,6 +26,19 @@ pub enum XlsxError {
 
 type Result<T> = std::result::Result<T, XlsxError>;
 
+/// Whether the file is a package with sheets. Does not unpack them.
+pub fn is_workbook(bytes: Vec<u8>) -> bool {
+    let relations = || {
+        let mut package = Package::open(bytes)?;
+        let main = package.main_part()?;
+        package.relations(&main)
+    };
+    relations().is_ok_and(|all| {
+        all.iter()
+            .any(|r| r.is("/worksheet") || r.is("/chartsheet"))
+    })
+}
+
 pub fn read(bytes: Vec<u8>) -> Result<Workbook> {
     let mut package = Package::open(bytes)?;
     let main = package.main_part()?;
@@ -633,6 +646,18 @@ mod tests {
         assert_eq!(heights, [330, 600, 330, 0, 330]);
         let at = |row, column| At { row, column };
         assert_eq!(first.merged, [(at(0, 0), at(1, 2))]);
+    }
+
+    #[test]
+    fn workbooks_are_told_apart_from_other_files() {
+        assert!(is_workbook(workbook("")));
+        assert!(!is_workbook(b"%PDF-1.7".to_vec()));
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("_rels/.rels", SimpleFileOptions::default())
+            .unwrap();
+        let relations = r#"<Relationships><Relationship Id="a" Type="x/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        zip.write_all(relations.as_bytes()).unwrap();
+        assert!(!is_workbook(zip.finish().unwrap().into_inner()));
     }
 
     #[test]

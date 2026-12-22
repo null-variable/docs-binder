@@ -10,7 +10,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+calc = { path = "../calc" }
 codec-pdf = { path = "../codec-pdf" }
+codec-xlsx = { path = "../codec-xlsx" }
 commands = { path = "../commands" }
 engine = { path = "../engine" }
 futures = "0.3"

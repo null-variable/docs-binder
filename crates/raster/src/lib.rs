@@ -17,7 +17,8 @@ use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith, image::Content, image::Image},
     zeno::{self, Angle, Vector},
 };
-use tiny_skia::{Color, Paint, Pixmap, Rect, Transform};
+pub use tiny_skia::Pixmap;
+use tiny_skia::{Color, Paint, Rect, Transform};
 
 /// Width and height of a tile in pixels.
 pub const TILE: u32 = 256;

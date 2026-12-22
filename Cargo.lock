@@ -4663,6 +4663,7 @@ name = "raster"
 version = "0.1.0"
 dependencies = [
  "codec-docx",
+ "codec-xlsx",
  "fontdb 0.24.0",
  "layout",
  "model",
@@ -6966,7 +6967,9 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 name = "workspace"
 version = "0.1.0"
 dependencies = [
+ "calc",
  "codec-pdf",
+ "codec-xlsx",
  "commands",
  "engine",
  "futures",
