@@ -10,11 +10,12 @@ use gpui::{Global, RenderImage};
 use image::{Frame, RgbaImage};
 use layout::{
     fonts::Fonts,
+    grid,
     pages::{Cache, Item, Page, pages},
 };
-use model::{Document, Inline, NodeId, OBJECT, OpaqueKind};
+use model::{Document, Inline, NodeId, OBJECT, OpaqueKind, grid::Workbook};
 use raster::{
-    CpuRasterizer, TILE, TileRasterizer,
+    CpuRasterizer, Pixmap, TILE, TileRasterizer,
     cache::{TileCache, TileKey, content},
 };
 
@@ -84,6 +85,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn image(tile: Pixmap) -> Option<Arc<RenderImage>> {
+    let mut data = tile.take();
+    // GPUI takes blue first.
+    for pixel in data.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let image = RgbaImage::from_raw(TILE, TILE, data)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
+}
+
 /// Where the objects of each paragraph are in its text. Page breaks are not visible.
 fn objects(document: &Document) -> HashMap<NodeId, Vec<usize>> {
     let mut found: HashMap<NodeId, Vec<usize>> = HashMap::new();
@@ -151,14 +162,34 @@ impl Engine {
             };
             let dpi = f32::from_bits(key.dpi);
             let tile = rasterizer.tile(&sheet.page, fonts, dpi, key.column, key.row);
-            let mut data = tile.take();
-            // GPUI takes blue first.
-            for pixel in data.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-            }
-            if let Some(image) = RgbaImage::from_raw(TILE, TILE, data) {
-                drawn.push((*key, Arc::new(RenderImage::new(vec![Frame::new(image)]))));
-            }
+            drawn.extend(image(tile).map(|image| (*key, image)));
+        }
+        drawn
+    }
+
+    /// Draws tiles of the sheets of a workbook, whose numbers are the pages of the keys.
+    pub fn draw_cells(
+        &self,
+        book: &Workbook,
+        tiles: &[TileKey],
+    ) -> Vec<(TileKey, Arc<RenderImage>)> {
+        let mut tools = lock(&self.tools);
+        let Tools { fonts, rasterizer } = &mut *tools;
+        let fonts = fonts.get_or_insert_with(Fonts::system);
+        let mut drawn = Vec::new();
+        for key in tiles {
+            let Some(sheet) = book.sheets.get(key.page) else {
+                continue;
+            };
+            let dpi = f32::from_bits(key.dpi);
+            // 7200 layout units are an inch.
+            let side = f64::from(TILE) * 7200. / f64::from(dpi);
+            let start = |tile: u32| (f64::from(tile) * side).round() as u64;
+            let origin = (start(key.column), start(key.row));
+            let side = side.ceil() as i32;
+            let page = grid::area(book, sheet, origin, (side, side), fonts);
+            let tile = rasterizer.area(&page, fonts, dpi, (0, 0), (TILE, TILE));
+            drawn.extend(image(tile).map(|image| (*key, image)));
         }
         drawn
     }

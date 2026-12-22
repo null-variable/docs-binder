@@ -1,6 +1,7 @@
 //! The desktop app: one window per document, with AI suggestions to review beside it.
 
 mod document_view;
+mod grid_view;
 #[cfg(unix)]
 mod instance;
 mod pdf_view;
@@ -23,6 +24,8 @@ use gpui::{
     Menu, MenuItem, PathPromptOptions, PromptLevel, Render, TitlebarOptions, Window, WindowBounds,
     WindowOptions, actions, px, size,
 };
+use grid_view::GridView;
+use model::grid::Workbook;
 use pdf_view::PdfView;
 
 // shortcut: UI text is English only, move it to Fluent messages when the Korean UI is added
@@ -80,6 +83,8 @@ actions!(
         CloseFind,
         PageUp,
         PageDown,
+        SheetTop,
+        SheetBottom,
     ]
 );
 
@@ -270,6 +275,24 @@ fn bind_keys(cx: &mut App) {
         ("secondary-c", Box::new(CopyText)),
         ("escape", Box::new(CloseFind)),
     ];
+    let grid: Vec<(&str, Box<dyn Action>)> = vec![
+        ("left", Box::new(Left)),
+        ("right", Box::new(Right)),
+        ("up", Box::new(Up)),
+        ("down", Box::new(Down)),
+        ("shift-left", Box::new(SelectLeft)),
+        ("shift-right", Box::new(SelectRight)),
+        ("shift-up", Box::new(SelectUp)),
+        ("shift-down", Box::new(SelectDown)),
+        ("pageup", Box::new(PageUp)),
+        ("pagedown", Box::new(PageDown)),
+        ("home", Box::new(LineStart)),
+        ("end", Box::new(LineEnd)),
+        ("secondary-up", Box::new(SheetTop)),
+        ("secondary-down", Box::new(SheetBottom)),
+        ("secondary-a", Box::new(SelectAll)),
+        ("secondary-c", Box::new(CopyText)),
+    ];
     let find: Vec<(&str, Box<dyn Action>)> = vec![
         ("backspace", Box::new(Backspace)),
         ("enter", Box::new(FindNext)),
@@ -277,7 +300,12 @@ fn bind_keys(cx: &mut App) {
         ("escape", Box::new(CloseFind)),
     ];
     let mut keys: Vec<_> = everywhere.into_iter().map(|(k, a)| (k, a, None)).collect();
-    for (name, bindings) in [("Document", document), ("Pdf", pdf), ("Find", find)] {
+    for (name, bindings) in [
+        ("Document", document),
+        ("Pdf", pdf),
+        ("Grid", grid),
+        ("Find", find),
+    ] {
         let context: Rc<_> = KeyBindingContextPredicate::parse(name)
             .expect("built-in context")
             .into();
@@ -374,6 +402,7 @@ fn choose_files(session: SharedSession, cx: &mut App) {
 enum Opened {
     Document(Box<OpenDocument>),
     Pdf(Box<Pdf>),
+    Workbook(Box<Workbook>),
 }
 
 /// Goes by the content of the file, not by its extension.
@@ -388,6 +417,15 @@ fn read_file(path: PathBuf) -> Result<Opened, String> {
         let pdf = Pdf::open(bytes).map_err(|e| e.to_string())?;
         return Ok(Opened::Pdf(Box::new(pdf)));
     }
+    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+    if codec_xlsx::is_workbook(bytes.clone()) {
+        let book = codec_xlsx::read(bytes).map_err(|e| e.to_string())?;
+        if book.sheets.is_empty() {
+            return Err("the workbook has no sheets".into());
+        }
+        return Ok(Opened::Workbook(Box::new(book)));
+    }
+    drop(bytes);
     let document = OpenDocument::read(path).map_err(|e| e.to_string())?;
     Ok(Opened::Document(Box::new(document)))
 }
@@ -437,6 +475,12 @@ async fn open_all(files: Vec<PathBuf>, session: SharedSession, cx: &mut AsyncApp
             Ok(Opened::Pdf(pdf)) => {
                 show(cx, move |window, cx| {
                     cx.new(|cx| PdfView::new(*pdf, &title, window, cx))
+                })
+                .await
+            }
+            Ok(Opened::Workbook(book)) => {
+                show(cx, move |window, cx| {
+                    cx.new(|cx| GridView::new(*book, &title, window, cx))
                 })
                 .await
             }

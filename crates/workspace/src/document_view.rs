@@ -860,9 +860,10 @@ impl Render for DocumentView {
 
 pub(crate) fn button(
     id: impl Into<gpui::ElementId>,
-    label: &'static str,
+    label: impl Into<SharedString>,
     primary: bool,
 ) -> Stateful<Div> {
+    let label = label.into();
     let (background, color) = if primary {
         (TEXT, SURFACE)
     } else {
@@ -871,7 +872,7 @@ pub(crate) fn button(
     div()
         .id(id)
         .role(Role::Button)
-        .aria_label(label)
+        .aria_label(label.clone())
         .tab_index(0)
         .flex_none()
         .px(px(10.))

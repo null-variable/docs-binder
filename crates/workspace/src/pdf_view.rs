@@ -42,8 +42,8 @@ const CURRENT: u32 = 0xff8c0099;
 /// A place between two characters: the page and how many characters are before it.
 type Place = (usize, usize);
 
-/// Tiles of PDFs share a cache with those of documents, whose ids count up from 1.
-fn next_id() -> u64 {
+/// Tiles of PDFs and workbooks share a cache with those of documents, whose ids count up from 1.
+pub(crate) fn next_id() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(1 << 63);
     LAST.fetch_add(1, Ordering::Relaxed)
 }
