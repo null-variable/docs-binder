@@ -19,7 +19,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut fonts = Fonts::system();
     let fonts_read = start.elapsed();
     let start = Instant::now();
-    let pages = pages(file.document(), &mut fonts);
+    let pages = pages(file.document(), &mut fonts, &mut Default::default());
     let laid_out = start.elapsed();
     let page = number.checked_sub(1).and_then(|i| pages.get(i));
     let page = page.ok_or_else(|| format!("the document has {} pages", pages.len()))?;

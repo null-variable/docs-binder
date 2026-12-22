@@ -7,7 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use layout::{fonts::Fonts, pages::pages};
+use layout::{
+    fonts::Fonts,
+    pages::{Cache, pages},
+};
 use model::{Block, Document, Inline, NodeId, Paragraph, ParagraphFormat, RunFormat, Styles};
 use raster::{CpuRasterizer, TILE, TileRasterizer, size};
 
@@ -31,15 +34,22 @@ fn main() -> Result<(), Box<dyn Error>> {
             format: ParagraphFormat::default(),
         }))
     };
-    let document = Document {
+    let mut document = Document {
         version: 0,
         blocks: (1..=PAGES * 16).map(block).collect(),
         styles: Arc::new(Styles::default()),
     };
     let mut fonts = Fonts::system();
+    let mut cache = Cache::default();
     let start = Instant::now();
-    let pages = pages(&document, &mut fonts);
-    println!("layout: {} pages in {:?}", pages.len(), start.elapsed());
+    let first = pages(&document, &mut fonts, &mut cache);
+    println!("layout: {} pages in {:?}", first.len(), start.elapsed());
+    if let Block::Paragraph(p) = Arc::make_mut(&mut document.blocks[0]) {
+        p.inlines.clear();
+    }
+    let start = Instant::now();
+    let pages = pages(&document, &mut fonts, &mut cache);
+    println!("layout after an edit: {:?}", start.elapsed());
     if pages.len() < PAGES {
         return Err(format!("only {} pages, add more text", pages.len()).into());
     }

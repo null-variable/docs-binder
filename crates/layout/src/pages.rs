@@ -1,6 +1,6 @@
 //! Divides a document into pages.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use model::{Block, Document, NodeId, Section, Styles, Table};
 
@@ -25,7 +25,7 @@ pub enum Item {
         node: NodeId,
         x: i32,
         y: i32,
-        line: Line,
+        line: Arc<Line>,
     },
     /// A filled black rectangle.
     Rule {
@@ -73,8 +73,65 @@ struct RowBox {
     keep_whole: bool,
 }
 
-pub fn pages(document: &Document, fonts: &mut Fonts) -> Vec<Page> {
+struct Cached {
+    block: Arc<Block>,
+    lines: Vec<Arc<Line>>,
+    round: u64,
+}
+
+/// Lines of the paragraphs laid out last, so that an edit breaks only what it changed.
+/// Belongs to one document and one set of fonts.
+#[derive(Default)]
+pub struct Cache {
+    styles: Arc<Styles>,
+    /// By paragraph and the width it was given.
+    paragraphs: HashMap<(NodeId, i32), Cached>,
+    round: u64,
+}
+
+impl Cache {
+    fn start(&mut self, styles: &Arc<Styles>) {
+        // Equal pointers are compared first, so this is cheap while the styles stay.
+        if self.styles != *styles {
+            self.paragraphs.clear();
+            self.styles = styles.clone();
+        }
+        self.round += 1;
+    }
+
+    /// Forgets paragraphs that are gone.
+    fn finish(&mut self) {
+        let round = self.round;
+        self.paragraphs.retain(|_, cached| cached.round == round);
+    }
+
+    /// `block` has to be a paragraph.
+    fn lines(&mut self, block: &Arc<Block>, width: i32, fonts: &mut Fonts) -> Vec<Arc<Line>> {
+        let Block::Paragraph(p) = &**block else {
+            return Vec::new();
+        };
+        if let Some(cached) = self.paragraphs.get_mut(&(p.id, width))
+            && cached.block == *block
+        {
+            cached.round = self.round;
+            return cached.lines.clone();
+        }
+        let lines = paragraph(p, &self.styles, width, fonts);
+        let lines: Vec<_> = lines.into_iter().map(Arc::new).collect();
+        let cached = Cached {
+            block: block.clone(),
+            lines: lines.clone(),
+            round: self.round,
+        };
+        self.paragraphs.insert((p.id, width), cached);
+        lines
+    }
+}
+
+// shortcut: all pages are filled again after an edit, stop at the first unchanged page when that is too slow
+pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<Page> {
     let styles = &document.styles;
+    cache.start(styles);
     let mut flow = Flow::new(styles.last_section);
     let mut is_first = true;
     let ends_section = |b: &Arc<Block>| matches!(&**b, Block::Paragraph(p) if p.ends_section);
@@ -94,24 +151,32 @@ pub fn pages(document: &Document, fonts: &mut Fonts) -> Vec<Page> {
         for block in blocks {
             match &**block {
                 Block::Paragraph(_) => {
-                    flow.place(pieces(std::slice::from_ref(block), styles, width, fonts));
+                    let block = std::slice::from_ref(block);
+                    flow.place(pieces(block, styles, width, fonts, cache));
                 }
-                Block::Table(t) => flow.table(rows(t, styles, width, fonts)),
+                Block::Table(t) => flow.table(rows(t, styles, width, fonts, cache)),
             }
         }
     }
+    cache.finish();
     flow.pages
 }
 
 /// Lays out blocks below each other, starting at the left edge.
-fn pieces(blocks: &[Arc<Block>], styles: &Styles, width: i32, fonts: &mut Fonts) -> Vec<Piece> {
+fn pieces(
+    blocks: &[Arc<Block>],
+    styles: &Styles,
+    width: i32,
+    fonts: &mut Fonts,
+    cache: &mut Cache,
+) -> Vec<Piece> {
     let mut out = Vec::new();
     for block in blocks {
         let p = match &**block {
             Block::Paragraph(p) => p,
             Block::Table(t) => {
                 // shortcut: rows of a table inside a cell are not split, split them when a document shows it
-                for row in rows(t, styles, width, fonts) {
+                for row in rows(t, styles, width, fonts, cache) {
                     let (items, height, _) = fill(row.cells, i32::MAX, true);
                     out.push(Piece {
                         before: 0,
@@ -127,7 +192,7 @@ fn pieces(blocks: &[Arc<Block>], styles: &Styles, width: i32, fonts: &mut Fonts)
         };
         let format = styles.layout(p);
         let space = |v: Option<u32>| v.unwrap_or(0) as i32 * TWIP;
-        let lines = paragraph(p, styles, width, fonts);
+        let lines = cache.lines(block, width, fonts);
         let count = lines.len();
         for (i, line) in lines.into_iter().enumerate() {
             out.push(Piece {
@@ -172,7 +237,13 @@ fn columns(t: &Table, width: i32) -> Vec<i32> {
     columns
 }
 
-fn rows(t: &Table, styles: &Styles, width: i32, fonts: &mut Fonts) -> Vec<RowBox> {
+fn rows(
+    t: &Table,
+    styles: &Styles,
+    width: i32,
+    fonts: &mut Fonts,
+    cache: &mut Cache,
+) -> Vec<RowBox> {
     let columns = columns(t, width);
     let sum = |widths: &[i32]| widths.iter().fold(0i32, |a, w| a.saturating_add(*w));
     // Grid columns in which a row goes on with a cell from above.
@@ -204,7 +275,13 @@ fn rows(t: &Table, styles: &Styles, width: i32, fonts: &mut Fonts) -> Vec<RowBox
             cells.push(CellBox {
                 x: sum(&columns[..at]),
                 width,
-                pieces: pieces(blocks, styles, (width - 2 * CELL_MARGIN).max(0), fonts),
+                pieces: pieces(
+                    blocks,
+                    styles,
+                    (width - 2 * CELL_MARGIN).max(0),
+                    fonts,
+                    cache,
+                ),
                 top: !cell.continues || i == 0,
                 bottom: !below.contains(&at),
             });
@@ -489,7 +566,7 @@ mod tests {
             Item::Line { node, y, .. } => Some((node.0, *y)),
             Item::Rule { .. } => None,
         };
-        pages(&document, &mut fonts)
+        pages(&document, &mut fonts, &mut Cache::default())
             .iter()
             .map(|page| page.items.iter().filter_map(line).collect())
             .collect()
@@ -532,6 +609,45 @@ mod tests {
         let pages = lines(blocks, Styles::default());
         assert_eq!(pages[0][0], (1, 1000));
         assert_eq!(pages[1], [(2, 500)]);
+    }
+
+    #[test]
+    fn only_changed_paragraphs_are_broken_again() {
+        let block = |id, s: &str| Arc::new(Block::Paragraph(text(id, s)));
+        let mut document = Document {
+            version: 0,
+            blocks: vec![block(1, "a"), block(2, "b"), block(3, "c")],
+            styles: Arc::new(Styles {
+                last_section: section(),
+                ..Styles::default()
+            }),
+        };
+        let mut fonts = Fonts::new(fontdb::Database::new());
+        let mut cache = Cache::default();
+        let line = |pages: &[Page], node| {
+            let mut items = pages.iter().flat_map(|p| &p.items);
+            items.find_map(|item| match item {
+                Item::Line { node: n, line, .. } if n.0 == node => Some(line.clone()),
+                _ => None,
+            })
+        };
+        let before = pages(&document, &mut fonts, &mut cache);
+        document.blocks[1] = block(2, "b\nb\nb\nb");
+        document.blocks.remove(0);
+        let after = pages(&document, &mut fonts, &mut cache);
+        assert_eq!(after, pages(&document, &mut fonts, &mut Cache::default()));
+        let is_same =
+            |node| Arc::ptr_eq(&line(&before, node).unwrap(), &line(&after, node).unwrap());
+        assert!(is_same(3));
+        assert!(!is_same(2));
+        assert_eq!(cache.paragraphs.len(), 2);
+
+        // Other styles may change any paragraph.
+        let mut styles = (*document.styles).clone();
+        styles.default.half_points = Some(40);
+        document.styles = Arc::new(styles);
+        let larger = pages(&document, &mut fonts, &mut cache);
+        assert_eq!(line(&larger, 3).unwrap().height, 2600);
     }
 
     #[test]
