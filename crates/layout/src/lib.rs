@@ -32,6 +32,27 @@ pub struct Line {
     /// What follows goes on a new page.
     pub ends_page: bool,
     pub runs: Vec<GlyphRun>,
+    /// Byte offset and left edge of each character, from the left edge of the paragraph's area.
+    stops: Vec<(usize, i32)>,
+    /// Where the last character ends.
+    end: i32,
+}
+
+impl Line {
+    /// Where the caret before the character at `index` goes.
+    pub fn x(&self, index: usize) -> i32 {
+        let i = self.stops.partition_point(|(at, _)| *at < index);
+        self.stops.get(i).map_or(self.end, |(_, x)| *x)
+    }
+
+    /// The offset whose caret is closest to `x`. In front of a line break rather than after it.
+    pub fn index_at(&self, x: i32) -> usize {
+        let stops = self.stops.iter().copied();
+        stops
+            .chain([(self.range.end, self.end)])
+            .min_by_key(|(_, stop)| stop.abs_diff(x))
+            .map_or(self.range.start, |(at, _)| at)
+    }
 }
 
 /// Glyphs of one font, size and look within a line.
@@ -138,6 +159,13 @@ pub fn paragraph(p: &Paragraph, styles: &Styles, width: i32, fonts: &mut Fonts) 
     shaped.lines(&text, &format, width, empty)
 }
 
+/// Whether text in this color shows on white paper.
+// shortcut: light text is drawn black, drop this when shading behind text is drawn
+fn readable(color: u32) -> bool {
+    let [_, r, g, b] = color.to_be_bytes().map(u32::from);
+    r * 299 + g * 587 + b * 114 < 200_000
+}
+
 fn find(fonts: &mut Fonts, format: &CharFormat, east_asian: bool) -> Option<FaceId> {
     let default = if east_asian {
         "바탕"
@@ -172,7 +200,7 @@ impl Shaped {
             size,
             embolden: format.bold == Some(true) && !is_bold,
             slant: format.italic == Some(true) && !is_italic,
-            color: format.color.unwrap_or(0),
+            color: format.color.filter(|c| readable(*c)).unwrap_or(0),
             underline: format.underline == Some(true),
             strike: format.strike == Some(true),
             ascent,
@@ -316,12 +344,22 @@ impl Shaped {
 
             let ends_page = atoms.last().is_some_and(|a| a.kind == Kind::PageBreak);
             let (baseline, height) = self.height(atoms, empty, format.line_spacing);
+            let room = (edge - left).max(0);
+            let end_x = match (placed.last(), format.align.unwrap_or_default()) {
+                (Some((x, advance)), _) => x + advance,
+                (None, Align::Center) => left + room / 2,
+                (None, Align::Right) => left + room,
+                (None, Align::Left | Align::Justify) => left,
+            };
+            let stops = atoms.iter().zip(&placed).map(|(a, (x, _))| (a.at, *x));
             lines.push(Line {
                 range: at(start)..at(end),
                 height,
                 baseline,
                 ends_page,
                 runs: self.glyph_runs(atoms, &placed),
+                stops: stops.collect(),
+                end: end_x,
             });
             start = end;
             // A line break at the very end is followed by an empty line, a page break is not.
@@ -521,6 +559,37 @@ mod tests {
         assert_eq!((line.height, line.baseline), (2600, 2300));
         let tab = &lines("a\tb", 9000, ParagraphFormat::default())[0];
         assert_eq!(tab.runs[0].width, TAB + 500);
+    }
+
+    #[test]
+    fn carets_are_found_where_they_are_drawn() {
+        for align in [Align::Left, Align::Center, Align::Right, Align::Justify] {
+            let format = ParagraphFormat {
+                align: Some(align),
+                ..ParagraphFormat::default()
+            };
+            let lines = lines("가 b\tc 가나\n", 5000, format);
+            for line in &lines {
+                for (at, x) in &line.stops {
+                    assert_eq!((line.x(*at), line.index_at(*x)), (*x, *at), "{align:?}");
+                }
+            }
+            // A click past the end stays in front of the line break.
+            let broken = &lines[lines.len() - 2];
+            assert_eq!(broken.index_at(9000), broken.range.end - 1);
+        }
+        let empty = |align| {
+            let align = Some(align);
+            let format = ParagraphFormat {
+                align,
+                ..ParagraphFormat::default()
+            };
+            lines("", 5000, format)[0].x(0)
+        };
+        assert_eq!(
+            [Align::Left, Align::Center, Align::Right].map(empty),
+            [0, 2500, 5000]
+        );
     }
 
     #[test]

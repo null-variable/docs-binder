@@ -15,10 +15,11 @@ engine = { path = "../engine" }
 futures = "0.3"
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
-icu_segmenter = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+image = { version = "0.25.10", default-features = false }
 layout = { path = "../layout" }
 mcp-server = { path = "../mcp-server" }
 model = { path = "../model" }
+raster = { path = "../raster" }
 unicode-segmentation = "1"
 
 [dev-dependencies]

@@ -4,12 +4,11 @@
 
 use std::{collections::HashMap, ops::Range};
 
-use super::run_text::RunLayout;
 use engine::{CommitError, Origin, Store, Transaction};
 use gpui::{
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, IntoElement,
     MouseDownEvent, MouseMoveEvent, Pixels, Point, SharedString, UTF16Selection, Window, canvas,
-    fill, point, prelude::*, px, rgb, rgba,
+    point, prelude::*, px,
 };
 use layout::names::{font_of, scripts};
 use model::{
@@ -18,9 +17,9 @@ use model::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::{ACCENT, DocumentView, TEXT};
+use super::{AI, DocumentView, RED};
 
-const SELECTION: u32 = 0x2563eb33;
+pub(super) const SELECTION: u32 = 0x2563eb33;
 
 /// A selection from the anchor to the head, as byte offsets into the text of their paragraphs.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -155,7 +154,7 @@ impl Offsets {
         }
     }
 
-    fn paragraph(&self, i: usize) -> usize {
+    pub fn paragraph(&self, i: usize) -> usize {
         if i <= self.hidden.start {
             i
         } else if i < self.hidden.start + self.added {
@@ -179,32 +178,22 @@ pub(super) struct Editing {
     typing: Option<Typing>,
     /// Format chosen at the caret for the text typed next.
     next_format: Option<CharFormat>,
-    /// Paragraphs on screen in the last frame.
-    pub painted: HashMap<NodeId, (RunLayout, Offsets)>,
 }
 
-impl Editing {
-    pub fn composition_in(&self, node: NodeId) -> Option<(Range<usize>, &Composition)> {
-        let caret = self.caret.filter(|c| c.node == node)?;
-        Some((caret.range(), self.composition.as_ref()?))
-    }
+/// The document with what is only shown: text being composed and suggested changes.
+pub(super) struct Shown {
+    pub document: Document,
+    pub offsets: HashMap<NodeId, Offsets>,
+    /// Text that a suggestion adds.
+    pub suggested: HashMap<NodeId, Range<usize>>,
+}
 
-    /// The paragraph as it will be when the composition is committed.
-    pub fn composed(&self, p: &Paragraph) -> Option<Paragraph> {
-        let (range, composition) = self.composition_in(p.id)?;
-        let text = p.text();
-        let start = &text[..range.start];
-        let at = count(start);
-        let end = count(&[start, &composition.text].concat());
-        let mut composed = p.clone();
-        composed.inlines = p
-            .replaced(at..at + count(&text[range]), &composition.text)
-            .ok()?;
-        if let Some(changes) = self.next_format.clone() {
-            composed.inlines = composed.formatted(at..end, changes).ok()?;
-        }
-        Some(composed)
-    }
+/// What to draw over the text, as offsets in the shown text.
+#[derive(Default)]
+pub(super) struct Marks {
+    pub caret: Option<(NodeId, usize)>,
+    pub selected: HashMap<NodeId, Range<usize>>,
+    pub is_composing: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -365,6 +354,104 @@ impl DocumentView {
     fn set_caret(&mut self, caret: Option<Caret>) {
         self.editing.selected = caret.map_or(Vec::new(), |c| selected_spans(&self.document, c));
         self.editing.caret = caret;
+        self.update_marks();
+    }
+
+    pub(super) fn shown(&self) -> Shown {
+        let mut shown = Shown {
+            document: (*self.document).clone(),
+            offsets: HashMap::new(),
+            suggested: HashMap::new(),
+        };
+        if let (Some(caret), Some(composition)) = (self.editing.caret, &self.editing.composition) {
+            let (node, range) = (caret.node, caret.range());
+            let text = self.paragraph_text(node);
+            let start = &text[..range.start];
+            let at = count(start);
+            let replaced = Op::ReplaceText {
+                node,
+                range: at..at + count(&text[range.clone()]),
+                text: composition.text.clone(),
+            };
+            if shown.document.apply(replaced).is_ok() {
+                let underline = CharFormat {
+                    underline: Some(true),
+                    ..CharFormat::default()
+                };
+                let changes = self.editing.next_format.clone().unwrap_or_default();
+                // Only the look depends on it.
+                let _ = shown.document.apply(Op::Format {
+                    node,
+                    range: at..count(&[start, &composition.text].concat()),
+                    changes: changes.with(underline),
+                });
+                let added = composition.text.len();
+                let hidden = range;
+                shown.offsets.insert(node, Offsets { hidden, added });
+            }
+        }
+        let edits = self.changes.iter().filter_map(|c| c.edits.as_ref().ok());
+        for (node, d) in edits.flatten() {
+            let node = *node;
+            // Of several suggestions for a paragraph the first one is shown.
+            if shown.offsets.contains_key(&node) {
+                continue;
+            }
+            let kept = [&*d.before, &d.removed].concat();
+            let (start, at) = (count(&d.before), count(&kept));
+            let end = count(&[&*kept, &d.added].concat());
+            let inserted = Op::ReplaceText {
+                node,
+                range: at..at,
+                text: d.added.clone(),
+            };
+            // Fails for a paragraph that the suggestion adds.
+            if shown.document.apply(inserted).is_err() {
+                continue;
+            }
+            let mut mark = |range: Range<usize>, color, is_removed| {
+                let changes = CharFormat {
+                    color: Some(color),
+                    strike: Some(is_removed),
+                    underline: Some(!is_removed),
+                    ..CharFormat::default()
+                };
+                // Only the look depends on it.
+                let _ = shown.document.apply(Op::Format {
+                    node,
+                    range,
+                    changes,
+                });
+            };
+            mark(start..at, RED, true);
+            mark(at..end, AI, false);
+            let (at, added) = (kept.len(), d.added.len());
+            let hidden = at..at;
+            shown.offsets.insert(node, Offsets { hidden, added });
+            shown.suggested.insert(node, at..at + added);
+        }
+        shown
+    }
+
+    pub(super) fn marks(&self, offsets: &HashMap<NodeId, Offsets>) -> Marks {
+        let shown = |node, i| offsets.get(&node).map_or(i, |o| o.shown(i));
+        if let (Some(caret), Some(composition)) = (self.editing.caret, &self.editing.composition) {
+            let index = caret.range().start + composition.selected.end;
+            return Marks {
+                caret: Some((caret.node, index)),
+                is_composing: true,
+                ..Marks::default()
+            };
+        }
+        let selected = self.editing.selected.iter();
+        Marks {
+            caret: self.editing.caret.map(|c| (c.node, shown(c.node, c.head))),
+            selected: selected
+                .filter(|(_, range)| !range.is_empty())
+                .map(|(node, r)| (*node, shown(*node, r.start)..shown(*node, r.end)))
+                .collect(),
+            is_composing: false,
+        }
     }
 
     fn selected_in(&self, node: NodeId) -> Range<usize> {
@@ -416,30 +503,6 @@ impl DocumentView {
         cx.notify();
     }
 
-    fn reveal_caret(&self) {
-        let Some(caret) = self.editing.caret else {
-            return;
-        };
-        let view = self.blocks.viewport_bounds();
-        let visible = self
-            .editing
-            .painted
-            .get(&caret.node)
-            .and_then(|(layout, offsets)| {
-                let at = layout.caret(offsets.shown(caret.head))?;
-                Some(at.top() >= view.top() && at.bottom() <= view.bottom())
-            });
-        if visible != Some(true)
-            && let Some(i) = self
-                .document
-                .blocks
-                .iter()
-                .position(|b| b.paragraph(caret.node).is_some())
-        {
-            self.blocks.scroll_to_reveal_item(i);
-        }
-    }
-
     fn neighbour(&self, node: NodeId, forward: bool) -> Option<NodeId> {
         let all = self.document.paragraphs();
         let i = all.iter().position(|p| p.id == node)?;
@@ -469,8 +532,8 @@ impl DocumentView {
 
     fn column(&self, caret: Caret) -> Option<Pixels> {
         self.editing.column.or_else(|| {
-            let (layout, offsets) = self.editing.painted.get(&caret.node)?;
-            Some(layout.caret(offsets.shown(caret.head))?.left())
+            let at = self.pages.offsets(caret.node).shown(caret.head);
+            Some(self.pages.all(caret.node).caret(at)?.left())
         })
     }
 
@@ -502,14 +565,8 @@ impl DocumentView {
         let Some(node) = self.neighbour(caret.node, forward) else {
             return (caret.node, end(caret.node));
         };
-        if let (Some(x), Some((layout, offsets))) = (x, self.editing.painted.get(&node)) {
-            let bounds = layout.bounds();
-            let y = if forward {
-                bounds.top() + px(1.)
-            } else {
-                bounds.bottom() - px(1.)
-            };
-            return (node, offsets.paragraph(layout.index_at(point(x, y))));
+        if let Some(i) = x.and_then(|x| self.pages.all(node).edge(!forward, x)) {
+            return (node, self.pages.offsets(node).paragraph(i));
         }
         let near = if forward {
             0
@@ -520,42 +577,28 @@ impl DocumentView {
     }
 
     fn vertical(&self, caret: Caret, down: bool) -> (NodeId, usize) {
-        let Some((layout, offsets)) = self.editing.painted.get(&caret.node) else {
-            return self.beside(caret, down, None);
-        };
-        let Some(at) = layout.caret(offsets.shown(caret.head)) else {
-            return self.beside(caret, down, None);
-        };
-        let x = self.column(caret).unwrap_or(at.left());
-        let y = if down {
-            at.bottom() + px(1.)
-        } else {
-            at.top() - px(1.)
-        };
-        if y > layout.bounds().top() && y < layout.bounds().bottom() {
-            let i = layout.index_at(point(x, y));
-            (caret.node, offsets.paragraph(i))
-        } else {
-            self.beside(caret, down, Some(x))
+        let offsets = self.pages.offsets(caret.node);
+        let at = offsets.shown(caret.head);
+        let x = self.column(caret);
+        match x.and_then(|x| self.pages.all(caret.node).beside(at, down, x)) {
+            Some(i) => (caret.node, offsets.paragraph(i)),
+            None => self.beside(caret, down, x),
         }
     }
 
     fn line_edge(&self, caret: Caret, end: bool, text: &str) -> usize {
-        let edge = self
-            .editing
-            .painted
-            .get(&caret.node)
-            .and_then(|(layout, offsets)| {
-                let line = layout.line(offsets.shown(caret.head))?;
-                let i = offsets.paragraph(if end { line.end } else { line.start });
-                // The end of a wrapped line is also the start of the next one.
-                let wrapped = end && layout.line(line.end)?.start > line.start;
-                Some(if wrapped {
-                    snap(text, i.saturating_sub(1))
-                } else {
-                    i.min(text.len())
-                })
-            });
+        let lines = self.pages.all(caret.node);
+        let offsets = self.pages.offsets(caret.node);
+        let edge = lines.line(offsets.shown(caret.head)).map(|line| {
+            let i = offsets.paragraph(if end { line.end } else { line.start });
+            // The end of a wrapped line is also the start of the next one.
+            let next = lines.line(line.end);
+            if end && next.is_some_and(|next| next.start > line.start) {
+                snap(text, i.saturating_sub(1))
+            } else {
+                i.min(text.len())
+            }
+        });
         edge.unwrap_or(if end { text.len() } else { 0 })
     }
 
@@ -571,18 +614,17 @@ impl DocumentView {
 
     pub(super) fn mouse_down(
         &mut self,
-        node: NodeId,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Read the position first: committing a composition changes the text under the pointer.
-        let head = self.hit(node, event.position);
+        let hit = self.hit(event.position);
         window.focus(&self.focus, cx);
         if self.finish_composition(cx) {
             window.notify_text_input_changed(&self.focus);
         }
-        if let Some(head) = head {
+        if let Some((node, head)) = hit {
             self.editing.selecting = true;
             self.place(node, head, event.modifiers.shift, cx);
             window.notify_text_selection_changed(&self.focus);
@@ -594,25 +636,10 @@ impl DocumentView {
         if !self.editing.selecting || self.editing.composition.is_some() {
             return;
         }
-        let page = self.blocks.viewport_bounds();
+        let page = self.pages.list.viewport_bounds();
         let y = position.y.min(page.bottom() - px(1.)).max(page.top());
         let position = point(position.x, y);
-        let outside = |at: Pixels, from: Pixels, to: Pixels| (from - at).max(at - to).max(px(0.));
-        let closest = self
-            .editing
-            .painted
-            .iter()
-            .map(|(node, (layout, _))| (*node, layout.bounds()))
-            .filter(|(_, b)| b.bottom() > page.top() && b.top() < page.bottom())
-            .min_by_key(|(_, b)| {
-                (
-                    outside(y, b.top(), b.bottom()),
-                    outside(position.x, b.left(), b.right()),
-                )
-            });
-        if let Some((node, _)) = closest
-            && let Some(head) = self.hit(node, position)
-        {
+        if let Some((node, head)) = self.hit(position) {
             self.place(node, head, true, cx);
         }
     }
@@ -620,7 +647,7 @@ impl DocumentView {
     /// How far to scroll in this frame while selecting past the top or bottom of the page.
     // shortcut: faster on displays with a higher refresh rate, use the frame time when that bothers users
     fn drag_scroll(&self, pointer: Pixels) -> Pixels {
-        let page = self.blocks.viewport_bounds();
+        let page = self.pages.list.viewport_bounds();
         let past = if pointer < page.top() {
             pointer - page.top()
         } else {
@@ -633,9 +660,10 @@ impl DocumentView {
         }
     }
 
-    fn hit(&self, node: NodeId, position: Point<Pixels>) -> Option<usize> {
-        let (layout, offsets) = self.editing.painted.get(&node)?;
-        Some(offsets.paragraph(layout.index_at(position)))
+    fn hit(&self, position: Point<Pixels>) -> Option<(NodeId, usize)> {
+        let hit = self.pages.hit(position)?;
+        // The page on screen may be older than the document.
+        self.document.paragraph(hit.0).is_some().then_some(hit)
     }
 
     /// Commits text that is still being composed. Returns whether there was any.
@@ -663,6 +691,8 @@ impl DocumentView {
         }
         let new = storable(new);
         if start == end && new.is_empty() {
+            // A composition that was given up may still be shown.
+            self.lay_out(cx);
             return;
         }
         let first = count(&text[..start]);
@@ -1054,21 +1084,9 @@ impl DocumentView {
 
     /// The lines of the selection that are drawn in this frame, or the caret without one.
     pub(super) fn selection_on_screen(&self) -> Vec<Bounds<Pixels>> {
-        let painted = |node| self.editing.painted.get(node);
         match self.editing.caret {
-            Some(caret) if caret.is_empty() => painted(&caret.node)
-                .and_then(|(layout, offsets)| layout.caret(offsets.shown(caret.head)))
-                .into_iter()
-                .collect(),
-            _ => self
-                .editing
-                .selected
-                .iter()
-                .filter_map(|(node, range)| Some((painted(node)?, range)))
-                .flat_map(|((layout, offsets), range)| {
-                    layout.selection(offsets.shown(range.start)..offsets.shown(range.end))
-                })
-                .collect(),
+            Some(caret) if caret.is_empty() => self.pages.caret().into_iter().collect(),
+            _ => self.pages.selection(),
         }
     }
 
@@ -1167,52 +1185,6 @@ impl DocumentView {
         }
     }
 
-    /// Draws the selection and caret of a paragraph and records its layout for hit testing.
-    pub(super) fn caret_layer(
-        &self,
-        node: NodeId,
-        layout: RunLayout,
-        offsets: Offsets,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let view = cx.entity();
-        let focus = self.focus.clone();
-        let caret = self.editing.caret.filter(|c| c.node == node);
-        let selected = self.selected_in(node);
-        let composed = self.editing.composition.as_ref().map(|c| c.selected.end);
-        canvas(
-            {
-                let (layout, offsets) = (layout.clone(), offsets.clone());
-                move |_, _, cx| {
-                    view.update(cx, |this, _| {
-                        this.editing.painted.insert(node, (layout, offsets))
-                    });
-                }
-            },
-            move |_, _, window, _| {
-                // Also without focus: the format bar acts on the selection while it has the focus.
-                if composed.is_none() && !selected.is_empty() {
-                    let range = offsets.shown(selected.start)..offsets.shown(selected.end);
-                    for bounds in layout.selection(range) {
-                        window.paint_quad(fill(bounds, rgba(SELECTION)));
-                    }
-                }
-                if focus.is_focused(window) {
-                    let head = caret.map(|caret| match composed {
-                        Some(end) => selected.start + end,
-                        None => offsets.shown(caret.head),
-                    });
-                    if let Some(bounds) = head.and_then(|head| layout.caret(head)) {
-                        let color = if composed.is_some() { ACCENT } else { TEXT };
-                        window.paint_quad(fill(bounds, rgb(color)));
-                    }
-                }
-            },
-        )
-        .absolute()
-        .size_full()
-    }
-
     /// Connects the platform's text input to this view while the document has focus.
     pub(super) fn input_layer(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let view = cx.entity();
@@ -1231,7 +1203,7 @@ impl DocumentView {
                     window.on_next_frame(move |window, cx| {
                         let pointer = window.mouse_position();
                         this.update(cx, |this, cx| {
-                            this.blocks.scroll_by(this.drag_scroll(pointer.y));
+                            this.pages.list.scroll_by(this.drag_scroll(pointer.y));
                             this.drag_to(pointer, cx);
                         });
                     });
@@ -1273,12 +1245,12 @@ impl DocumentView {
     }
 
     fn input_position(&self, i: usize) -> Option<Bounds<Pixels>> {
-        let (layout, offsets) = self.editing.painted.get(&self.editing.caret?.node)?;
+        let node = self.editing.caret?.node;
         let i = match self.editing.composition {
             Some(_) => i,
-            None => offsets.shown(i),
+            None => self.pages.offsets(node).shown(i),
         };
-        layout.caret(i)
+        self.pages.visible(node).caret(i)
     }
 }
 
@@ -1365,6 +1337,8 @@ impl EntityInputHandler for DocumentView {
         if text.is_empty() {
             return self.replace(target, "", cx);
         }
+        // The composed text is not laid out yet.
+        self.pages.outdated = true;
         if let Some(mut caret) = self.editing.caret {
             (caret.anchor, caret.head) = (target.start, target.end);
             self.set_caret(Some(caret));
@@ -1374,7 +1348,7 @@ impl EntityInputHandler for DocumentView {
             None => text.len()..text.len(),
         };
         self.editing.composition = Some(Composition { text, selected });
-        self.blocks.remeasure();
+        self.lay_out(cx);
         self.reveal_caret();
         cx.notify();
     }
@@ -1397,12 +1371,12 @@ impl EntityInputHandler for DocumentView {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         let (text, marked) = self.input_text()?;
-        let (layout, offsets) = self.editing.painted.get(&self.editing.caret?.node)?;
-        let i = layout.index_at(position);
+        let node = self.editing.caret?.node;
+        let i = self.pages.visible(node).index_at(position);
         let i = if marked.is_some() {
             i
         } else {
-            offsets.paragraph(i)
+            self.pages.offsets(node).paragraph(i)
         };
         Some(to_utf16(&text, snap(&text, i)))
     }
