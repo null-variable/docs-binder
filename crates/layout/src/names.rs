@@ -4,8 +4,8 @@ use std::ops::Range;
 
 use model::CharFormat;
 
-/// Localized names of the same font.
-const SAME: [[&str; 2]; 9] = [
+/// Localized names of the same font, and fonts made with the same widths.
+const SAME: [[&str; 2]; 14] = [
     ["맑은 고딕", "Malgun Gothic"],
     ["굴림", "Gulim"],
     ["돋움", "Dotum"],
@@ -15,6 +15,11 @@ const SAME: [[&str; 2]; 9] = [
     ["함초롬돋움", "HCR Dotum"],
     ["나눔고딕", "NanumGothic"],
     ["나눔명조", "NanumMyeongjo"],
+    ["Arial", "Liberation Sans"],
+    ["Times New Roman", "Liberation Serif"],
+    ["Courier New", "Liberation Mono"],
+    ["Calibri", "Carlito"],
+    ["Cambria", "Caladea"],
 ];
 
 /// Fonts that come with macOS, Windows or Linux, in the order to try them.
@@ -49,7 +54,7 @@ pub const FALLBACK: [(&str, bool); 5] = [
     ("Noto Sans Symbols2", false),
 ];
 
-/// Names to look for, the best first: the font itself, its localized names, and similar fonts.
+/// Names to look for, the best first: the font itself, its equals, and similar fonts.
 pub fn candidates(name: &str, east_asian: bool) -> impl Iterator<Item = &str> {
     let same = SAME
         .iter()
@@ -118,5 +123,8 @@ mod tests {
         assert_eq!(candidates("바탕", true).next(), Some("바탕"));
         assert!(has("바탕", true, "Batang") && has("바탕", true, "AppleMyungjo"));
         assert!(!has("Arial", false, "AppleMyungjo"));
+        // Lines break at the same places with a font of the same widths.
+        let mut names = candidates("Courier New", false).filter(|n| *n != "Courier New");
+        assert_eq!(names.next(), Some("Liberation Mono"));
     }
 }
