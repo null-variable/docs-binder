@@ -1456,6 +1456,7 @@ mod tests {
         };
         let table = Arc::new(Block::Table(Table {
             id: NodeId(2),
+            columns: Vec::new(),
             rows: vec![vec![
                 vec![paragraph(3, "cd", 1)],
                 vec![paragraph(4, "ef", 2)],
