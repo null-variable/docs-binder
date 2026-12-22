@@ -19,8 +19,8 @@ use run_text::RunText;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    AlignCenter, AlignLeft, AlignRight, Backspace, Bold, CopyText, Cut, Delete, Down, FocusNext,
-    FocusPrevious, InsertTab, Italic, LargerText, Left, LineBreak, LineEnd, LineStart,
+    AlignCenter, AlignJustify, AlignLeft, AlignRight, Backspace, Bold, CopyText, Cut, Delete, Down,
+    FocusNext, FocusPrevious, InsertTab, Italic, LargerText, Left, LineBreak, LineEnd, LineStart,
     NewParagraph, Paste, Redo, Right, SaveCopy, SelectAll, SelectDown, SelectLeft, SelectLineEnd,
     SelectLineStart, SelectRight, SelectUp, SharedSession, SmallerText, Strikethrough, Underline,
     Undo, Up, lock,
@@ -115,6 +115,7 @@ fn describe(document: &Document, op: &Op) -> Option<SharedString> {
                 Align::Left => "aligned left",
                 Align::Center => "centered",
                 Align::Right => "aligned right",
+                Align::Justify => "justified",
             };
             (text.graphemes(true).collect(), vec![value.into()])
         }
@@ -422,8 +423,7 @@ impl DocumentView {
         let layout = self.document.styles.layout(p);
         // A twip is 1/15 of a pixel.
         let pixels = |twips: Option<u32>| px(twips.unwrap_or(0) as f32 / 15.);
-        let align = layout.align.unwrap_or_default();
-        let text = RunText::new(text, highlights, sizes, align);
+        let text = RunText::new(text, highlights, sizes, layout);
         div()
             .relative()
             .cursor_text()
@@ -498,6 +498,7 @@ impl DocumentView {
         .on_action(cx.listener(|this, _: &AlignLeft, _, cx| this.set_align(Align::Left, cx)))
         .on_action(cx.listener(|this, _: &AlignCenter, _, cx| this.set_align(Align::Center, cx)))
         .on_action(cx.listener(|this, _: &AlignRight, _, cx| this.set_align(Align::Right, cx)))
+        .on_action(cx.listener(|this, _: &AlignJustify, _, cx| this.set_align(Align::Justify, cx)))
         .on_action(cx.listener(|this, _: &LargerText, _, cx| this.step_size(true, cx)))
         .on_action(cx.listener(|this, _: &SmallerText, _, cx| this.step_size(false, cx)))
         .on_action(cx.listener(|this, _: &Bold, _, cx| this.toggle_format(|f| &mut f.bold, cx)))
@@ -553,6 +554,7 @@ impl DocumentView {
             ("align-left", "Align left", Align::Left),
             ("align-center", "Align center", Align::Center),
             ("align-right", "Align right", Align::Right),
+            ("align-justify", "Justify", Align::Justify),
         ]
         .map(|(id, name, align)| {
             let on = self.is_aligned(align);
@@ -562,11 +564,14 @@ impl DocumentView {
             };
             let icon = div().w(px(14.)).flex().flex_col().gap(px(2.5));
             let icon = match align {
-                Align::Left => icon.items_start(),
+                Align::Left | Align::Justify => icon.items_start(),
                 Align::Center => icon.items_center(),
                 Align::Right => icon.items_end(),
             };
-            let icon = icon.children([14., 8., 14., 8.].map(line));
+            let icon = icon.children(match align {
+                Align::Justify => [14.; 4].map(line),
+                _ => [14., 8., 14., 8.].map(line),
+            });
             choice(id, name, icon, on).on_click(cx.listener(
                 move |this, _: &ClickEvent, window, cx| {
                     this.set_align(align, cx);
@@ -1556,12 +1561,14 @@ mod tests {
         assert_eq!(aligns(), [Align::Center; 2]);
         cx.simulate_keystrokes("secondary-r");
         assert_eq!(aligns(), [Align::Center, Align::Right]);
+        cx.simulate_keystrokes("secondary-j");
+        assert_eq!(aligns(), [Align::Center, Align::Justify]);
         cx.simulate_keystrokes("shift-up");
         click(cx, "align-left");
         assert_eq!(aligns(), [Align::Left; 2]);
         view.read_with(cx, |view, _| assert!(view.is_aligned(Align::Left)));
         cx.simulate_keystrokes("secondary-z");
-        assert_eq!(aligns(), [Align::Center, Align::Right]);
+        assert_eq!(aligns(), [Align::Center, Align::Justify]);
         assert_eq!(texts(), ["xyz", "w"]);
     }
 }

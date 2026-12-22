@@ -8,17 +8,18 @@ use gpui::{
     TextRun, TextStyle, Window, point, px, size,
 };
 use icu_segmenter::LineSegmenter;
-use model::Align;
+use model::{Align, LineSpacing, ParagraphFormat};
 use unicode_segmentation::UnicodeSegmentation;
 
-const LINE_HEIGHT: f32 = 1.7;
+/// Height of a single-spaced line for each unit of text size, about what common fonts ask for.
+const LINE_HEIGHT: f32 = 1.3;
 
 pub struct RunText {
     text: SharedString,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
     /// Text size in pixels from each offset on. The first offset is 0.
     sizes: Vec<(usize, f32)>,
-    align: Align,
+    format: ParagraphFormat,
     layout: RunLayout,
 }
 
@@ -41,8 +42,12 @@ struct Line {
     /// Distance from the top of the line.
     baseline: Pixels,
     height: Pixels,
-    /// Empty space before the text, from its alignment.
+    /// The part of `left` that comes from the first-line indent.
+    indent: Pixels,
+    /// Where the text starts, from its indent and alignment.
     left: Pixels,
+    /// The text goes on in the next line without a line break.
+    wraps: bool,
     pieces: Vec<Piece>,
 }
 
@@ -79,6 +84,38 @@ impl Line {
     fn x(&self, index: usize) -> Pixels {
         let piece = self.pieces.iter().rev().find(|p| p.start <= index);
         self.left + piece.map_or(px(0.), |p| p.x + p.shaped.x_for_index(index - p.start))
+    }
+
+    /// Widens the spaces in `ink`, the line without the spaces at its end, by `room` in all.
+    // shortcut: underlines are not drawn in the added space, paint them here when it bothers users
+    fn stretch(&mut self, ink: &str, room: Pixels) {
+        let spaces: Vec<usize> = ink
+            .match_indices(' ')
+            .map(|(i, _)| self.range.start + i + 1)
+            .collect();
+        if spaces.is_empty() {
+            return;
+        }
+        let gap = room / spaces.len() as f32;
+        let mut pieces = Vec::new();
+        for mut piece in self.pieces.drain(..) {
+            let end = piece.start + piece.shaped.len();
+            let before = spaces.partition_point(|at| *at <= piece.start);
+            piece.x += gap * before as f32;
+            for at in spaces[before..].iter().filter(|at| **at < end) {
+                let (left, right) = piece.shaped.split_at(at - piece.start);
+                let next = Piece {
+                    start: *at,
+                    x: piece.x + left.width() + gap,
+                    height: piece.height,
+                    shaped: right,
+                };
+                piece.shaped = left;
+                pieces.push(std::mem::replace(&mut piece, next));
+            }
+            pieces.push(piece);
+        }
+        self.pieces = pieces;
     }
 }
 
@@ -158,13 +195,13 @@ impl RunText {
         text: String,
         highlights: Vec<(Range<usize>, HighlightStyle)>,
         sizes: Vec<(usize, f32)>,
-        align: Align,
+        format: ParagraphFormat,
     ) -> Self {
         Self {
             text: text.into(),
             highlights,
             sizes,
-            align,
+            format,
             layout: RunLayout::default(),
         }
     }
@@ -201,8 +238,14 @@ fn size_at(sizes: &[(usize, f32)], index: usize) -> f32 {
     size.or(sizes.first()).map_or(16., |(_, size)| *size)
 }
 
+/// A twip is 1/15 of a pixel.
+fn pixels(twips: u32) -> Pixels {
+    px(twips as f32 / 15.)
+}
+
 fn place(
     text: &str,
+    format: &ParagraphFormat,
     sizes: &[(usize, f32)],
     runs: &[(usize, f32, TextRun)],
     width: Option<Pixels>,
@@ -211,6 +254,9 @@ fn place(
     let mut lines = Vec::new();
     let mut top = px(0.);
     let mut start = 0;
+    // Text is not moved out into the margin.
+    let hang = pixels(format.indent_left.unwrap_or(0));
+    let mut indent = px(format.first_line.unwrap_or(0) as f32 / 15.).max(-hang);
     for hard_line in text.split('\n') {
         let end = start + hard_line.len();
         let mut shaped = Vec::new();
@@ -225,11 +271,14 @@ fn place(
             shaped.push((at, size, line));
         }
         let advances = Advances::new(&shaped);
-        let mut starts = wrap(hard_line, |i| advances.before(start + i), width);
+        let mut starts = wrap(hard_line, |i| advances.before(start + i), width, indent);
         starts.push(hard_line.len());
         for cut in starts.windows(2) {
             let range = start + cut[0]..start + cut[1];
-            let line = line(range, top, &shaped, size_at(sizes, start + cut[0]));
+            let size = size_at(sizes, start + cut[0]);
+            let mut line = line(range, top, &shaped, size, format.line_spacing);
+            line.indent = std::mem::take(&mut indent);
+            line.wraps = cut[1] < hard_line.len();
             top += line.height;
             lines.push(line);
         }
@@ -244,7 +293,12 @@ fn line(
     top: Pixels,
     shaped: &[(usize, f32, ShapedLine)],
     empty_size: f32,
+    spacing: Option<LineSpacing>,
 ) -> Line {
+    let single = match spacing {
+        Some(LineSpacing::Multiple(v)) => LINE_HEIGHT * v as f32 / 240.,
+        _ => LINE_HEIGHT,
+    };
     let mut pieces = Vec::new();
     let mut x = px(0.);
     for (at, size, whole) in shaped {
@@ -257,7 +311,7 @@ fn line(
         let piece = Piece {
             start: from,
             x,
-            height: px(size * LINE_HEIGHT),
+            height: px(size * single),
             shaped,
         };
         x += piece.shaped.width();
@@ -269,16 +323,25 @@ fn line(
         below = below.max(piece.height - piece.baseline());
     }
     let height = if pieces.is_empty() {
-        px(empty_size * LINE_HEIGHT)
+        px(empty_size * single)
     } else {
         baseline + below
     };
+    let wanted = match spacing {
+        Some(LineSpacing::Exactly(v)) => pixels(v),
+        Some(LineSpacing::AtLeast(v)) => height.max(pixels(v)),
+        _ => height,
+    };
+    baseline += (wanted - height) / 2.;
+    let height = wanted;
     Line {
         range,
         top,
         baseline,
         height,
+        indent: px(0.),
         left: px(0.),
+        wraps: false,
         pieces,
     }
 }
@@ -313,17 +376,23 @@ impl Advances {
 }
 
 /// Offsets at which lines start. Spaces at the end of a line may reach past the edge.
-fn wrap(text: &str, before: impl Fn(usize) -> Pixels, width: Option<Pixels>) -> Vec<usize> {
+fn wrap(
+    text: &str,
+    before: impl Fn(usize) -> Pixels,
+    width: Option<Pixels>,
+    indent: Pixels,
+) -> Vec<usize> {
     let mut starts = vec![0];
     let Some(width) = width else {
         return starts;
     };
+    let room = |start| if start == 0 { width - indent } else { width };
     let mut start = 0;
     let mut fits_to = 0;
     let segmenter = LineSegmenter::new_for_non_complex_scripts(Default::default());
     for end in segmenter.segment_str(text).filter(|i| *i > 0) {
         let ink_end = text[..end].trim_end().len();
-        while before(ink_end.max(start)) - before(start) > width {
+        while before(ink_end.max(start)) - before(start) > room(start) {
             start = if fits_to > start {
                 fits_to
             } else {
@@ -336,7 +405,7 @@ fn wrap(text: &str, before: impl Fn(usize) -> Pixels, width: Option<Pixels>) -> 
                 let Some(first) = cuts.peek().copied() else {
                     break;
                 };
-                cuts.take_while(|cut| before(*cut) - before(start) <= width)
+                cuts.take_while(|cut| before(*cut) - before(start) <= room(start))
                     .last()
                     .unwrap_or(first)
             };
@@ -368,7 +437,7 @@ impl Element for RunText {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let runs = self.runs(&window.text_style());
         let kept = runs.clone();
-        let (text, sizes) = (self.text.clone(), self.sizes.clone());
+        let (text, sizes, format) = (self.text.clone(), self.sizes.clone(), self.format);
         let layout = self.layout.clone();
         let id =
             window.request_measured_layout(Style::default(), move |known, available, window, _| {
@@ -378,10 +447,10 @@ impl Element for RunText {
                 });
                 let mut placed = layout.0.borrow_mut();
                 if placed.wrapped_to != Some(width) {
-                    placed.lines = place(&text, &sizes, &runs, width, window);
+                    placed.lines = place(&text, &format, &sizes, &runs, width, window);
                     placed.wrapped_to = Some(width);
                 }
-                let line_width = |l: &Line| l.x(l.range.end) - l.left;
+                let line_width = |l: &Line| l.x(l.range.end) - l.left + l.indent;
                 let widest = placed
                     .lines
                     .iter()
@@ -408,18 +477,33 @@ impl Element for RunText {
         let width = bounds.size.width;
         let fits = |w: Pixels| (w - width).abs() < px(1.);
         if !placed.wrapped_to.flatten().is_some_and(fits) {
-            placed.lines = place(&self.text, &self.sizes, runs, Some(width), window);
+            placed.lines = place(
+                &self.text,
+                &self.format,
+                &self.sizes,
+                runs,
+                Some(width),
+                window,
+            );
             placed.wrapped_to = Some(Some(width));
         }
         for line in &mut placed.lines {
             // Spaces at the end do not move the text.
-            let ink = self.text[line.range.clone()].trim_end().len();
-            let room = width - (line.x(line.range.start + ink) - line.left);
-            line.left = match self.align {
+            let ink = self.text[line.range.clone()].trim_end();
+            let used = line.x(line.range.start + ink.len()) - line.left;
+            let room = (width - line.indent - used).max(px(0.));
+            let shift = match self.format.align.unwrap_or_default() {
                 Align::Left => px(0.),
-                Align::Center => room.max(px(0.)) / 2.,
-                Align::Right => room.max(px(0.)),
+                Align::Center => room / 2.,
+                Align::Right => room,
+                Align::Justify => {
+                    if line.wraps {
+                        line.stretch(ink, room);
+                    }
+                    px(0.)
+                }
             };
+            line.left = line.indent + shift;
         }
     }
 
@@ -456,7 +540,11 @@ mod tests {
         let cx = cx.add_empty_window();
         let mut starts = Vec::new();
         for align in [Align::Left, Align::Center, Align::Right] {
-            let text = RunText::new("abc de\nf".into(), vec![], vec![(0, 16.)], align);
+            let format = ParagraphFormat {
+                align: Some(align),
+                ..ParagraphFormat::default()
+            };
+            let text = RunText::new("abc de\nf".into(), vec![], vec![(0, 16.)], format);
             let layout = text.layout().clone();
             let space = size(px(300.), px(200.));
             cx.draw(point(px(10.), px(10.)), space, |_, _| {
@@ -474,15 +562,65 @@ mod tests {
         assert_eq!(starts[0], px(10.));
     }
 
+    #[gpui::test]
+    fn justified_lines_reach_both_edges(cx: &mut gpui::TestAppContext) {
+        use gpui::{ParentElement, Styled, div};
+        let cx = cx.add_empty_window();
+        let content = "aa bb cc dd ee ff gg hh ii jj";
+        let mut draw = |line_spacing| {
+            let format = ParagraphFormat {
+                align: Some(Align::Justify),
+                first_line: Some(300),
+                line_spacing,
+                ..ParagraphFormat::default()
+            };
+            // The change of size in the middle of a word must not add space.
+            let sizes = vec![(0, 16.), (4, 20.)];
+            let text = RunText::new(content.into(), vec![], sizes, format);
+            let layout = text.layout().clone();
+            cx.draw(point(px(0.), px(0.)), size(px(130.), px(900.)), |_, _| {
+                div().w(px(130.)).child(text)
+            });
+            layout
+        };
+        let layout = draw(Some(LineSpacing::Exactly(450)));
+        assert_eq!(layout.caret(0).unwrap().left(), px(20.));
+        let first = layout.line(0).unwrap();
+        assert!(first.end > 4 && first.end < content.len());
+        let ink = content[first.clone()].trim_end().len();
+        let edge = layout.caret(ink).unwrap().left();
+        assert!((edge - px(130.)).abs() < px(0.1), "{edge:?}");
+        let second = layout.caret(first.end).unwrap();
+        assert_eq!(second.origin, point(px(0.), px(30.)));
+        for index in 0..=content.len() {
+            let caret = layout.caret(index).unwrap();
+            let at = point(caret.left(), caret.center().y);
+            assert_eq!(layout.index_at(at), index);
+        }
+        // The last line keeps its spaces.
+        let last = layout.line(content.len()).unwrap();
+        assert!(layout.caret(last.end).unwrap().left() < px(129.));
+
+        let mut height = |spacing| draw(spacing).caret(0).unwrap().size.height;
+        let single = height(None);
+        assert_eq!(height(Some(LineSpacing::Multiple(480))), single * 2.);
+        assert_eq!(height(Some(LineSpacing::AtLeast(15))), single);
+    }
+
     #[test]
     fn lines_break_between_words_and_inside_long_ones() {
         // Every byte is 1 px wide.
-        let lines = |text: &str, width| wrap(text, |i| px(i as f32), Some(px(width)));
+        let lines = |text: &str, width| wrap(text, |i| px(i as f32), Some(px(width)), px(0.));
         assert_eq!(lines("ab cd ef", 5.), [0, 6]);
         assert_eq!(lines("ab cd ef", 4.), [0, 3, 6]);
         assert_eq!(lines("a bcdefgh i", 3.), [0, 2, 5, 8]);
         assert_eq!(lines("한글", 1.), [0, 3]);
         assert_eq!(lines("", 1.), [0]);
-        assert_eq!(wrap("ab cd", |i| px(i as f32), None), [0]);
+        assert_eq!(wrap("ab cd", |i| px(i as f32), None, px(0.)), [0]);
+        // The indent takes room from the first line only.
+        let indented = |by| wrap("ab cd ef", |i| px(i as f32), Some(px(5.)), px(by));
+        assert_eq!(indented(1.), [0, 3]);
+        assert_eq!(indented(9.), [0, 1, 6]);
+        assert_eq!(indented(-3.), [0]);
     }
 }

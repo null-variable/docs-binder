@@ -466,6 +466,7 @@ enum Alignment {
     Left,
     Center,
     Right,
+    Justify,
 }
 
 impl From<Align> for Alignment {
@@ -474,6 +475,7 @@ impl From<Align> for Alignment {
             Align::Left => Self::Left,
             Align::Center => Self::Center,
             Align::Right => Self::Right,
+            Align::Justify => Self::Justify,
         }
     }
 }
@@ -658,6 +660,7 @@ fn changes(
                 Alignment::Left => Align::Left,
                 Alignment::Center => Align::Center,
                 Alignment::Right => Align::Right,
+                Alignment::Justify => Align::Justify,
             });
             add(document, Op::SetAlign { node, align })?;
         }

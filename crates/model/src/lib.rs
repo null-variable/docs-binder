@@ -54,6 +54,15 @@ pub enum Align {
     Left,
     Center,
     Right,
+    Justify,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineSpacing {
+    /// In 240ths of a single line.
+    Multiple(u32),
+    AtLeast(u32),
+    Exactly(u32),
 }
 
 /// Paragraph formatting. `None` leaves the value to the style below. Lengths are in twips,
@@ -65,6 +74,9 @@ pub struct ParagraphFormat {
     pub space_after: Option<u32>,
     pub indent_left: Option<u32>,
     pub indent_right: Option<u32>,
+    /// Added to the left indent in the first line. Negative when the first line hangs out.
+    pub first_line: Option<i32>,
+    pub line_spacing: Option<LineSpacing>,
 }
 
 impl ParagraphFormat {
@@ -76,6 +88,8 @@ impl ParagraphFormat {
             space_after: over.space_after.or(self.space_after),
             indent_left: over.indent_left.or(self.indent_left),
             indent_right: over.indent_right.or(self.indent_right),
+            first_line: over.first_line.or(self.first_line),
+            line_spacing: over.line_spacing.or(self.line_spacing),
         }
     }
 }
