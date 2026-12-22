@@ -382,6 +382,11 @@ impl<'a> BlockReader<'a> {
                 }
                 local => {
                     flush(&mut text, out);
+                    let kind = format!("{}type", self.w);
+                    if local == "br" && child.attr(self.xml, &kind)?.as_deref() == Some("page") {
+                        let breaks = &mut self.sheet.styles.page_breaks;
+                        breaks.insert(child.span.start);
+                    }
                     let kind = match local {
                         "fldChar" => {
                             let kind = child.attr(self.xml, &format!("{}fldCharType", self.w))?;
@@ -1017,7 +1022,7 @@ mod tests {
     #[test]
     fn reads_page_setup_and_column_widths() {
         let file = Docx::open(docx(
-            r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="16838" w:h="11906"/><w:pgMar w:top="-720" w:left="x"/></w:sectPr></w:pPr></w:p>
+            r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="16838" w:h="11906"/><w:pgMar w:top="-720" w:left="x"/></w:sectPr></w:pPr><w:r><w:br w:type="page"/><w:br w:type="column"/></w:r></w:p>
             <w:tbl><w:tblGrid><w:gridCol w:w="3000"/><w:gridCol/></w:tblGrid><w:tr><w:trPr><w:cantSplit w:val="0"/><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="2"/><w:vMerge w:val="restart"/></w:tcPr><w:p/></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr></w:tbl>
             <w:sectPr><w:type w:val="continuous"/><w:pgSz w:w="99999"/></w:sectPr>"#,
         ))
@@ -1031,6 +1036,9 @@ mod tests {
         };
         let start = d.paragraphs()[0].source.start;
         assert_eq!(d.styles.sections, BTreeMap::from([(start, first)]));
+        let breaks = d.styles.page_breaks.iter();
+        let breaks: Vec<_> = breaks.map(|at| &file.xml[*at..][..22]).collect();
+        assert_eq!(breaks, [r#"<w:br w:type="page"/><"#]);
         let last = model::Section {
             width: 31680,
             continuous: true,

@@ -3,6 +3,7 @@
 
 pub mod fonts;
 pub mod names;
+pub mod pages;
 
 use std::ops::Range;
 
@@ -28,6 +29,8 @@ pub struct Line {
     pub height: i32,
     /// Distance from the top of the line.
     pub baseline: i32,
+    /// What follows goes on a new page.
+    pub ends_page: bool,
     pub runs: Vec<GlyphRun>,
 }
 
@@ -75,6 +78,7 @@ enum Kind {
     Space,
     Tab,
     Break,
+    PageBreak,
 }
 
 /// The smallest part that is never cut, usually a character.
@@ -103,7 +107,7 @@ pub fn paragraph(p: &Paragraph, styles: &Styles, width: i32, fonts: &mut Fonts) 
             }
             Inline::Opaque {
                 kind: OpaqueKind::Object,
-                ..
+                source,
             } => {
                 // shortcut: images and other objects take the room of one character, read their size when they are drawn
                 let format = last.clone();
@@ -111,7 +115,11 @@ pub fn paragraph(p: &Paragraph, styles: &Styles, width: i32, fonts: &mut Fonts) 
                     .unwrap_or_else(|| styles.resolve(p.style.as_deref(), &RunFormat::default()));
                 let run = shaped.run(&format, None);
                 let advance = shaped.runs[run].size;
-                shaped.atom(at, Kind::Text, run, advance);
+                let kind = match styles.page_breaks.contains(&source.start) {
+                    true => Kind::PageBreak,
+                    false => Kind::Text,
+                };
+                shaped.atom(at, kind, run, advance);
             }
             Inline::Opaque { .. } => {}
         }
@@ -271,7 +279,7 @@ impl Shaped {
                 }
                 let advance = match atom.kind {
                     Kind::Tab => (x.div_euclid(TAB) + 1) * TAB - x,
-                    Kind::Break => 0,
+                    Kind::Break | Kind::PageBreak => 0,
                     _ => atom.advance,
                 };
                 // Spaces at the end of a line may reach past the edge.
@@ -284,7 +292,7 @@ impl Shaped {
                 placed.push((x, advance));
                 x += advance;
                 end += 1;
-                if atom.kind == Kind::Break {
+                if matches!(atom.kind, Kind::Break | Kind::PageBreak) {
                     is_broken = true;
                     break;
                 }
@@ -294,16 +302,18 @@ impl Shaped {
             let is_last = is_broken || end == self.atoms.len();
             align(atoms, &mut placed, left, edge, format.align, is_last);
 
+            let ends_page = atoms.last().is_some_and(|a| a.kind == Kind::PageBreak);
             let (baseline, height) = self.height(atoms, empty, format.line_spacing);
             lines.push(Line {
                 range: at(start)..at(end),
                 height,
                 baseline,
+                ends_page,
                 runs: self.glyph_runs(atoms, &placed),
             });
             start = end;
-            // A line break at the very end is followed by an empty line.
-            if start == self.atoms.len() && !is_broken {
+            // A line break at the very end is followed by an empty line, a page break is not.
+            if start == self.atoms.len() && (!is_broken || ends_page) {
                 return lines;
             }
         }
@@ -371,7 +381,7 @@ fn align(
     align: Option<Align>,
     is_last: bool,
 ) {
-    let is_ink = |a: &Atom| !matches!(a.kind, Kind::Space | Kind::Break);
+    let is_ink = |a: &Atom| !matches!(a.kind, Kind::Space | Kind::Break | Kind::PageBreak);
     let ink = atoms.iter().rposition(is_ink).map_or(0, |i| i + 1);
     let right = placed[..ink]
         .last()
