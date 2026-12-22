@@ -4,16 +4,14 @@
 
 use std::{collections::HashMap, ops::Range};
 
-use super::{
-    fonts::{font_of, scripts},
-    run_text::RunLayout,
-};
+use super::run_text::RunLayout;
 use engine::{CommitError, Origin, Store, Transaction};
 use gpui::{
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, IntoElement,
     MouseDownEvent, MouseMoveEvent, Pixels, Point, SharedString, UTF16Selection, Window, canvas,
     fill, point, prelude::*, px, rgb, rgba,
 };
+use layout::names::{font_of, scripts};
 use model::{
     Align, CharFormat, Document, EditError, Inline, LineSpacing, NodeId, OBJECT, Op, Paragraph,
     ParagraphFormat,
