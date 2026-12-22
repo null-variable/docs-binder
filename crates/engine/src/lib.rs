@@ -60,11 +60,13 @@ pub struct Store {
     /// Version at which each paragraph last changed.
     touched: BTreeMap<NodeId, u64>,
     change_sets: BTreeMap<u64, ChangeSet>,
+    last_id: NodeId,
 }
 
 impl Store {
     pub fn new(document: Document) -> Self {
         Self {
+            last_id: document.last_id(),
             current: Arc::new(document),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -75,6 +77,12 @@ impl Store {
 
     pub fn snapshot(&self) -> Arc<Document> {
         self.current.clone()
+    }
+
+    /// An id for a new paragraph. Ids of removed paragraphs are never used again.
+    pub fn new_id(&mut self) -> NodeId {
+        self.last_id.0 += 1;
+        self.last_id
     }
 
     /// Commits all ops or none and returns the new version.
@@ -96,12 +104,18 @@ impl Store {
         };
         let result = self.commit(tx);
         if result.is_ok()
-            && let Some(newer) = self.undo.pop()
+            && let Some(mut newer) = self.undo.pop()
         {
-            // An inverse restores a whole paragraph, so the older one already covers its paragraph.
-            let old: Vec<NodeId> = step.ops.iter().map(Op::node).collect();
-            step.ops
-                .extend(newer.ops.into_iter().filter(|op| !old.contains(&op.node())));
+            let text_only = |ops: &[Op]| ops.iter().all(|op| matches!(op, Op::SetInlines { .. }));
+            if text_only(&step.ops) && text_only(&newer.ops) {
+                // The older op already restores its whole paragraph, so long typing stays small.
+                let old: Vec<NodeId> = step.ops.iter().flat_map(Op::nodes).collect();
+                newer
+                    .ops
+                    .retain(|op| !op.nodes().iter().any(|n| old.contains(n)));
+            }
+            newer.ops.append(&mut step.ops);
+            step.ops = newer.ops;
         }
         self.undo.push(step);
         result
@@ -196,7 +210,7 @@ impl Store {
         let mut nodes: Vec<NodeId> = tx
             .ops
             .iter()
-            .map(Op::node)
+            .flat_map(Op::nodes)
             .filter(|n| self.touched.get(n).is_some_and(|v| *v > tx.base_version))
             .collect();
         nodes.sort();
@@ -213,8 +227,8 @@ impl Store {
         let mut next = (*self.current).clone();
         let inverse = apply_all(&mut next, ops)?;
         next.version += 1;
-        for op in &inverse {
-            self.touched.insert(op.node(), next.version);
+        for node in inverse.iter().flat_map(Op::nodes) {
+            self.touched.insert(node, next.version);
         }
         self.current = Arc::new(next);
         Ok(inverse)
@@ -249,6 +263,8 @@ mod tests {
                         format: None,
                     }],
                     source: 0..0,
+                    parent: 0,
+                    ends_section: false,
                 }))
             })
             .collect();
@@ -341,14 +357,22 @@ mod tests {
         #[test]
         fn undo_all_then_redo_all(
             edits in prop::collection::vec(
-                (0u64..2, 0usize..12, 0usize..4, "[a가\u{301}\u{1F1F0}]{0,3}", any::<bool>()),
+                (0usize..9, 0usize..12, 0usize..4, "[a가\u{301}\u{1F1F0}]{0,3}", any::<bool>(), 0..4),
                 1..30,
             )
         ) {
             let mut s = store(&["hello", "안녕하세요"]);
             let original = s.snapshot().blocks.clone();
-            for (node, start, len, text, extend) in edits {
-                let tx = edit(node, start..start + len, &text, s.snapshot().version);
+            for (i, start, len, text, extend, kind) in edits {
+                let now = s.snapshot();
+                let ids: Vec<NodeId> = now.paragraphs().iter().map(|p| p.id).collect();
+                let node = ids[i % ids.len()];
+                let mut tx = edit(node.0, start..start + len, &text, now.version);
+                match kind {
+                    0 => tx.ops.push(Op::SplitParagraph { node, at: start, new_node: s.new_id() }),
+                    1 => tx.ops = vec![Op::MergeParagraphs { node, next: ids[(i + 1) % ids.len()] }],
+                    _ => {}
+                }
                 // Out-of-range edits are rejected and must leave no trace.
                 let _ = if extend { s.extend(tx) } else { s.commit(tx) };
             }

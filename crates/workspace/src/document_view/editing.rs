@@ -10,7 +10,7 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, Pixels, Point, TextLayout, UTF16Selection, Window, canvas,
     fill, point, prelude::*, px, rgb, rgba, size,
 };
-use model::{NodeId, OBJECT, Op, Paragraph};
+use model::{EditError, NodeId, OBJECT, Op, Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{ACCENT, DocumentView, TEXT};
@@ -18,7 +18,7 @@ use super::{ACCENT, DocumentView, TEXT};
 const SELECTION: u32 = 0x2563eb33;
 
 /// Byte offsets into the text of one paragraph.
-// shortcut: a selection stays inside one paragraph, extend it when paragraphs can be split and merged
+// shortcut: a selection stays inside one paragraph, extend it when users need to edit several at once
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Caret {
     node: NodeId,
@@ -142,6 +142,48 @@ fn storable(text: &str) -> String {
                 || !matches!(c, '\0'..='\u{1F}' | OBJECT | '\u{FFFE}' | '\u{FFFF}')
         })
         .collect()
+}
+
+/// Where the changed text ends in `new`, or `None` when nothing changed.
+fn end_of_change(old: &[&Paragraph], new: &[&Paragraph]) -> Option<(NodeId, usize)> {
+    let same = |(a, b): &(&&Paragraph, &&Paragraph)| a.id == b.id && a.inlines == b.inlines;
+    let start = old.iter().zip(new).take_while(same).count();
+    let (old, rest) = (&old[start..], &new[start..]);
+    if old.is_empty() && rest.is_empty() {
+        return None;
+    }
+    let end = old
+        .iter()
+        .rev()
+        .zip(rest.iter().rev())
+        .take_while(same)
+        .count();
+    let (old, changed) = (&old[..old.len() - end], &rest[..rest.len() - end]);
+    if changed.is_empty() {
+        // Only whole paragraphs went away.
+        return match start.checked_sub(1) {
+            Some(i) => Some((new[i].id, new[i].text().len())),
+            None => new.first().map(|p| (p.id, 0)),
+        };
+    }
+    let join = |all: &[&Paragraph]| all.iter().map(|p| p.text()).collect::<Vec<_>>().join("\n");
+    let (old, text) = (join(old), join(changed));
+    let common: usize = old
+        .graphemes(true)
+        .rev()
+        .zip(text.graphemes(true).rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len())
+        .sum();
+    let mut at = text.len() - common;
+    for p in changed {
+        let len = p.text().len();
+        if at <= len {
+            return Some((p.id, at));
+        }
+        at -= len + 1;
+    }
+    None
 }
 
 fn index_at(layout: &TextLayout, position: Point<Pixels>) -> usize {
@@ -462,6 +504,9 @@ impl DocumentView {
         let mut range = caret.range();
         if range.is_empty() {
             let text = self.paragraph_text(caret.node);
+            if range.start == if forward { text.len() } else { 0 } {
+                return self.merge(caret.node, forward, cx);
+            }
             if forward {
                 range.end = next_boundary(&text, range.end);
             } else {
@@ -469,6 +514,72 @@ impl DocumentView {
             }
         }
         self.replace(range, "", cx);
+    }
+
+    pub(super) fn new_paragraph(&mut self, cx: &mut Context<Self>) {
+        self.finish_composition(cx);
+        let Some(caret) = self.editing.caret else {
+            return;
+        };
+        let (node, range) = (caret.node, caret.range());
+        let text = self.paragraph_text(node);
+        let count = |s: &str| s.graphemes(true).count();
+        let at = count(&text[..range.start]);
+        let mut ops = Vec::new();
+        if !range.is_empty() {
+            ops.push(Op::ReplaceText {
+                node,
+                range: at..at + count(&text[range]),
+                text: String::new(),
+            });
+        }
+        let base_version = self.document.version;
+        let mut created = node;
+        let done = self.edit(cx, |store| {
+            created = store.new_id();
+            ops.push(Op::SplitParagraph {
+                node,
+                at,
+                new_node: created,
+            });
+            store.commit(Transaction {
+                ops,
+                origin: Origin::User,
+                base_version,
+            })
+        });
+        if done {
+            self.place(created, 0, false, cx);
+            self.reveal_caret();
+        }
+    }
+
+    /// Joins the paragraph with the next or previous one. Does nothing next to a table or cell edge.
+    fn merge(&mut self, node: NodeId, forward: bool, cx: &mut Context<Self>) {
+        let Some(other) = self.neighbour(node, forward) else {
+            return;
+        };
+        let (node, next) = if forward {
+            (node, other)
+        } else {
+            (other, node)
+        };
+        let op = Op::MergeParagraphs { node, next };
+        if let Err(EditError::NotAdjacent(_)) = (*self.document).clone().apply(op.clone()) {
+            return;
+        }
+        let head = self.paragraph_text(node).len();
+        let tx = Transaction {
+            ops: vec![op],
+            origin: Origin::User,
+            base_version: self.document.version,
+        };
+        if self.edit(cx, |store| store.commit(tx)) {
+            // An empty first paragraph gives way to the second one.
+            let left = self.document.paragraph(node).map_or(next, |p| p.id);
+            self.place(left, head, false, cx);
+            self.reveal_caret();
+        }
     }
 
     pub(super) fn copy(&mut self, cut: bool, cx: &mut Context<Self>) {
@@ -505,21 +616,8 @@ impl DocumentView {
         let before = self.document.clone();
         self.edit(cx, run);
         let after = self.document.clone();
-        let changed = before
-            .paragraphs()
-            .into_iter()
-            .zip(after.paragraphs())
-            .find(|(a, b)| a.inlines != b.inlines)
-            .map(|(a, b)| (b.id, a.text(), b.text()));
-        if let Some((node, old, new)) = changed {
-            let same: usize = old
-                .graphemes(true)
-                .rev()
-                .zip(new.graphemes(true).rev())
-                .take_while(|(a, b)| a == b)
-                .map(|(a, _)| a.len())
-                .sum();
-            self.place(node, new.len() - same, false, cx);
+        if let Some((node, head)) = end_of_change(&before.paragraphs(), &after.paragraphs()) {
+            self.place(node, head, false, cx);
             self.reveal_caret();
         }
     }

@@ -2,14 +2,10 @@
 
 mod xml;
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    ops::Range,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use codec_opc::{OpcError, Package};
-use model::{Block, Document, Inline, NodeId, Paragraph, Table};
+use model::{Block, Document, Inline, NodeId, OpaqueKind, Paragraph, Table};
 use quick_xml::escape::partial_escape;
 use xml::Element;
 
@@ -53,21 +49,27 @@ impl Docx {
 
     /// Returns the file with the text edits of `document` applied.
     pub fn save(&self, document: &Document) -> Result<Vec<u8>, DocxError> {
-        let original: HashMap<NodeId, &Paragraph> = self
-            .original
-            .paragraphs()
-            .into_iter()
-            .map(|p| (p.id, p))
-            .collect();
+        let mut current: BTreeMap<usize, Vec<&Paragraph>> = BTreeMap::new();
+        for p in document.paragraphs() {
+            current.entry(p.source.start).or_default().push(p);
+        }
+        let root = xml::parse(&self.xml)?;
+        let mut runs = Vec::new();
+        collect_runs(&root, &format!("{}r", split(root.name).0), &mut runs);
+
         let mut out = String::with_capacity(self.xml.len());
         let mut copied = 0;
-        for p in document.paragraphs() {
-            if original.get(&p.id).is_some_and(|o| o.inlines == p.inlines) {
+        for original in self.original.paragraphs() {
+            // None are left when it was merged, several when it was split.
+            let now = current.remove(&original.source.start).unwrap_or_default();
+            if now == [original] {
                 continue;
             }
-            out.push_str(&self.xml[copied..p.source.start]);
-            write_paragraph(&self.xml, p, &mut out)?;
-            copied = p.source.end;
+            out.push_str(&self.xml[copied..original.source.start]);
+            for (i, p) in now.into_iter().enumerate() {
+                write_paragraph(&self.xml, &runs, p, i > 0, &mut out)?;
+            }
+            copied = original.source.end;
         }
         if copied == 0 {
             return Ok(self.package.patched(&BTreeMap::new())?);
@@ -121,17 +123,18 @@ impl<'a> BlockReader<'a> {
         element.name.strip_prefix(self.w).unwrap_or("")
     }
 
-    /// Children named `name`, looking through wrappers such as content controls.
+    /// Children with one of the `names` and the content start of their direct parent, looking
+    /// through wrappers such as content controls.
     fn find<'e, 'x>(
         &self,
         parent: &'e Element<'x>,
         names: &[&str],
-        out: &mut Vec<&'e Element<'x>>,
+        out: &mut Vec<(usize, &'e Element<'x>)>,
     ) {
         for child in &parent.children {
             let local = self.local(child);
             if names.contains(&local) {
-                out.push(child);
+                out.push((parent.content.start, child));
             } else if matches!(local, "sdt" | "sdtContent" | "customXml" | "ins" | "moveTo") {
                 self.find(child, names, out);
             }
@@ -143,9 +146,9 @@ impl<'a> BlockReader<'a> {
         self.find(parent, &["p", "tbl"], &mut found);
         found
             .into_iter()
-            .map(|e| {
+            .map(|(parent, e)| {
                 Ok(Arc::new(if self.local(e) == "p" {
-                    Block::Paragraph(self.paragraph(e)?)
+                    Block::Paragraph(self.paragraph(e, parent)?)
                 } else {
                     Block::Table(self.table(e)?)
                 }))
@@ -158,23 +161,23 @@ impl<'a> BlockReader<'a> {
         let mut rows = Vec::new();
         let mut found = Vec::new();
         self.find(element, &["tr"], &mut found);
-        for row in found {
+        for (_, row) in found {
             let mut cells = Vec::new();
             self.find(row, &["tc"], &mut cells);
             rows.push(
                 cells
                     .into_iter()
-                    .map(|cell| self.blocks(cell))
+                    .map(|(_, cell)| self.blocks(cell))
                     .collect::<Result<_, _>>()?,
             );
         }
         Ok(Table { id, rows })
     }
 
-    fn paragraph(&mut self, element: &Element) -> Result<Paragraph, DocxError> {
+    fn paragraph(&mut self, element: &Element, parent: usize) -> Result<Paragraph, DocxError> {
         let id = self.id();
-        let style = element
-            .child(&format!("{}pPr", self.w))
+        let properties = element.child(&format!("{}pPr", self.w));
+        let style = properties
             .and_then(|p| p.child(&format!("{}pStyle", self.w)))
             .map(|s| s.attr(self.xml, &format!("{}val", self.w)))
             .transpose()?
@@ -186,11 +189,14 @@ impl<'a> BlockReader<'a> {
             style,
             inlines,
             source: element.span.clone(),
+            parent,
+            ends_section: properties
+                .is_some_and(|p| p.child(&format!("{}sectPr", self.w)).is_some()),
         })
     }
 
     fn inlines(&self, parent: &Element, out: &mut Vec<Inline>) -> Result<(), DocxError> {
-        let opaque = |source: Range<usize>, visible| Inline::Opaque { source, visible };
+        let opaque = |source: Range<usize>, kind| Inline::Opaque { source, kind };
         for child in &parent.children {
             let content = match self.local(child) {
                 "pPr" => continue,
@@ -206,16 +212,19 @@ impl<'a> BlockReader<'a> {
             match content {
                 // Keep the tags verbatim and leave the text between them editable.
                 Some(inner) if !inner.is_empty_tag() => {
-                    out.push(opaque(child.span.start..inner.content.start, false));
+                    out.push(opaque(
+                        child.span.start..inner.content.start,
+                        OpaqueKind::Open,
+                    ));
                     self.inlines(inner, out)?;
-                    out.push(opaque(inner.content.end..child.span.end, false));
+                    out.push(opaque(inner.content.end..child.span.end, OpaqueKind::Close));
                 }
                 _ => {
-                    let visible = matches!(
-                        split(child.name).1,
-                        "AlternateContent" | "oMath" | "oMathPara" | "subDoc"
-                    );
-                    out.push(opaque(child.span.clone(), visible));
+                    let kind = match split(child.name).1 {
+                        "AlternateContent" | "oMath" | "oMathPara" | "subDoc" => OpaqueKind::Object,
+                        _ => OpaqueKind::Hidden,
+                    };
+                    out.push(opaque(child.span.clone(), kind));
                 }
             }
         }
@@ -257,17 +266,22 @@ impl<'a> BlockReader<'a> {
                 }
                 local => {
                     flush(&mut text, out);
+                    let kind = match local {
+                        "fldChar" => {
+                            let kind = child.attr(self.xml, &format!("{}fldCharType", self.w))?;
+                            match kind.as_deref() {
+                                Some("begin") => OpaqueKind::Open,
+                                Some("end") => OpaqueKind::Close,
+                                _ => OpaqueKind::Hidden,
+                            }
+                        }
+                        "instrText" | "delText" | "delInstrText" | "commentReference"
+                        | "annotationRef" => OpaqueKind::Hidden,
+                        _ => OpaqueKind::Object,
+                    };
                     out.push(Inline::Opaque {
                         source: child.span.clone(),
-                        visible: !matches!(
-                            local,
-                            "fldChar"
-                                | "instrText"
-                                | "delText"
-                                | "delInstrText"
-                                | "commentReference"
-                                | "annotationRef"
-                        ),
+                        kind,
                     });
                 }
             }
@@ -277,39 +291,54 @@ impl<'a> BlockReader<'a> {
     }
 }
 
-fn write_paragraph(xml: &str, p: &Paragraph, out: &mut String) -> Result<(), DocxError> {
+/// `runs` are the outermost runs of the whole part. A `copy` is a further paragraph from one source.
+fn write_paragraph(
+    xml: &str,
+    runs: &[&Element],
+    p: &Paragraph,
+    copy: bool,
+    out: &mut String,
+) -> Result<(), DocxError> {
     let source = &xml[p.source.clone()];
     // The fragment was well formed when the document was read.
     let element = xml::parse(source)?;
     let w = split(element.name).0;
-    let at = |span: &Range<usize>| span.start + p.source.start..span.end + p.source.start;
 
     let tag = &source[..element.content.start];
-    out.push_str(tag.strip_suffix("/>").unwrap_or(&tag[..tag.len() - 1]));
+    let tag = tag.strip_suffix("/>").unwrap_or(&tag[..tag.len() - 1]);
+    if copy {
+        out.push_str(&without_ids(tag));
+    } else {
+        out.push_str(tag);
+    }
     out.push('>');
     if let Some(properties) = element.child(&format!("{w}pPr")) {
-        out.push_str(&source[properties.span.clone()]);
+        match properties.child(&format!("{w}sectPr")) {
+            // The section break moved on to the second half of a split.
+            Some(section) if !p.ends_section => {
+                out.push_str(&source[properties.span.start..section.span.start]);
+                out.push_str(&source[section.span.end..properties.span.end]);
+            }
+            _ => out.push_str(&source[properties.span.clone()]),
+        }
     }
 
-    let mut runs = Vec::new();
-    collect_runs(&element, &format!("{w}r"), &mut runs);
     for inline in &p.inlines {
         match inline {
+            Inline::Text { text, .. } if text.is_empty() => {}
             Inline::Text { text, format } => {
                 let format = format.clone().map_or("", |f| &xml[f]);
                 write_run(w, format, text, out)?;
             }
             Inline::Opaque { source: span, .. } => {
                 // Content taken from inside a run needs a run around it again.
-                let run = runs.iter().find(|r| {
-                    let content = at(&r.content);
-                    content.start <= span.start && span.end <= content.end
-                });
+                let after = runs.partition_point(|r| r.content.start <= span.start);
+                let run = runs[..after].last().filter(|r| span.end <= r.content.end);
                 match run {
                     Some(run) => {
                         let format = run
                             .child(&format!("{w}rPr"))
-                            .map_or("", |f| &source[f.span.clone()]);
+                            .map_or("", |f| &xml[f.span.clone()]);
                         out.push_str(&format!("<{w}r>{format}{}</{w}r>", &xml[span.clone()]));
                     }
                     None => out.push_str(&xml[span.clone()]),
@@ -321,7 +350,25 @@ fn write_paragraph(xml: &str, p: &Paragraph, out: &mut String) -> Result<(), Doc
     Ok(())
 }
 
-/// Outermost runs of the paragraph.
+/// Drops the attributes that must be unique in the file (`w14:paraId`, `w14:textId`).
+fn without_ids(tag: &str) -> String {
+    let mut tag = tag.to_owned();
+    for name in [":paraId=", ":textId="] {
+        let Some(at) = tag.find(name) else { continue };
+        let value = at + name.len();
+        let start = tag[..at].rfind(char::is_whitespace);
+        let end = tag[value..]
+            .chars()
+            .next()
+            .and_then(|quote| tag[value + 1..].find(quote));
+        if let (Some(start), Some(end)) = (start, end) {
+            tag.replace_range(start..value + 1 + end + 1, "");
+        }
+    }
+    tag
+}
+
+/// Outermost runs below `parent`, in source order.
 fn collect_runs<'e, 'x>(parent: &'e Element<'x>, name: &str, out: &mut Vec<&'e Element<'x>>) {
     for child in &parent.children {
         if child.name == name {
@@ -370,7 +417,7 @@ fn write_run(w: &str, format: &str, text: &str, out: &mut String) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use model::{OBJECT, Op};
+    use model::{EditError, OBJECT, Op};
     use std::io::{Cursor, Write};
     use zip::{ZipWriter, write::SimpleFileOptions};
 
@@ -461,6 +508,62 @@ mod tests {
         ] {
             assert!(xml.contains(kept), "{kept} missing in {xml}");
         }
+    }
+
+    #[test]
+    fn split_keeps_section_break_and_unique_ids() {
+        let file = Docx::open(docx(
+            r#"<w:p w14:paraId="A1" w:rsidR="1"><w:pPr><w:jc/><w:sectPr/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>ab</w:t></w:r></w:p><w:p/>"#,
+        ))
+        .unwrap();
+        let mut document = file.document().clone();
+        let (node, next) = (document.paragraphs()[0].id, document.paragraphs()[1].id);
+        let new_node = NodeId(99);
+        let undo = document
+            .apply(Op::SplitParagraph {
+                node,
+                at: 1,
+                new_node,
+            })
+            .unwrap();
+        assert_eq!(
+            document.apply(Op::MergeParagraphs {
+                node: new_node,
+                next
+            }),
+            Err(EditError::Separated)
+        );
+        let saved = Docx::open(file.save(&document).unwrap()).unwrap();
+        assert!(saved.xml.contains(concat!(
+            r#"<w:p w14:paraId="A1" w:rsidR="1"><w:pPr><w:jc/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">a</w:t></w:r></w:p>"#,
+            r#"<w:p w:rsidR="1"><w:pPr><w:jc/><w:sectPr/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">b</w:t></w:r></w:p><w:p/>"#,
+        )), "{}", saved.xml);
+        document.apply(undo).unwrap();
+        assert_eq!(
+            file.save(&document).unwrap(),
+            file.save(file.document()).unwrap()
+        );
+    }
+
+    #[test]
+    fn merge_removes_one_paragraph_and_keeps_objects() {
+        let file = Docx::open(docx(
+            r#"<w:p><w:r><w:t>a</w:t></w:r></w:p><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>b</w:t><w:drawing/></w:r></w:p><w:sdt><w:sdtContent><w:p/></w:sdtContent></w:sdt>"#,
+        ))
+        .unwrap();
+        let mut document = file.document().clone();
+        let ids: Vec<NodeId> = document.paragraphs().iter().map(|p| p.id).collect();
+        let merge = |node, next| Op::MergeParagraphs { node, next };
+        // Merging would leave the content control empty.
+        assert_eq!(
+            document.apply(merge(ids[1], ids[2])),
+            Err(EditError::Separated)
+        );
+        document.apply(merge(ids[0], ids[1])).unwrap();
+        let saved = Docx::open(file.save(&document).unwrap()).unwrap();
+        assert!(saved.xml.contains(
+            r#"<w:body><w:p><w:r><w:t xml:space="preserve">a</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">b</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:drawing/></w:r></w:p><w:sdt>"#
+        ), "{}", saved.xml);
     }
 
     #[test]
