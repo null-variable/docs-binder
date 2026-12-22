@@ -11,7 +11,7 @@ use crate::{Line, TWIP, fonts::Fonts, paragraph};
 const CELL_MARGIN: i32 = 108 * TWIP;
 const BORDER: i32 = 50;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Page {
     pub width: i32,
     pub height: i32,
@@ -19,7 +19,7 @@ pub struct Page {
 }
 
 /// Something to draw, placed from the top left corner of the page.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Item {
     Line {
         node: NodeId,
