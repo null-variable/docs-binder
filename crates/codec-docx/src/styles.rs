@@ -1,8 +1,8 @@
-//! Character formatting from `styles.xml` and run properties, for display.
+//! Formatting from `styles.xml`, paragraph and run properties, for display.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use model::{CharFormat, Styles};
+use model::{Align, CharFormat, ParagraphFormat, Styles};
 
 use crate::{
     DocxError, split,
@@ -19,6 +19,7 @@ pub struct StyleSheet {
 struct Style {
     based_on: Option<String>,
     format: CharFormat,
+    layout: ParagraphFormat,
 }
 
 impl StyleSheet {
@@ -31,6 +32,13 @@ impl StyleSheet {
             .and_then(|e| e.child(&name("rPrDefault")))
             .and_then(|e| e.child(&name("rPr")))
             .map(|e| char_format(xml, w, e))
+            .transpose()?
+            .unwrap_or_default();
+        let default_layout = root
+            .child(&name("docDefaults"))
+            .and_then(|e| e.child(&name("pPrDefault")))
+            .and_then(|e| e.child(&name("pPr")))
+            .map(|e| paragraph_format(xml, w, e))
             .transpose()?
             .unwrap_or_default();
 
@@ -65,17 +73,43 @@ impl StyleSheet {
                 Some(e) => char_format(xml, w, e)?,
                 None => CharFormat::default(),
             };
-            styles.insert(id, Style { based_on, format });
+            let layout = match element.child(&name("pPr")) {
+                Some(e) => paragraph_format(xml, w, e)?,
+                None => ParagraphFormat::default(),
+            };
+            let style = Style {
+                based_on,
+                format,
+                layout,
+            };
+            styles.insert(id, style);
         }
+        let layouts: BTreeMap<_, _> = paragraphs
+            .keys()
+            .map(|id| {
+                let chain = chain(&paragraphs, id).into_iter().map(|s| s.layout);
+                (
+                    id.clone(),
+                    chain.fold(default_layout, ParagraphFormat::with),
+                )
+            })
+            .collect();
         let resolved = |styles: &BTreeMap<String, Style>, base: CharFormat| {
-            let formats = styles
-                .keys()
-                .map(|id| (id.clone(), inherit(styles, id, base)));
+            let formats = styles.keys().map(|id| {
+                let chain = chain(styles, id).into_iter().map(|s| s.format);
+                (id.clone(), chain.fold(base, CharFormat::with))
+            });
             formats.collect::<BTreeMap<_, _>>()
         };
         let paragraphs = resolved(&paragraphs, defaults);
         Ok(Self {
             styles: Styles {
+                default_layout: default_id
+                    .as_ref()
+                    .and_then(|id| layouts.get(id).copied())
+                    .unwrap_or(default_layout),
+                layouts,
+                own_layouts: BTreeMap::new(),
                 default: default_id
                     .and_then(|id| paragraphs.get(&id).copied())
                     .unwrap_or(defaults),
@@ -100,17 +134,54 @@ impl StyleSheet {
     }
 }
 
-fn inherit(styles: &BTreeMap<String, Style>, id: &str, base: CharFormat) -> CharFormat {
+/// The style and those it is based on, the most general first.
+fn chain<'a>(styles: &'a BTreeMap<String, Style>, id: &'a str) -> Vec<&'a Style> {
     let mut chain = Vec::new();
     let mut seen = BTreeSet::new();
     let mut next = Some(id);
     // A broken file can have styles that are based on each other.
     while let Some(id) = next.filter(|id| seen.insert(*id)) {
         let Some(style) = styles.get(id) else { break };
-        chain.push(style.format);
+        chain.push(style);
         next = style.based_on.as_deref();
     }
-    chain.into_iter().rev().fold(base, CharFormat::with)
+    chain.reverse();
+    chain
+}
+
+// shortcut: first-line indents, line spacing and justified text are not shown, read them with the page layout
+pub fn paragraph_format(
+    xml: &str,
+    w: &str,
+    properties: &Element,
+) -> Result<ParagraphFormat, DocxError> {
+    let value = |element: &str, names: &[&str]| -> Result<Option<String>, DocxError> {
+        let Some(e) = properties.child(&format!("{w}{element}")) else {
+            return Ok(None);
+        };
+        for name in names {
+            if let Some(value) = e.attr(xml, &format!("{w}{name}"))? {
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
+    };
+    // At most the 22 inches Word allows. Text is not moved out into the margin.
+    let twips = |value: Option<String>| {
+        let value = value.and_then(|v| v.parse::<i32>().ok());
+        value.map(|v| v.clamp(0, 31680) as u32)
+    };
+    Ok(ParagraphFormat {
+        align: value("jc", &["val"])?.map(|v| match v.as_str() {
+            "center" => Align::Center,
+            "right" | "end" => Align::Right,
+            _ => Align::Left,
+        }),
+        space_before: twips(value("spacing", &["before"])?),
+        space_after: twips(value("spacing", &["after"])?),
+        indent_left: twips(value("ind", &["left", "start"])?),
+        indent_right: twips(value("ind", &["right", "end"])?),
+    })
 }
 
 fn is_on(value: &str) -> bool {

@@ -6,7 +6,10 @@ mod xml;
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use codec_opc::{OpcError, Package};
-use model::{Block, CharFormat, Document, Inline, NodeId, OpaqueKind, Paragraph, RunFormat, Table};
+use model::{
+    Block, CharFormat, Document, Inline, NodeId, OpaqueKind, Paragraph, ParagraphFormat, RunFormat,
+    Table,
+};
 use quick_xml::escape::partial_escape;
 use styles::StyleSheet;
 use xml::Element;
@@ -217,6 +220,13 @@ impl<'a> BlockReader<'a> {
             .map(|s| s.attr(self.xml, &format!("{}val", self.w)))
             .transpose()?
             .flatten();
+        if let Some(properties) = properties {
+            let layout = styles::paragraph_format(self.xml, self.w, properties)?;
+            if layout != ParagraphFormat::default() {
+                let own = &mut self.sheet.styles.own_layouts;
+                own.insert(element.span.start, layout);
+            }
+        }
         let mut inlines = Vec::new();
         self.inlines(element, &mut inlines)?;
         Ok(Paragraph {
@@ -521,6 +531,48 @@ mod tests {
             file.document().paragraphs()[0].style.as_deref(),
             Some("Heading1")
         );
+    }
+
+    #[test]
+    fn resolves_paragraph_layout() {
+        let styles = r#"<w:styles>
+            <w:docDefaults><w:pPrDefault><w:pPr><w:spacing w:after="160"/></w:pPr></w:pPrDefault></w:docDefaults>
+            <w:style w:type="paragraph" w:styleId="Title"><w:pPr><w:jc w:val="center"/><w:spacing w:before="240"/></w:pPr></w:style>
+            <w:style w:type="paragraph" w:styleId="Sub"><w:basedOn w:val="Title"/><w:pPr><w:ind w:start="720" w:right="-5"/></w:pPr></w:style>
+        </w:styles>"#;
+        let document = r#"<w:document><w:body><w:p/>
+            <w:p><w:pPr><w:pStyle w:val="Sub"/></w:pPr></w:p>
+            <w:p><w:pPr><w:pStyle w:val="Sub"/><w:spacing w:after="0"/><w:ind w:left="x"/><w:jc w:val="both"/></w:pPr></w:p>
+        </w:body></w:document>"#;
+        let file = Docx::open(zipped(&[
+            ("_rels/.rels", RELS),
+            ("word/document.xml", document),
+            (
+                "word/_rels/document.xml.rels",
+                r#"<Relationships><Relationship Type="x/styles" Target="styles.xml"/></Relationships>"#,
+            ),
+            ("word/styles.xml", styles),
+        ]))
+        .unwrap();
+        let d = file.document();
+        let layouts: Vec<_> = d.paragraphs().iter().map(|p| d.styles.layout(p)).collect();
+        let plain = ParagraphFormat {
+            space_after: Some(160),
+            ..ParagraphFormat::default()
+        };
+        let sub = ParagraphFormat {
+            align: Some(model::Align::Center),
+            space_before: Some(240),
+            indent_left: Some(720),
+            indent_right: Some(0),
+            ..plain
+        };
+        let own = ParagraphFormat {
+            align: Some(model::Align::Left),
+            space_after: Some(0),
+            ..sub
+        };
+        assert_eq!(layouts, [plain, sub, own]);
     }
 
     #[test]
