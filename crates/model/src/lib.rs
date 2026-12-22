@@ -1,6 +1,10 @@
 //! Format-independent document model. Snapshots share unchanged blocks through `Arc`.
 
-use std::{collections::BTreeMap, ops::Range, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
@@ -153,6 +157,8 @@ pub struct Styles {
     /// Sections that end in a paragraph, by the start of its `Paragraph::source`.
     pub sections: BTreeMap<usize, Section>,
     pub last_section: Section,
+    /// Objects that are page breaks, by the start of their source.
+    pub page_breaks: BTreeSet<usize>,
 }
 
 impl Styles {

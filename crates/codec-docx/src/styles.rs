@@ -177,6 +177,7 @@ impl StyleSheet {
                 own_layouts: BTreeMap::new(),
                 sections: BTreeMap::new(),
                 last_section: model::Section::default(),
+                page_breaks: Default::default(),
                 default: default_id
                     .and_then(|id| paragraphs.get(&id).cloned())
                     .unwrap_or(defaults),
