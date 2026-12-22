@@ -48,6 +48,38 @@ impl CharFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// Paragraph formatting. `None` leaves the value to the style below. Lengths are in twips,
+/// 1/20 of a point.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ParagraphFormat {
+    pub align: Option<Align>,
+    pub space_before: Option<u32>,
+    pub space_after: Option<u32>,
+    pub indent_left: Option<u32>,
+    pub indent_right: Option<u32>,
+}
+
+impl ParagraphFormat {
+    /// This format with the values that `over` sets replaced.
+    pub fn with(self, over: Self) -> Self {
+        Self {
+            align: over.align.or(self.align),
+            space_before: over.space_before.or(self.space_before),
+            space_after: over.space_after.or(self.space_after),
+            indent_left: over.indent_left.or(self.indent_left),
+            indent_right: over.indent_right.or(self.indent_right),
+        }
+    }
+}
+
 /// Formatting of a piece of text: what the file says, and what was changed since.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunFormat {
@@ -64,9 +96,23 @@ pub struct Styles {
     pub paragraphs: BTreeMap<String, CharFormat>,
     /// By the start of `RunFormat::source`.
     pub runs: BTreeMap<usize, CharFormat>,
+    /// For paragraphs without a known style.
+    pub default_layout: ParagraphFormat,
+    /// By paragraph style.
+    pub layouts: BTreeMap<String, ParagraphFormat>,
+    /// What paragraphs set themselves, by the start of `Paragraph::source`.
+    pub own_layouts: BTreeMap<usize, ParagraphFormat>,
 }
 
 impl Styles {
+    pub fn layout(&self, p: &Paragraph) -> ParagraphFormat {
+        let base = p.style.as_ref().and_then(|s| self.layouts.get(s));
+        let own = self.own_layouts.get(&p.source.start);
+        base.copied()
+            .unwrap_or(self.default_layout)
+            .with(own.copied().unwrap_or_default())
+    }
+
     /// The format of text in a paragraph with this style.
     pub fn resolve(&self, style: Option<&str>, run: &RunFormat) -> CharFormat {
         let base = style.and_then(|s| self.paragraphs.get(s));

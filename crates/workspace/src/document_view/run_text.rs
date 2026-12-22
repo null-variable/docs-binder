@@ -8,6 +8,7 @@ use gpui::{
     TextRun, TextStyle, Window, point, px, size,
 };
 use icu_segmenter::LineSegmenter;
+use model::Align;
 use unicode_segmentation::UnicodeSegmentation;
 
 const LINE_HEIGHT: f32 = 1.7;
@@ -17,6 +18,7 @@ pub struct RunText {
     highlights: Vec<(Range<usize>, HighlightStyle)>,
     /// Text size in pixels from each offset on. The first offset is 0.
     sizes: Vec<(usize, f32)>,
+    align: Align,
     layout: RunLayout,
 }
 
@@ -39,6 +41,8 @@ struct Line {
     /// Distance from the top of the line.
     baseline: Pixels,
     height: Pixels,
+    /// Empty space before the text, from its alignment.
+    left: Pixels,
     pieces: Vec<Piece>,
 }
 
@@ -74,7 +78,7 @@ impl Piece {
 impl Line {
     fn x(&self, index: usize) -> Pixels {
         let piece = self.pieces.iter().rev().find(|p| p.start <= index);
-        piece.map_or(px(0.), |p| p.x + p.shaped.x_for_index(index - p.start))
+        self.left + piece.map_or(px(0.), |p| p.x + p.shaped.x_for_index(index - p.start))
     }
 }
 
@@ -108,10 +112,11 @@ impl RunLayout {
         let Some(line) = line.or(placed.lines.last()) else {
             return 0;
         };
-        let piece = line.pieces.iter().rev().find(|p| p.x <= at.x);
+        let x = at.x - line.left;
+        let piece = line.pieces.iter().rev().find(|p| p.x <= x);
         piece
             .or(line.pieces.first())
-            .map_or(line.range.start, |p| p.closest_index(at.x))
+            .map_or(line.range.start, |p| p.closest_index(x))
     }
 
     /// One rectangle for each line that `range` touches.
@@ -131,7 +136,7 @@ impl RunLayout {
                 let left = if i == first {
                     from.left()
                 } else {
-                    bounds.left()
+                    bounds.left() + line.left
                 };
                 let right = if i == last { to.left() } else { bounds.right() };
                 let top = bounds.top() + line.top;
@@ -153,11 +158,13 @@ impl RunText {
         text: String,
         highlights: Vec<(Range<usize>, HighlightStyle)>,
         sizes: Vec<(usize, f32)>,
+        align: Align,
     ) -> Self {
         Self {
             text: text.into(),
             highlights,
             sizes,
+            align,
             layout: RunLayout::default(),
         }
     }
@@ -271,6 +278,7 @@ fn line(
         top,
         baseline,
         height,
+        left: px(0.),
         pieces,
     }
 }
@@ -373,7 +381,7 @@ impl Element for RunText {
                     placed.lines = place(&text, &sizes, &runs, width, window);
                     placed.wrapped_to = Some(width);
                 }
-                let line_width = |l: &Line| l.x(l.range.end);
+                let line_width = |l: &Line| l.x(l.range.end) - l.left;
                 let widest = placed
                     .lines
                     .iter()
@@ -403,6 +411,16 @@ impl Element for RunText {
             placed.lines = place(&self.text, &self.sizes, runs, Some(width), window);
             placed.wrapped_to = Some(Some(width));
         }
+        for line in &mut placed.lines {
+            // Spaces at the end do not move the text.
+            let ink = self.text[line.range.clone()].trim_end().len();
+            let room = width - (line.x(line.range.start + ink) - line.left);
+            line.left = match self.align {
+                Align::Left => px(0.),
+                Align::Center => room.max(px(0.)) / 2.,
+                Align::Right => room.max(px(0.)),
+            };
+        }
     }
 
     fn paint(
@@ -418,7 +436,7 @@ impl Element for RunText {
         for line in &self.layout.0.borrow().lines {
             for piece in &line.pieces {
                 let y = line.top + line.baseline - piece.baseline();
-                let at = bounds.origin + point(piece.x, y);
+                let at = bounds.origin + point(line.left + piece.x, y);
                 let (text, height) = (&piece.shaped, piece.height);
                 // A glyph that cannot be drawn must not take the rest of the page with it.
                 let _ = text.paint_background(at, height, TextAlign::Left, None, window, cx);
@@ -431,6 +449,30 @@ impl Element for RunText {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn aligned_text_is_hit_where_it_is_drawn(cx: &mut gpui::TestAppContext) {
+        use gpui::{ParentElement, Styled, div};
+        let cx = cx.add_empty_window();
+        let mut starts = Vec::new();
+        for align in [Align::Left, Align::Center, Align::Right] {
+            let text = RunText::new("abc de\nf".into(), vec![], vec![(0, 16.)], align);
+            let layout = text.layout().clone();
+            let space = size(px(300.), px(200.));
+            cx.draw(point(px(10.), px(10.)), space, |_, _| {
+                div().w(px(300.)).child(text)
+            });
+            for index in 0..=8 {
+                let caret = layout.caret(index).unwrap();
+                assert!(caret.left() >= px(10.) && caret.left() <= px(310.));
+                let at = point(caret.left(), caret.center().y);
+                assert_eq!(layout.index_at(at), index, "{align:?}");
+            }
+            starts.push(layout.caret(0).unwrap().left());
+        }
+        assert!(starts[0] < starts[1] && starts[1] < starts[2]);
+        assert_eq!(starts[0], px(10.));
+    }
 
     #[test]
     fn lines_break_between_words_and_inside_long_ones() {

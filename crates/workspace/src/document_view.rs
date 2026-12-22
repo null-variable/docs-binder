@@ -355,7 +355,11 @@ impl DocumentView {
             )
         };
         let (text, highlights) = text;
-        let text = RunText::new(text, highlights, sizes);
+        let layout = self.document.styles.layout(p);
+        // A twip is 1/15 of a pixel.
+        let pixels = |twips: Option<u32>| px(twips.unwrap_or(0) as f32 / 15.);
+        let align = layout.align.unwrap_or_default();
+        let text = RunText::new(text, highlights, sizes, align);
         div()
             .relative()
             .cursor_text()
@@ -369,7 +373,10 @@ impl DocumentView {
                 this.mouse_drag(id, e, cx);
             }))
             .child(self.caret_layer(id, text.layout().clone(), offsets, cx))
-            .py(px(4.))
+            .pt(pixels(layout.space_before))
+            .pb(pixels(layout.space_after))
+            .pl(pixels(layout.indent_left))
+            .pr(pixels(layout.indent_right))
             .child(text)
     }
 
