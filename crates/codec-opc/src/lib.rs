@@ -29,6 +29,21 @@ pub enum OpcError {
     NoMainPart,
 }
 
+#[derive(Debug)]
+pub struct Relation {
+    pub id: String,
+    kind: String,
+    /// Name of the part.
+    pub target: String,
+}
+
+impl Relation {
+    /// Whether the type ends in `kind`. The start differs between versions of the format.
+    pub fn is(&self, kind: &str) -> bool {
+        self.kind.ends_with(kind)
+    }
+}
+
 pub struct Package {
     bytes: Arc<[u8]>,
     archive: ZipArchive<Cursor<Arc<[u8]>>>,
@@ -73,11 +88,18 @@ impl Package {
     /// Name of the part that `source` refers to with a relationship type ending in `kind`.
     /// The package itself is the source `""`.
     pub fn related(&mut self, source: &str, kind: &str) -> Result<Option<String>, OpcError> {
+        let relations = self.relations(source)?;
+        Ok(relations.into_iter().find(|r| r.is(kind)).map(|r| r.target))
+    }
+
+    /// What `source` refers to inside of the package.
+    pub fn relations(&mut self, source: &str) -> Result<Vec<Relation>, OpcError> {
         let (folder, name) = source.rsplit_once('/').unwrap_or(("", source));
         let rels = match self.part(&resolve(folder, &format!("_rels/{name}.rels"))) {
-            Err(OpcError::Zip(ZipError::FileNotFound)) => return Ok(None),
+            Err(OpcError::Zip(ZipError::FileNotFound)) => return Ok(Vec::new()),
             other => other?,
         };
+        let mut relations = Vec::new();
         let mut reader = Reader::from_str(&rels);
         loop {
             match reader.read_event()? {
@@ -90,13 +112,18 @@ impl Package {
                             None => Ok(None),
                         }
                     };
-                    if attr("Type")?.is_some_and(|t| t.ends_with(kind))
-                        && let Some(target) = attr("Target")?
+                    let is_external = attr("TargetMode")?.is_some_and(|m| m == "External");
+                    if let (false, Some(kind), Some(target)) =
+                        (is_external, attr("Type")?, attr("Target")?)
                     {
-                        return Ok(Some(resolve(folder, &target)));
+                        relations.push(Relation {
+                            id: attr("Id")?.unwrap_or_default(),
+                            kind,
+                            target: resolve(folder, &target),
+                        });
                     }
                 }
-                Event::Eof => return Ok(None),
+                Event::Eof => return Ok(relations),
                 _ => {}
             }
         }

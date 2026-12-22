@@ -977,6 +977,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "codec-xlsx"
+version = "0.1.0"
+dependencies = [
+ "calc",
+ "codec-opc",
+ "model",
+ "quick-xml 0.43.0",
+ "thiserror 2.0.21",
+ "zip",
+]
+
+[[package]]
 name = "codespan-reporting"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

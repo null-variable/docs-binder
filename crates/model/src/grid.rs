@@ -136,11 +136,14 @@ pub struct Formula {
     pub offset: (i32, i32),
 }
 
+/// Cells of one column with their row in the block.
+type Block = Vec<(u16, Cell)>;
+
 #[derive(Debug, Clone, Default)]
 pub struct Sheet {
     pub name: String,
     /// By column and block, so that whole columns are read in one go. Cells are sorted by row.
-    blocks: BTreeMap<(u32, u32), Arc<Vec<(u16, Cell)>>>,
+    blocks: BTreeMap<(u32, u32), Arc<Block>>,
     pub formulas: HashMap<At, Formula>,
     size: (u32, u32),
 }
