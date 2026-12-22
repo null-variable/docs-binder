@@ -32,7 +32,12 @@ pub struct Paragraph {
     pub id: NodeId,
     pub style: Option<String>,
     pub inlines: Vec<Inline>,
+    /// Halves of a split paragraph share their source.
     pub source: SourceSpan,
+    /// Source position of the element that holds it. Only paragraphs in the same one can be merged.
+    pub parent: usize,
+    /// A section break follows and is stored in this paragraph.
+    pub ends_section: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,15 +55,31 @@ pub enum Inline {
         format: Option<SourceSpan>,
     },
     /// Content the codec does not interpret, written back verbatim.
-    Opaque { source: SourceSpan, visible: bool },
+    Opaque {
+        source: SourceSpan,
+        kind: OpaqueKind,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpaqueKind {
+    /// Seen by the user, such as an image.
+    Object,
+    Hidden,
+    /// Start and end of a link or field, which must stay in one paragraph.
+    Open,
+    Close,
 }
 
 impl Inline {
     fn len(&self) -> usize {
         match self {
             Inline::Text { text, .. } => text.len(),
-            Inline::Opaque { visible: true, .. } => OBJECT.len_utf8(),
-            Inline::Opaque { visible: false, .. } => 0,
+            Inline::Opaque {
+                kind: OpaqueKind::Object,
+                ..
+            } => OBJECT.len_utf8(),
+            Inline::Opaque { .. } => 0,
         }
     }
 }
@@ -73,12 +94,32 @@ pub enum Op {
     },
     /// Restores exact paragraph content. This is the inverse of every text edit.
     SetInlines { node: NodeId, inlines: Vec<Inline> },
+    /// Moves the text from grapheme cluster `at` on into a new paragraph after this one.
+    SplitParagraph {
+        node: NodeId,
+        at: usize,
+        new_node: NodeId,
+    },
+    /// Joins a paragraph with the one right after it.
+    MergeParagraphs { node: NodeId, next: NodeId },
+    /// Restores exact paragraphs. This is the inverse of splitting and merging.
+    ReplaceParagraphs {
+        nodes: Vec<NodeId>,
+        paragraphs: Vec<Paragraph>,
+    },
 }
 
 impl Op {
-    pub fn node(&self) -> NodeId {
+    /// Every paragraph the op changes, adds or removes.
+    pub fn nodes(&self) -> Vec<NodeId> {
         match self {
-            Op::ReplaceText { node, .. } | Op::SetInlines { node, .. } => *node,
+            Op::ReplaceText { node, .. } | Op::SetInlines { node, .. } => vec![*node],
+            Op::SplitParagraph { node, new_node, .. } => vec![*node, *new_node],
+            Op::MergeParagraphs { node, next } => vec![*node, *next],
+            Op::ReplaceParagraphs { nodes, paragraphs } => {
+                let new = paragraphs.iter().map(|p| p.id);
+                nodes.iter().copied().chain(new).collect()
+            }
         }
     }
 }
@@ -95,6 +136,14 @@ pub enum EditError {
     },
     #[error("the range contains an object that text editing would destroy")]
     ObjectInRange,
+    #[error("a paragraph cannot be split inside a link or field")]
+    SplitInside,
+    #[error("paragraph {} does not directly follow the one before it", .0.0)]
+    NotAdjacent(NodeId),
+    #[error(
+        "these paragraphs cannot be joined because a section break or form control separates them"
+    )]
+    Separated,
 }
 
 impl Document {
@@ -117,24 +166,88 @@ impl Document {
         self.blocks.iter().find_map(|b| b.paragraph(id))
     }
 
+    /// The highest id in use.
+    pub fn last_id(&self) -> NodeId {
+        NodeId(self.blocks.iter().map(|b| b.last_id()).max().unwrap_or(0))
+    }
+
     /// Applies `op` and returns its inverse. On error the document is unchanged.
     pub fn apply(&mut self, op: Op) -> Result<Op, EditError> {
-        let node = op.node();
-        let current = self
-            .paragraph(node)
-            .ok_or(EditError::NoSuchParagraph(node))?;
-        let next = match op {
-            Op::ReplaceText { range, text, .. } => current.replaced(range, &text)?,
-            Op::SetInlines { inlines, .. } => inlines,
-        };
+        let get = |id| self.paragraph(id).ok_or(EditError::NoSuchParagraph(id));
+        match op {
+            Op::ReplaceText { node, range, text } => {
+                let inlines = get(node)?.replaced(range, &text)?;
+                self.set_inlines(node, inlines)
+            }
+            Op::SetInlines { node, inlines } => self.set_inlines(node, inlines),
+            Op::SplitParagraph { node, at, new_node } => {
+                let halves = get(node)?.split(at, new_node)?;
+                self.replace_paragraphs(&[node], halves.into())
+            }
+            Op::MergeParagraphs { node, next } => {
+                let merged = get(node)?.merged(get(next)?);
+                // Whether they are neighbours at all matters more than why they cannot be joined.
+                self.check_adjacent(&[node, next])?;
+                self.replace_paragraphs(&[node, next], vec![merged?])
+            }
+            Op::ReplaceParagraphs { nodes, paragraphs } => {
+                self.replace_paragraphs(&nodes, paragraphs)
+            }
+        }
+    }
+
+    fn set_inlines(&mut self, node: NodeId, inlines: Vec<Inline>) -> Result<Op, EditError> {
         let paragraph =
             paragraph_mut(&mut self.blocks, node).ok_or(EditError::NoSuchParagraph(node))?;
-        let inlines = std::mem::replace(&mut paragraph.inlines, next);
+        let inlines = std::mem::replace(&mut paragraph.inlines, inlines);
         Ok(Op::SetInlines { node, inlines })
+    }
+
+    fn check_adjacent(&mut self, nodes: &[NodeId]) -> Result<Vec<Paragraph>, EditError> {
+        let first = *nodes.first().ok_or(EditError::Separated)?;
+        let (blocks, i) =
+            siblings_mut(&mut self.blocks, first).ok_or(EditError::NoSuchParagraph(first))?;
+        nodes
+            .iter()
+            .enumerate()
+            .map(|(k, id)| match blocks.get(i + k).map(|b| &**b) {
+                Some(Block::Paragraph(p)) if p.id == *id => Ok(p.clone()),
+                _ => Err(EditError::NotAdjacent(*id)),
+            })
+            .collect()
+    }
+
+    fn replace_paragraphs(
+        &mut self,
+        nodes: &[NodeId],
+        new: Vec<Paragraph>,
+    ) -> Result<Op, EditError> {
+        let paragraphs = self.check_adjacent(nodes)?;
+        let (blocks, i) =
+            siblings_mut(&mut self.blocks, nodes[0]).ok_or(EditError::NoSuchParagraph(nodes[0]))?;
+        let inverse = Op::ReplaceParagraphs {
+            nodes: new.iter().map(|p| p.id).collect(),
+            paragraphs,
+        };
+        blocks.splice(
+            i..i + nodes.len(),
+            new.into_iter().map(|p| Arc::new(Block::Paragraph(p))),
+        );
+        Ok(inverse)
     }
 }
 
 impl Block {
+    fn last_id(&self) -> u64 {
+        match self {
+            Block::Paragraph(p) => p.id.0,
+            Block::Table(t) => {
+                let cells = t.rows.iter().flatten().flatten();
+                cells.map(|b| b.last_id()).fold(t.id.0, u64::max)
+            }
+        }
+    }
+
     pub fn paragraph(&self, id: NodeId) -> Option<&Paragraph> {
         match self {
             Block::Paragraph(p) => (p.id == id).then_some(p),
@@ -161,26 +274,148 @@ fn paragraph_mut(blocks: &mut [Arc<Block>], id: NodeId) -> Option<&mut Paragraph
     }
 }
 
+/// The block list that directly holds the paragraph, and its index there.
+fn siblings_mut(blocks: &mut Vec<Arc<Block>>, id: NodeId) -> Option<(&mut Vec<Arc<Block>>, usize)> {
+    let i = blocks.iter().position(|b| b.paragraph(id).is_some())?;
+    if matches!(&*blocks[i], Block::Paragraph(_)) {
+        return Some((blocks, i));
+    }
+    match Arc::make_mut(&mut blocks[i]) {
+        Block::Paragraph(_) => None,
+        Block::Table(t) => t
+            .rows
+            .iter_mut()
+            .flatten()
+            .find_map(|cell| siblings_mut(cell, id)),
+    }
+}
+
 impl Paragraph {
     pub fn text(&self) -> String {
         let mut out = String::new();
         for inline in &self.inlines {
             match inline {
                 Inline::Text { text, .. } => out.push_str(text),
-                Inline::Opaque { visible: true, .. } => out.push(OBJECT),
-                Inline::Opaque { visible: false, .. } => {}
+                Inline::Opaque {
+                    kind: OpaqueKind::Object,
+                    ..
+                } => out.push(OBJECT),
+                Inline::Opaque { .. } => {}
             }
         }
         out
     }
 
-    fn replaced(&self, range: Range<usize>, new: &str) -> Result<Vec<Inline>, EditError> {
+    /// Byte offsets of the grapheme cluster boundaries in the text.
+    fn bounds(&self) -> Vec<usize> {
         let text = self.text();
-        let bounds: Vec<usize> = text
-            .grapheme_indices(true)
+        text.grapheme_indices(true)
             .map(|(i, _)| i)
             .chain([text.len()])
-            .collect();
+            .collect()
+    }
+
+    fn split(&self, at: usize, new_node: NodeId) -> Result<[Self; 2], EditError> {
+        let bounds = self.bounds();
+        let at = *bounds.get(at).ok_or(EditError::OutOfRange {
+            start: at,
+            end: at,
+            len: bounds.len() - 1,
+        })?;
+        // Hidden content at the split stays before it, except at the very start.
+        let mut cut = None;
+        let (mut pos, mut depth) = (0, 0usize);
+        for (i, inline) in self.inlines.iter().enumerate() {
+            let inside = pos < at && at < pos + inline.len();
+            if depth == 0 && (inside || pos == at && (at > 0 || cut.is_none())) {
+                cut = Some((i, at - pos));
+            }
+            match inline {
+                Inline::Opaque {
+                    kind: OpaqueKind::Open,
+                    ..
+                } => depth += 1,
+                Inline::Opaque {
+                    kind: OpaqueKind::Close,
+                    ..
+                } => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            pos += inline.len();
+        }
+        if depth == 0 && pos == at && (at > 0 || cut.is_none()) {
+            cut = Some((self.inlines.len(), 0));
+        }
+        let (i, offset) = cut.ok_or(EditError::SplitInside)?;
+
+        let mut left = self.inlines[..i].to_vec();
+        let mut right = self.inlines[i..].to_vec();
+        if offset > 0
+            && let Some(Inline::Text { text, format }) = right.first_mut()
+        {
+            let rest = text.split_off(offset);
+            left.push(Inline::Text {
+                text: std::mem::replace(text, rest),
+                format: format.clone(),
+            });
+        }
+        // An empty half remembers the format, so that typing there looks like the text around it.
+        let format = |inline: &Inline| match inline {
+            Inline::Text { format, .. } => Some(Inline::Text {
+                text: String::new(),
+                format: format.clone(),
+            }),
+            Inline::Opaque { .. } => None,
+        };
+        let (last, first) = (
+            left.iter().rev().find_map(format),
+            right.iter().find_map(format),
+        );
+        match (last, first) {
+            (Some(last), None) => right.push(last),
+            (None, Some(first)) => left.push(first),
+            _ => {}
+        }
+        Ok([
+            Self {
+                inlines: left,
+                ends_section: false,
+                ..self.clone()
+            },
+            Self {
+                id: new_node,
+                inlines: right,
+                ..self.clone()
+            },
+        ])
+    }
+
+    fn merged(&self, next: &Self) -> Result<Self, EditError> {
+        if self.parent != next.parent || self.ends_section {
+            return Err(EditError::Separated);
+        }
+        let inlines = |own: &[Inline]| [own, &next.inlines].concat();
+        if self.text().is_empty() {
+            // Removing an empty line must not restyle the text after it.
+            let mut own = self.inlines.clone();
+            own.retain(|i| matches!(i, Inline::Opaque { .. }));
+            return Ok(Self {
+                inlines: inlines(&own),
+                ..next.clone()
+            });
+        }
+        if next.ends_section && self.source != next.source {
+            return Err(EditError::Separated);
+        }
+        Ok(Self {
+            inlines: inlines(&self.inlines),
+            ends_section: next.ends_section,
+            ..self.clone()
+        })
+    }
+
+    fn replaced(&self, range: Range<usize>, new: &str) -> Result<Vec<Inline>, EditError> {
+        let bounds = self.bounds();
         if range.start > range.end || range.end >= bounds.len() {
             return Err(EditError::OutOfRange {
                 start: range.start,
@@ -207,7 +442,9 @@ impl Paragraph {
         let host = if start < end {
             hosts(&at_start)
         } else {
-            hosts(&|s| s.start < start && start <= s.end).or_else(|| hosts(&at_start))
+            hosts(&|s| s.start < start && start <= s.end)
+                .or_else(|| hosts(&at_start))
+                .or_else(|| hosts(&|s| s.start == start))
         };
 
         let mut out = Vec::with_capacity(self.inlines.len() + 1);
@@ -234,8 +471,8 @@ impl Paragraph {
                         });
                     }
                 }
-                Inline::Opaque { visible, .. } => {
-                    if *visible && start < span.end && span.start < end {
+                Inline::Opaque { kind, .. } => {
+                    if *kind == OpaqueKind::Object && start < span.end && span.start < end {
                         return Err(EditError::ObjectInRange);
                     }
                     out.push(inline.clone());
@@ -266,6 +503,8 @@ mod tests {
             style: None,
             inlines,
             source: 0..0,
+            parent: 0,
+            ends_section: false,
         };
         Document {
             version: 0,
@@ -315,11 +554,11 @@ mod tests {
     fn objects_survive_edits() {
         let image = Inline::Opaque {
             source: 9..10,
-            visible: true,
+            kind: OpaqueKind::Object,
         };
         let bookmark = Inline::Opaque {
             source: 7..8,
-            visible: false,
+            kind: OpaqueKind::Hidden,
         };
         let mut d = doc(vec![text("ab", 0), bookmark.clone(), text("c", 5), image]);
         let before = d.clone();
@@ -327,6 +566,51 @@ mod tests {
         assert_eq!(d, before);
         d.apply(replace(0..3, "")).unwrap();
         assert_eq!(d.paragraph(NodeId(1)).unwrap().inlines[0], bookmark);
+    }
+
+    #[test]
+    fn split_and_merge_undo_exactly() {
+        let mark = |at: usize, kind| Inline::Opaque {
+            source: at..at + 1,
+            kind,
+        };
+        let link = [
+            mark(7, OpaqueKind::Open),
+            text("cd", 5),
+            mark(9, OpaqueKind::Close),
+        ];
+        let mut d = doc([vec![text("ab", 0)], link.to_vec()].concat());
+        let before = d.clone();
+        let split = |at| Op::SplitParagraph {
+            node: NodeId(1),
+            at,
+            new_node: NodeId(2),
+        };
+        assert_eq!(d.apply(split(3)), Err(EditError::SplitInside));
+        for at in [0, 1, 2, 4] {
+            let undo = d.apply(split(at)).unwrap();
+            assert_eq!(d.paragraphs()[0].text(), "abcd"[..at]);
+            assert_eq!(d.paragraphs()[1].text(), "abcd"[at..]);
+            let merge = Op::MergeParagraphs {
+                node: NodeId(1),
+                next: NodeId(2),
+            };
+            let split_again = d.apply(merge).unwrap();
+            assert_eq!(d.paragraphs()[0].text(), "abcd");
+            d.apply(split_again).unwrap();
+            d.apply(undo).unwrap();
+            assert_eq!(d, before);
+        }
+
+        // Typing in the new empty paragraph continues the format of the text before it.
+        d.apply(split(4)).unwrap();
+        d.apply(Op::ReplaceText {
+            node: NodeId(2),
+            range: 0..0,
+            text: "x".into(),
+        })
+        .unwrap();
+        assert_eq!(d.paragraphs()[1].inlines, [text("x", 5)]);
     }
 
     #[test]

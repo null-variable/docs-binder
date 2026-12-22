@@ -85,7 +85,8 @@ fn pending(store: &Store) -> Vec<Change> {
             description: c.description.clone().into(),
             edits: match store.preview(id) {
                 Ok(next) => {
-                    let nodes: BTreeSet<NodeId> = c.transaction.ops.iter().map(Op::node).collect();
+                    let nodes: BTreeSet<NodeId> =
+                        c.transaction.ops.iter().flat_map(Op::nodes).collect();
                     let text = |d: &Document, n| d.paragraph(n).map(Paragraph::text);
                     Ok(nodes
                         .into_iter()
@@ -162,7 +163,20 @@ impl DocumentView {
     /// Takes over the current state of the document from the session.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if let Ok(open) = lock(&self.session).document(self.id) {
-            self.document = open.store.snapshot();
+            let old = std::mem::replace(&mut self.document, open.store.snapshot());
+            let (old, new) = (&old.blocks, &self.document.blocks);
+            if old.len() != new.len() {
+                // Tell the list where blocks came or went, so that it keeps its scroll position.
+                let start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+                let end = old[start..]
+                    .iter()
+                    .rev()
+                    .zip(new[start..].iter().rev())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                self.blocks
+                    .splice(start..old.len() - end, new.len() - end - start);
+            }
             self.changes = pending(&open.store);
             self.modified = open.is_modified();
         }
@@ -378,12 +392,7 @@ impl DocumentView {
         .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste_clipboard(cx)))
         .on_action(cx.listener(|this, _: &InsertTab, _, cx| this.insert("\t", cx)))
         .on_action(cx.listener(|this, _: &LineBreak, _, cx| this.insert("\n", cx)))
-        // shortcut: Enter only explains itself, split the paragraph when the model has an op for it
-        .on_action(cx.listener(|this, _: &NewParagraph, _, cx| {
-            this.message =
-                Some("New paragraphs are not supported yet. Shift+Enter adds a line.".into());
-            cx.notify();
-        }))
+        .on_action(cx.listener(|this, _: &NewParagraph, _, cx| this.new_paragraph(cx)))
     }
 
     fn card(&self, change: &Change, cx: &mut Context<Self>) -> Div {
@@ -800,7 +809,25 @@ mod tests {
         assert_eq!(text(), "one ab 한");
         cx.dispatch_action(SaveCopy);
         assert_eq!(text(), "글");
-        cx.simulate_keystrokes("enter");
-        assert_eq!(text(), "글");
+
+        // Paragraphs split and merge, and the caret follows through undo.
+        let texts = || -> Vec<String> {
+            let snapshot = lock(&session).document(1).unwrap().store.snapshot();
+            snapshot.paragraphs().iter().map(|p| p.text()).collect()
+        };
+        cx.simulate_keystrokes("enter a");
+        assert_eq!(texts(), ["글", "a"]);
+        view.read_with(cx, |view, _| assert_eq!(view.blocks.item_count(), 2));
+        cx.simulate_keystrokes("left backspace");
+        assert_eq!(texts(), ["글a"]);
+        view.read_with(cx, |view, _| assert_eq!(view.blocks.item_count(), 1));
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(texts(), ["글", "a"]);
+        cx.simulate_keystrokes("secondary-z secondary-z");
+        assert_eq!(texts(), ["글"]);
+        cx.simulate_keystrokes("b left enter");
+        assert_eq!(texts(), ["글", "b"]);
+        cx.simulate_keystrokes("left delete");
+        assert_eq!(texts(), ["글b"]);
     }
 }
