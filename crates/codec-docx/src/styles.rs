@@ -153,3 +153,94 @@ fn char_format(xml: &str, w: &str, properties: &Element) -> Result<CharFormat, D
     }
     Ok(format)
 }
+
+/// Children of run properties in the order the schema requires.
+const ORDER: [&str; 39] = [
+    "rStyle",
+    "rFonts",
+    "b",
+    "bCs",
+    "i",
+    "iCs",
+    "caps",
+    "smallCaps",
+    "strike",
+    "dstrike",
+    "outline",
+    "shadow",
+    "emboss",
+    "imprint",
+    "noProof",
+    "snapToGrid",
+    "vanish",
+    "webHidden",
+    "color",
+    "spacing",
+    "w",
+    "kern",
+    "position",
+    "sz",
+    "szCs",
+    "highlight",
+    "u",
+    "effect",
+    "bdr",
+    "shd",
+    "fitText",
+    "vertAlign",
+    "rtl",
+    "cs",
+    "em",
+    "lang",
+    "eastAsianLayout",
+    "specVanish",
+    "oMath",
+];
+
+/// The run properties `source`, which may be empty, with `changes` written into them.
+pub fn run_properties(w: &str, source: &str, changes: CharFormat) -> Result<String, DocxError> {
+    let element = |name, value: String| (name, format!("<{w}{name} {w}val=\"{value}\"/>"));
+    let switch = |name, on: Option<bool>| on.map(|on| element(name, u8::from(on).to_string()));
+    let underline = |on| if on { "single" } else { "none" };
+    let new: Vec<(&str, String)> = [
+        switch("b", changes.bold),
+        switch("i", changes.italic),
+        switch("strike", changes.strike),
+        changes.color.map(|c| element("color", format!("{c:06X}"))),
+        changes.half_points.map(|v| element("sz", v.to_string())),
+        changes
+            .underline
+            .map(|on| element("u", underline(on).into())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if new.is_empty() {
+        return Ok(source.to_owned());
+    }
+    let rank = |name: &str| match name.strip_prefix(w).unwrap_or(name) {
+        "rPrChange" => ORDER.len() + 1,
+        local => ORDER
+            .iter()
+            .position(|o| *o == local)
+            .unwrap_or(ORDER.len()),
+    };
+    let mut all: Vec<(usize, &str)> = Vec::new();
+    if !source.is_empty() {
+        for child in xml::parse(source)?.children {
+            let local = child.name.strip_prefix(w).unwrap_or("");
+            let replaced = new.iter().any(|(name, _)| *name == local)
+                || local == "dstrike" && changes.strike.is_some();
+            if !replaced {
+                all.push((rank(child.name), &source[child.span]));
+            }
+        }
+    }
+    all.extend(
+        new.iter()
+            .map(|(name, xml)| (rank(&format!("{w}{name}")), xml.as_str())),
+    );
+    all.sort_by_key(|(rank, _)| *rank);
+    let children: String = all.into_iter().map(|(_, xml)| xml).collect();
+    Ok(format!("<{w}rPr>{children}</{w}rPr>"))
+}

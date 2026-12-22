@@ -247,7 +247,7 @@ fn apply_all(document: &mut Document, ops: Vec<Op>) -> Result<Vec<Op>, EditError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use model::{Block, Inline, Paragraph};
+    use model::{Block, CharFormat, Inline, Paragraph};
     use proptest::prelude::*;
 
     fn store(texts: &[&str]) -> Store {
@@ -260,7 +260,7 @@ mod tests {
                     style: None,
                     inlines: vec![Inline::Text {
                         text: (*text).into(),
-                        format: None,
+                        format: Default::default(),
                     }],
                     source: 0..0,
                     parent: 0,
@@ -361,7 +361,7 @@ mod tests {
         #[test]
         fn undo_all_then_redo_all(
             edits in prop::collection::vec(
-                (0usize..9, 0usize..12, 0usize..4, "[a가\u{301}\u{1F1F0}]{0,3}", any::<bool>(), 0..4),
+                (0usize..9, 0usize..12, 0usize..4, "[a가\u{301}\u{1F1F0}]{0,3}", any::<bool>(), 0..5),
                 1..30,
             )
         ) {
@@ -375,6 +375,10 @@ mod tests {
                 match kind {
                     0 => tx.ops.push(Op::SplitParagraph { node, at: start, new_node: s.new_id() }),
                     1 => tx.ops = vec![Op::MergeParagraphs { node, next: ids[(i + 1) % ids.len()] }],
+                    2 => {
+                        let changes = CharFormat { bold: Some(extend), ..CharFormat::default() };
+                        tx.ops = vec![Op::Format { node, range: start..start + len, changes }];
+                    }
                     _ => {}
                 }
                 // Out-of-range edits are rejected and must leave no trace.

@@ -50,6 +50,9 @@ actions!(
         InsertTab,
         LineBreak,
         NewParagraph,
+        Bold,
+        Italic,
+        Underline,
     ]
 );
 
@@ -84,6 +87,11 @@ pub fn run(files: Vec<PathBuf>) {
                 MenuItem::action("Cut", Cut),
                 MenuItem::action("Copy", CopyText),
                 MenuItem::action("Paste", Paste),
+            ]),
+            Menu::new("Format").items([
+                MenuItem::action("Bold", Bold),
+                MenuItem::action("Italic", Italic),
+                MenuItem::action("Underline", Underline),
             ]),
         ]);
         cx.on_action({
@@ -153,6 +161,9 @@ fn bind_keys(cx: &mut App) {
         ("tab", Box::new(InsertTab)),
         ("shift-enter", Box::new(LineBreak)),
         ("enter", Box::new(NewParagraph)),
+        ("secondary-b", Box::new(Bold)),
+        ("secondary-i", Box::new(Italic)),
+        ("secondary-u", Box::new(Underline)),
     ];
     if cfg!(target_os = "macos") {
         document.extend::<[(&str, Box<dyn Action>); 4]>([

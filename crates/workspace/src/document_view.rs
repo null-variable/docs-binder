@@ -12,14 +12,14 @@ use gpui::{
     MouseUpEvent, PromptLevel, Render, Role, SharedString, Stateful, StrikethroughStyle,
     StyledText, UnderlineStyle, Window, combine_highlights, div, list, prelude::*, px, rgb,
 };
-use model::{Block, Document, Inline, NodeId, Op, Paragraph, Styles};
+use model::{Block, Document, Inline, NodeId, Op, Paragraph, RunFormat, Styles};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    Backspace, CopyText, Cut, Delete, Down, FocusNext, FocusPrevious, InsertTab, Left, LineBreak,
-    LineEnd, LineStart, NewParagraph, Paste, Redo, Right, SaveCopy, SelectAll, SelectDown,
-    SelectLeft, SelectLineEnd, SelectLineStart, SelectRight, SelectUp, SharedSession, Undo, Up,
-    lock,
+    Backspace, Bold, CopyText, Cut, Delete, Down, FocusNext, FocusPrevious, InsertTab, Italic,
+    Left, LineBreak, LineEnd, LineStart, NewParagraph, Paste, Redo, Right, SaveCopy, SelectAll,
+    SelectDown, SelectLeft, SelectLineEnd, SelectLineStart, SelectRight, SelectUp, SharedSession,
+    Underline, Undo, Up, lock,
 };
 
 const SURFACE: u32 = 0xffffff;
@@ -407,6 +407,11 @@ impl DocumentView {
         .on_action(cx.listener(|this, _: &InsertTab, _, cx| this.insert("\t", cx)))
         .on_action(cx.listener(|this, _: &LineBreak, _, cx| this.insert("\n", cx)))
         .on_action(cx.listener(|this, _: &NewParagraph, _, cx| this.new_paragraph(cx)))
+        .on_action(cx.listener(|this, _: &Bold, _, cx| this.toggle_format(|f| &mut f.bold, cx)))
+        .on_action(cx.listener(|this, _: &Italic, _, cx| this.toggle_format(|f| &mut f.italic, cx)))
+        .on_action(
+            cx.listener(|this, _: &Underline, _, cx| this.toggle_format(|f| &mut f.underline, cx)),
+        )
     }
 
     fn card(&self, change: &Change, cx: &mut Context<Self>) -> Div {
@@ -632,7 +637,7 @@ fn text_formats(styles: &Styles, p: &Paragraph) -> (f32, Highlights) {
         let Inline::Text { format, .. } = inline else {
             continue;
         };
-        let format = styles.resolve(style, format.as_ref());
+        let format = styles.resolve(style, format);
         largest = largest.max(format.half_points);
         let line = |on: Option<bool>| on == Some(true);
         let highlight = HighlightStyle {
@@ -653,7 +658,7 @@ fn text_formats(styles: &Styles, p: &Paragraph) -> (f32, Highlights) {
             highlights.push((start..at, highlight));
         }
     }
-    let half_points = largest.or(styles.resolve(style, None).half_points);
+    let half_points = largest.or(styles.resolve(style, &RunFormat::default()).half_points);
     // 10 pt is what the format means when no size is given; a point is 4/3 pixels.
     (half_points.unwrap_or(20) as f32 * 2. / 3., highlights)
 }
@@ -746,9 +751,12 @@ mod tests {
         };
         let mut styles = Styles::default();
         styles.runs.insert(7, bold);
-        let text = |text: &str, format| Inline::Text {
+        let text = |text: &str, source| Inline::Text {
             text: text.into(),
-            format,
+            format: RunFormat {
+                source,
+                ..Default::default()
+            },
         };
         let mut p = Paragraph {
             id: NodeId(1),
@@ -971,5 +979,39 @@ mod tests {
 
         cx.simulate_keystrokes("secondary-a backspace");
         assert_eq!(texts(), [""]);
+
+        // Formats apply to the selection, or to what is typed next.
+        let bold = || -> String {
+            let d = lock(&session).document(1).unwrap().store.snapshot();
+            let inlines = d.paragraphs()[0].inlines.clone();
+            let bold = inlines.iter().filter_map(|i| match i {
+                Inline::Text { text, format } => {
+                    (d.styles.resolve(None, format).bold == Some(true)).then_some(text.as_str())
+                }
+                Inline::Opaque { .. } => None,
+            });
+            bold.collect()
+        };
+        cx.simulate_keystrokes("a b c shift-left secondary-b");
+        assert_eq!(bold(), "c");
+        cx.simulate_keystrokes("right d secondary-b e");
+        assert_eq!((texts(), bold()), (vec!["abcde".into()], "cd".into()));
+        cx.simulate_keystrokes("secondary-a secondary-b");
+        assert_eq!(bold(), "abcde");
+        cx.simulate_keystrokes("secondary-b");
+        assert_eq!(bold(), "");
+        // Undo keeps the selection, so the next format covers the same text.
+        cx.simulate_keystrokes("secondary-z secondary-z");
+        assert_eq!(bold(), "cd");
+        cx.simulate_keystrokes("secondary-b");
+        assert_eq!(bold(), "abcde");
+        cx.simulate_keystrokes("secondary-z right secondary-b");
+        compose(cx, "하");
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.replace_text_in_range(None, "한", window, cx);
+            });
+        });
+        assert_eq!((texts(), bold()), (vec!["abcde한".into()], "cd한".into()));
     }
 }

@@ -6,7 +6,7 @@ mod xml;
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use codec_opc::{OpcError, Package};
-use model::{Block, CharFormat, Document, Inline, NodeId, OpaqueKind, Paragraph, Table};
+use model::{Block, CharFormat, Document, Inline, NodeId, OpaqueKind, Paragraph, RunFormat, Table};
 use quick_xml::escape::partial_escape;
 use styles::StyleSheet;
 use xml::Element;
@@ -254,7 +254,10 @@ impl<'a> BlockReader<'a> {
                 runs.insert(properties.span.start, format);
             }
         }
-        let format = properties.map(|r| r.span.clone());
+        let format = RunFormat {
+            source: properties.map(|r| r.span.clone()),
+            ..RunFormat::default()
+        };
         let mut text = String::new();
         let flush = |text: &mut String, out: &mut Vec<Inline>| {
             if !text.is_empty() {
@@ -349,8 +352,9 @@ fn write_paragraph(
         match inline {
             Inline::Text { text, .. } if text.is_empty() => {}
             Inline::Text { text, format } => {
-                let format = format.clone().map_or("", |f| &xml[f]);
-                write_run(w, format, text, out)?;
+                let source = format.source.clone().map_or("", |f| &xml[f]);
+                let properties = styles::run_properties(w, source, format.changes)?;
+                write_run(w, &properties, text, out)?;
             }
             Inline::Opaque { source: span, .. } => {
                 // Content taken from inside a run needs a run around it again.
@@ -526,9 +530,7 @@ mod tests {
             .iter()
             .flat_map(|p| p.inlines.iter().map(|i| (p.style.as_deref(), i)))
             .filter_map(|(style, inline)| match inline {
-                Inline::Text { format, .. } => {
-                    Some(document.styles.resolve(style, format.as_ref()))
-                }
+                Inline::Text { format, .. } => Some(document.styles.resolve(style, format)),
                 Inline::Opaque { .. } => None,
             })
             .collect();
@@ -611,6 +613,46 @@ mod tests {
         ] {
             assert!(xml.contains(kept), "{kept} missing in {xml}");
         }
+    }
+
+    #[test]
+    fn format_changes_keep_other_properties() {
+        let file = Docx::open(docx(
+            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="A"/><w:b w:val="0"/><w:dstrike/><w:sz w:val="20"/><w:u w:val="double"/><w:lang/></w:rPr><w:t>ab</w:t></w:r><w:r><w:t>c</w:t></w:r></w:p>"#,
+        ))
+        .unwrap();
+        let mut document = file.document().clone();
+        let changes = CharFormat {
+            bold: Some(true),
+            italic: Some(true),
+            underline: Some(false),
+            strike: Some(false),
+            color: Some(0xff),
+            half_points: Some(30),
+        };
+        let node = document.paragraphs()[0].id;
+        document
+            .apply(Op::Format {
+                node,
+                range: 1..3,
+                changes,
+            })
+            .unwrap();
+        let saved = Docx::open(file.save(&document).unwrap()).unwrap();
+        for expected in [
+            r#"<w:r><w:rPr><w:rFonts w:ascii="A"/><w:b w:val="0"/><w:dstrike/><w:sz w:val="20"/><w:u w:val="double"/><w:lang/></w:rPr><w:t xml:space="preserve">a</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="A"/><w:b w:val="1"/><w:i w:val="1"/><w:strike w:val="0"/><w:color w:val="0000FF"/><w:sz w:val="30"/><w:u w:val="none"/><w:lang/></w:rPr><w:t xml:space="preserve">b</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:b w:val="1"/><w:i w:val="1"/><w:strike w:val="0"/><w:color w:val="0000FF"/><w:sz w:val="30"/><w:u w:val="none"/></w:rPr><w:t xml:space="preserve">c</w:t></w:r>"#,
+        ] {
+            assert!(saved.xml.contains(expected), "{}", saved.xml);
+        }
+        // What was shown before saving is shown after reopening.
+        let last = |d: &Document| match d.paragraphs()[0].inlines.last() {
+            Some(Inline::Text { format, .. }) => d.styles.resolve(None, format),
+            _ => panic!("no text"),
+        };
+        assert_eq!(last(saved.document()), last(&document));
+        assert_eq!(last(&document), changes);
     }
 
     #[test]
