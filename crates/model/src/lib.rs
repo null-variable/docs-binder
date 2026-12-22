@@ -14,7 +14,9 @@ use unicode_segmentation::UnicodeSegmentation;
 /// Stands in for a visible object (image, field, ...) in paragraph text.
 pub const OBJECT: char = '\u{FFFC}';
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(transparent)]
 pub struct NodeId(pub u64);
 
@@ -29,7 +31,7 @@ pub struct Document {
 }
 
 /// Character formatting. `None` leaves the value to the style below.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CharFormat {
     pub bold: Option<bool>,
     pub italic: Option<bool>,
@@ -60,7 +62,7 @@ impl CharFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Align {
     #[default]
     Left,
@@ -69,7 +71,7 @@ pub enum Align {
     Justify,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LineSpacing {
     /// In 240ths of a single line.
     Multiple(u32),
@@ -79,7 +81,7 @@ pub enum LineSpacing {
 
 /// Paragraph formatting. `None` leaves the value to the style below. Lengths are in twips,
 /// 1/20 of a point.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParagraphFormat {
     pub align: Option<Align>,
     pub space_before: Option<u32>,
@@ -135,7 +137,7 @@ impl Default for Section {
 }
 
 /// Formatting of a piece of text: what the file says, and what was changed since.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunFormat {
     /// Source run properties.
     pub source: Option<SourceSpan>,
@@ -190,7 +192,7 @@ pub enum Block {
     Table(Table),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Paragraph {
     pub id: NodeId,
     pub style: Option<String>,
@@ -241,7 +243,7 @@ impl Table {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Inline {
     Text {
         text: String,
@@ -254,7 +256,7 @@ pub enum Inline {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OpaqueKind {
     /// Seen by the user, such as an image.
     Object,
@@ -279,7 +281,7 @@ impl Inline {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Op {
     /// Replaces a range of grapheme clusters. An empty range inserts, empty text deletes.
     ReplaceText {

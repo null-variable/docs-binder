@@ -1520,6 +1520,9 @@ dependencies = [
  "model",
  "proptest",
  "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -7002,6 +7005,7 @@ dependencies = [
  "codec-pdf",
  "codec-xlsx",
  "commands",
+ "dirs",
  "engine",
  "futures",
  "gpui",

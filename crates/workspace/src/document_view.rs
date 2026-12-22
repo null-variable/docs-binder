@@ -233,6 +233,16 @@ pub struct DocumentView {
     choosing_font: bool,
 }
 
+fn discard_journal(session: &SharedSession, id: u64) {
+    if let Ok(open) = lock(session).document(id) {
+        open.store.discard_journal();
+    }
+}
+
+pub fn not_recorded(error: impl std::fmt::Display) -> String {
+    format!("Unsaved changes cannot be recovered after a crash: {error}")
+}
+
 impl DocumentView {
     pub fn new(
         session: SharedSession,
@@ -280,9 +290,17 @@ impl DocumentView {
         this
     }
 
+    pub fn tell(&mut self, message: String, cx: &mut Context<Self>) {
+        self.message = Some(message.into());
+        cx.notify();
+    }
+
     /// Takes over the current state of the document from the session.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if let Ok(open) = lock(&self.session).document(self.id) {
+            if let Some(e) = open.store.take_journal_error() {
+                self.message = Some(not_recorded(e).into());
+            }
             self.document = open.store.snapshot();
             self.changes = pending(&open.store);
             self.modified = open.is_modified();
@@ -298,8 +316,10 @@ impl DocumentView {
         self.finish_composition(cx);
         self.refresh(cx);
         if !self.modified {
+            discard_journal(&self.session, self.id);
             return true;
         }
+        let (session, id) = (self.session.clone(), self.id);
         let answer = window.prompt(
             PromptLevel::Warning,
             "Close without saving?",
@@ -310,6 +330,7 @@ impl DocumentView {
         window
             .spawn(cx, async move |cx| {
                 if answer.await == Ok(0) {
+                    discard_journal(&session, id);
                     // Fails only when the window is already gone.
                     let _ = cx.update(|window, _| window.remove_window());
                 }
@@ -328,9 +349,10 @@ impl DocumentView {
             Ok(open) => run(&mut open.store).map_err(|e| e.to_string()),
             Err(e) => Err(e.to_string()),
         };
+        let succeeded = result.is_ok();
         self.message = result.err().map(Into::into);
         self.refresh(cx);
-        self.message.is_none()
+        succeeded
     }
 
     fn accept_all(&mut self, cx: &mut Context<Self>) {
