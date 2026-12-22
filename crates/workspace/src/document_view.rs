@@ -1,6 +1,7 @@
 //! Window content: the document, and the pending suggestions beside it.
 
 mod editing;
+mod run_text;
 
 use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
@@ -14,6 +15,7 @@ use gpui::{
     rgb,
 };
 use model::{Block, CharFormat, Document, Inline, NodeId, Op, Paragraph, RunFormat, Styles};
+use run_text::RunText;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
@@ -297,7 +299,8 @@ impl DocumentView {
     fn paragraph(&self, p: &Paragraph, cx: &Context<Self>) -> Div {
         let id = p.id;
         let composed = self.editing.composed(p);
-        let (size, formats) = text_formats(&self.document.styles, composed.as_ref().unwrap_or(p));
+        let (mut sizes, formats) =
+            text_formats(&self.document.styles, composed.as_ref().unwrap_or(p));
         let diff = self
             .changes
             .iter()
@@ -332,6 +335,9 @@ impl DocumentView {
                 .into_iter()
                 .map(|(range, style)| (offsets.shown(range.start)..offsets.shown(range.end), style))
                 .collect();
+            for (at, _) in &mut sizes {
+                *at = offsets.shown(*at);
+            }
             let shown = styled(
                 &[
                     (&d.before, Mark::None),
@@ -348,6 +354,8 @@ impl DocumentView {
                 Offsets::default(),
             )
         };
+        let (text, highlights) = text;
+        let text = RunText::new(text, highlights, sizes);
         div()
             .relative()
             .cursor_text()
@@ -362,9 +370,6 @@ impl DocumentView {
             }))
             .child(self.caret_layer(id, text.layout().clone(), offsets, cx))
             .py(px(4.))
-            .min_h(px(size * 1.7 + 8.))
-            .text_size(px(size))
-            .line_height(px(size * 1.7))
             .child(text)
     }
 
@@ -550,14 +555,15 @@ impl DocumentView {
                     } else {
                         " → "
                     };
-                    div().child(styled(
+                    let (text, highlights) = styled(
                         &[
                             (&d.removed, Mark::Removed),
                             (arrow, Mark::None),
                             (&d.added, Mark::Added),
                         ],
                         Vec::new(),
-                    ))
+                    );
+                    div().child(StyledText::new(text).with_highlights(highlights))
                 }));
                 buttons = buttons.child(
                     button(("accept", id), "Apply", true)
@@ -731,12 +737,15 @@ enum Mark {
 
 type Highlights = Vec<(Range<usize>, HighlightStyle)>;
 
-/// Text size of a paragraph in pixels, and the formatting of its text.
-// shortcut: one size per paragraph, use the size of each run once the layout engine exists
-fn text_formats(styles: &Styles, p: &Paragraph) -> (f32, Highlights) {
+/// Text sizes in pixels with the offset each starts at, and the formatting of the text.
+fn text_formats(styles: &Styles, p: &Paragraph) -> (Vec<(usize, f32)>, Highlights) {
+    // 10 pt is what the format means when no size is given; a point is 4/3 pixels.
+    let pixels = |half_points: Option<_>| half_points.unwrap_or(20) as f32 * 2. / 3.;
     let style = p.style.as_deref();
     let mut highlights = Vec::new();
-    let mut largest = None;
+    let mut sizes: Vec<(usize, f32)> = Vec::new();
+    // An empty paragraph is as high as the text that would be typed there.
+    let mut empty = styles.resolve(style, &RunFormat::default()).half_points;
     let mut at = 0;
     for inline in &p.inlines {
         let start = at;
@@ -745,7 +754,11 @@ fn text_formats(styles: &Styles, p: &Paragraph) -> (f32, Highlights) {
             continue;
         };
         let format = styles.resolve(style, format);
-        largest = largest.max(format.half_points);
+        empty = format.half_points;
+        let size = pixels(format.half_points);
+        if start < at && sizes.last().is_none_or(|(_, last)| *last != size) {
+            sizes.push((if sizes.is_empty() { 0 } else { start }, size));
+        }
         let line = |on: Option<bool>| on == Some(true);
         let highlight = HighlightStyle {
             color: format.color.filter(|c| readable(*c)).map(|c| rgb(c).into()),
@@ -765,9 +778,10 @@ fn text_formats(styles: &Styles, p: &Paragraph) -> (f32, Highlights) {
             highlights.push((start..at, highlight));
         }
     }
-    let half_points = largest.or(styles.resolve(style, &RunFormat::default()).half_points);
-    // 10 pt is what the format means when no size is given; a point is 4/3 pixels.
-    (half_points.unwrap_or(20) as f32 * 2. / 3., highlights)
+    if sizes.is_empty() {
+        sizes.push((0, pixels(empty)));
+    }
+    (sizes, highlights)
 }
 
 /// Whether text in this color shows on white paper.
@@ -778,7 +792,7 @@ fn readable(color: u32) -> bool {
 }
 
 /// Text with its formatting, and marks drawn over it.
-fn styled(parts: &[(&str, Mark)], formats: Highlights) -> StyledText {
+fn styled(parts: &[(&str, Mark)], formats: Highlights) -> (String, Highlights) {
     let mut text = String::new();
     let mut highlights = Vec::new();
     for &(part, mark) in parts {
@@ -819,7 +833,7 @@ fn styled(parts: &[(&str, Mark)], formats: Highlights) -> StyledText {
         };
         highlights.push((start..text.len(), style));
     }
-    StyledText::new(text).with_highlights(combine_highlights(formats, highlights))
+    (text, combine_highlights(formats, highlights).collect())
 }
 
 #[cfg(test)]
@@ -878,7 +892,8 @@ mod tests {
             font_weight: Some(FontWeight::BOLD),
             ..Default::default()
         };
-        assert_eq!(text_formats(&styles, &p), (32., vec![(1..4, highlight)]));
+        let sizes = vec![(0, 40. / 3.), (1, 32.)];
+        assert_eq!(text_formats(&styles, &p), (sizes, vec![(1..4, highlight)]));
         // Text typed after a bold run is bold, which is also what a composition shows.
         p.inlines = p.replaced(2..2, "글").unwrap();
         assert_eq!(text_formats(&styles, &p).1, [(1..7, highlight)]);

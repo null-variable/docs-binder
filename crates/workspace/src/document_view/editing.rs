@@ -4,11 +4,12 @@
 
 use std::{collections::HashMap, ops::Range};
 
+use super::run_text::RunLayout;
 use engine::{CommitError, Origin, Store, Transaction};
 use gpui::{
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, IntoElement,
-    MouseDownEvent, MouseMoveEvent, Pixels, Point, TextLayout, UTF16Selection, Window, canvas,
-    fill, point, prelude::*, px, rgb, rgba, size,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, UTF16Selection, Window, canvas, fill, point,
+    prelude::*, px, rgb, rgba,
 };
 use model::{CharFormat, Document, EditError, Inline, NodeId, OBJECT, Op, Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
@@ -173,7 +174,7 @@ pub(super) struct Editing {
     /// Format chosen at the caret for the text typed next.
     next_format: Option<CharFormat>,
     /// Paragraphs on screen in the last frame.
-    pub painted: HashMap<NodeId, (TextLayout, Offsets)>,
+    pub painted: HashMap<NodeId, (RunLayout, Offsets)>,
 }
 
 impl Editing {
@@ -319,12 +320,6 @@ fn end_of_change(old: &[&Paragraph], new: &[&Paragraph]) -> Option<(NodeId, usiz
     None
 }
 
-fn index_at(layout: &TextLayout, position: Point<Pixels>) -> usize {
-    layout
-        .index_for_position(position)
-        .unwrap_or_else(|nearest| nearest)
-}
-
 impl DocumentView {
     fn paragraph_text(&self, node: NodeId) -> String {
         self.document
@@ -396,8 +391,8 @@ impl DocumentView {
             .painted
             .get(&caret.node)
             .and_then(|(layout, offsets)| {
-                let top = layout.position_for_index(offsets.shown(caret.head))?.y;
-                Some(top >= view.top() && top + layout.line_height() <= view.bottom())
+                let at = layout.caret(offsets.shown(caret.head))?;
+                Some(at.top() >= view.top() && at.bottom() <= view.bottom())
             });
         if visible != Some(true)
             && let Some(i) = self
@@ -462,14 +457,13 @@ impl DocumentView {
             return (caret.node, end(caret.node));
         };
         if let (Some(x), Some((layout, offsets))) = (x, self.editing.painted.get(&node)) {
-            let half = layout.line_height() * 0.5;
             let bounds = layout.bounds();
             let y = if forward {
-                bounds.top() + half
+                bounds.top() + px(1.)
             } else {
-                bounds.bottom() - half
+                bounds.bottom() - px(1.)
             };
-            return (node, offsets.paragraph(index_at(layout, point(x, y))));
+            return (node, offsets.paragraph(layout.index_at(point(x, y))));
         }
         let near = if forward {
             0
@@ -484,15 +478,19 @@ impl DocumentView {
         let Some((layout, offsets)) = self.editing.painted.get(&caret.node) else {
             return self.beside(caret, down, None);
         };
-        let Some(at) = layout.position_for_index(offsets.shown(caret.head)) else {
+        let Some(at) = layout.caret(offsets.shown(caret.head)) else {
             return self.beside(caret, down, None);
         };
-        let y = at.y + layout.line_height() * if down { 1.5 } else { -0.5 };
+        let y = if down {
+            at.bottom() + px(1.)
+        } else {
+            at.top() - px(1.)
+        };
         if y > layout.bounds().top() && y < layout.bounds().bottom() {
-            let i = index_at(layout, point(at.x, y));
+            let i = layout.index_at(point(at.left(), y));
             (caret.node, offsets.paragraph(i))
         } else {
-            self.beside(caret, down, Some(at.x))
+            self.beside(caret, down, Some(at.left()))
         }
     }
 
@@ -502,21 +500,14 @@ impl DocumentView {
             .painted
             .get(&caret.node)
             .and_then(|(layout, offsets)| {
-                let at = layout.position_for_index(offsets.shown(caret.head))?;
-                let bounds = layout.bounds();
-                let x = if end {
-                    bounds.right() + px(1.)
-                } else {
-                    bounds.left()
-                };
-                let i = index_at(layout, point(x, at.y + layout.line_height() * 0.5));
+                let line = layout.line(offsets.shown(caret.head))?;
+                let i = offsets.paragraph(if end { line.end } else { line.start });
                 // The end of a wrapped line is also the start of the next one.
-                let wrapped = end && layout.position_for_index(i).is_some_and(|p| p.y > at.y);
-                let i = offsets.paragraph(i).min(text.len());
+                let wrapped = end && layout.line(line.end)?.start > line.start;
                 Some(if wrapped {
                     snap(text, i.saturating_sub(1))
                 } else {
-                    i
+                    i.min(text.len())
                 })
             });
         edge.unwrap_or(if end { text.len() } else { 0 })
@@ -569,7 +560,7 @@ impl DocumentView {
 
     fn hit(&self, node: NodeId, position: Point<Pixels>) -> Option<usize> {
         let (layout, offsets) = self.editing.painted.get(&node)?;
-        Some(offsets.paragraph(index_at(layout, position)))
+        Some(offsets.paragraph(layout.index_at(position)))
     }
 
     /// Commits text that is still being composed. Returns whether there was any.
@@ -916,7 +907,7 @@ impl DocumentView {
     pub(super) fn caret_layer(
         &self,
         node: NodeId,
-        layout: TextLayout,
+        layout: RunLayout,
         offsets: Offsets,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -931,7 +922,7 @@ impl DocumentView {
                 if focus.is_focused(window) {
                     if composed.is_none() && !selected.is_empty() {
                         let range = offsets.shown(selected.start)..offsets.shown(selected.end);
-                        for bounds in selection_bounds(&layout, range) {
+                        for bounds in layout.selection(range) {
                             window.paint_quad(fill(bounds, rgba(SELECTION)));
                         }
                     }
@@ -939,8 +930,7 @@ impl DocumentView {
                         Some(end) => selected.start + end,
                         None => offsets.shown(caret.head),
                     });
-                    if let Some(at) = head.and_then(|head| layout.position_for_index(head)) {
-                        let bounds = Bounds::new(at, size(px(1.5), layout.line_height()));
+                    if let Some(bounds) = head.and_then(|head| layout.caret(head)) {
                         let color = if composed.is_some() { ACCENT } else { TEXT };
                         window.paint_quad(fill(bounds, rgb(color)));
                     }
@@ -997,38 +987,14 @@ impl DocumentView {
         })
     }
 
-    fn input_position(&self, i: usize) -> Option<(Point<Pixels>, Pixels)> {
+    fn input_position(&self, i: usize) -> Option<Bounds<Pixels>> {
         let (layout, offsets) = self.editing.painted.get(&self.editing.caret?.node)?;
         let i = match self.editing.composition {
             Some(_) => i,
             None => offsets.shown(i),
         };
-        Some((layout.position_for_index(i)?, layout.line_height()))
+        layout.caret(i)
     }
-}
-
-fn selection_bounds(layout: &TextLayout, range: Range<usize>) -> Vec<Bounds<Pixels>> {
-    let (Some(from), Some(to)) = (
-        layout.position_for_index(range.start),
-        layout.position_for_index(range.end),
-    ) else {
-        return Vec::new();
-    };
-    let height = layout.line_height();
-    let (left, right) = (layout.bounds().left(), layout.bounds().right());
-    let mut lines = Vec::new();
-    let mut y = from.y;
-    // Half a line of tolerance: line positions are sums of rounded heights.
-    while y < to.y + height * 0.5 {
-        let start = if y == from.y { from.x } else { left };
-        let end = if y + height * 0.5 > to.y { to.x } else { right };
-        lines.push(Bounds::from_corners(
-            point(start, y),
-            point(end, y + height),
-        ));
-        y += height;
-    }
-    lines
 }
 
 impl EntityInputHandler for DocumentView {
@@ -1136,8 +1102,7 @@ impl EntityInputHandler for DocumentView {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let (text, _) = self.input_text()?;
-        let (at, height) = self.input_position(from_utf16(&text, range.start))?;
-        Some(Bounds::new(at, size(px(1.), height)))
+        self.input_position(from_utf16(&text, range.start))
     }
 
     fn character_index_for_point(
@@ -1148,7 +1113,7 @@ impl EntityInputHandler for DocumentView {
     ) -> Option<usize> {
         let (text, marked) = self.input_text()?;
         let (layout, offsets) = self.editing.painted.get(&self.editing.caret?.node)?;
-        let i = index_at(layout, position);
+        let i = layout.index_at(position);
         let i = if marked.is_some() {
             i
         } else {
