@@ -403,7 +403,11 @@ impl Shaped {
                 (i64::from(single / TWIP) * i64::from(v) / 240) as i32 * TWIP
             }
             Some(LineSpacing::AtLeast(v)) => single.max(v as i32 * TWIP),
-            Some(LineSpacing::Exactly(v)) => v as i32 * TWIP,
+            Some(LineSpacing::Exactly(v)) => {
+                // LibreOffice puts the baseline at four fifths of an exact height, whatever the font.
+                let height = v as i32 * TWIP;
+                return (height / 5 * 4, height, 0);
+            }
         };
         // Word adds the room of a multiple below the text, and any other room above it.
         let is_below = matches!(spacing, Some(LineSpacing::Multiple(_))) && height > single;
@@ -598,6 +602,12 @@ mod tests {
 
         let line = &lines("a", 5000, format)[0];
         assert_eq!((line.height, line.baseline), (2600, 1000));
+        let exact = ParagraphFormat {
+            line_spacing: Some(LineSpacing::Exactly(300)),
+            ..ParagraphFormat::default()
+        };
+        let line = &lines("a", 5000, exact)[0];
+        assert_eq!((line.height, line.baseline), (1500, 1200));
         let tab = &lines("a\tb", 9000, ParagraphFormat::default())[0];
         assert_eq!(tab.runs[0].width, TAB + 500);
     }
