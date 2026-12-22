@@ -1,12 +1,14 @@
 //! DOCX reader and patch writer. Saving rewrites only the paragraphs that changed.
 
+mod styles;
 mod xml;
 
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use codec_opc::{OpcError, Package};
-use model::{Block, Document, Inline, NodeId, OpaqueKind, Paragraph, Table};
+use model::{Block, CharFormat, Document, Inline, NodeId, OpaqueKind, Paragraph, Table};
 use quick_xml::escape::partial_escape;
+use styles::StyleSheet;
 use xml::Element;
 
 #[derive(Debug, thiserror::Error)]
@@ -34,7 +36,9 @@ impl Docx {
         let mut package = Package::open(bytes)?;
         let part = package.main_part()?;
         let xml = package.part(&part)?;
-        let original = read(&xml)?;
+        // Styles only affect display and are saved untouched, so broken ones must not block opening.
+        let sheet = read_styles(&mut package, &part).unwrap_or_default();
+        let original = read(&xml, sheet)?;
         Ok(Self {
             package,
             part,
@@ -86,7 +90,14 @@ fn split(name: &str) -> (&str, &str) {
     name.split_at(name.find(':').map_or(0, |i| i + 1))
 }
 
-fn read(xml: &str) -> Result<Document, DocxError> {
+fn read_styles(package: &mut Package, part: &str) -> Result<StyleSheet, DocxError> {
+    match package.related(part, "/styles")? {
+        Some(name) => StyleSheet::read(&package.part(&name)?),
+        None => Ok(StyleSheet::default()),
+    }
+}
+
+fn read(xml: &str, sheet: StyleSheet) -> Result<Document, DocxError> {
     let root = xml::parse(xml)?;
     let (prefix, local) = split(root.name);
     if local != "document" {
@@ -96,6 +107,7 @@ fn read(xml: &str) -> Result<Document, DocxError> {
         xml,
         w: prefix,
         next_id: 0,
+        sheet,
     };
     let body = root
         .child(&format!("{prefix}body"))
@@ -103,6 +115,7 @@ fn read(xml: &str) -> Result<Document, DocxError> {
     Ok(Document {
         version: 0,
         blocks: reader.blocks(body)?,
+        styles: Arc::new(reader.sheet.styles),
     })
 }
 
@@ -111,6 +124,7 @@ struct BlockReader<'a> {
     /// Prefix of the WordprocessingML namespace, including the colon.
     w: &'a str,
     next_id: u64,
+    sheet: StyleSheet,
 }
 
 impl<'a> BlockReader<'a> {
@@ -195,7 +209,7 @@ impl<'a> BlockReader<'a> {
         })
     }
 
-    fn inlines(&self, parent: &Element, out: &mut Vec<Inline>) -> Result<(), DocxError> {
+    fn inlines(&mut self, parent: &Element, out: &mut Vec<Inline>) -> Result<(), DocxError> {
         let opaque = |source: Range<usize>, kind| Inline::Opaque { source, kind };
         for child in &parent.children {
             let content = match self.local(child) {
@@ -231,8 +245,16 @@ impl<'a> BlockReader<'a> {
         Ok(())
     }
 
-    fn run(&self, run: &Element, out: &mut Vec<Inline>) -> Result<(), DocxError> {
-        let format = run.child(&format!("{}rPr", self.w)).map(|r| r.span.clone());
+    fn run(&mut self, run: &Element, out: &mut Vec<Inline>) -> Result<(), DocxError> {
+        let properties = run.child(&format!("{}rPr", self.w));
+        if let Some(properties) = properties {
+            let format = self.sheet.run(self.xml, self.w, properties)?;
+            if format != CharFormat::default() {
+                let runs = &mut self.sheet.styles.runs;
+                runs.insert(properties.span.start, format);
+            }
+        }
+        let format = properties.map(|r| r.span.clone());
         let mut text = String::new();
         let flush = |text: &mut String, out: &mut Vec<Inline>| {
             if !text.is_empty() {
@@ -427,8 +449,12 @@ mod tests {
         let document = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
         );
+        zipped(&[("_rels/.rels", RELS), ("word/document.xml", &document)])
+    }
+
+    fn zipped(parts: &[(&str, &str)]) -> Vec<u8> {
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-        for (name, content) in [("_rels/.rels", RELS), ("word/document.xml", &document)] {
+        for (name, content) in parts.iter().copied() {
             zip.start_file(name, SimpleFileOptions::default()).unwrap();
             zip.write_all(content.as_bytes()).unwrap();
         }
@@ -469,6 +495,83 @@ mod tests {
             file.document().paragraphs()[0].style.as_deref(),
             Some("Heading1")
         );
+    }
+
+    #[test]
+    fn resolves_character_formatting() {
+        let styles = r#"<x:styles>
+            <x:docDefaults><x:rPrDefault><x:rPr><x:sz x:val="22"/></x:rPr></x:rPrDefault></x:docDefaults>
+            <x:style x:type="paragraph" x:default="1" x:styleId="Normal"><x:rPr><x:color x:val="auto"/></x:rPr></x:style>
+            <x:style x:type="paragraph" x:styleId="Head"><x:basedOn x:val="Normal"/><x:rPr><x:b/><x:sz x:val="40"/></x:rPr></x:style>
+            <x:style x:type="paragraph" x:styleId="Loop"><x:basedOn x:val="Loop"/><x:rPr><x:i/></x:rPr></x:style>
+            <x:style x:type="character" x:styleId="Red"><x:rPr><x:color x:val="FF0000"/><x:u x:val="single"/></x:rPr></x:style>
+        </x:styles>"#;
+        let document = r#"<w:document><w:body>
+            <w:p><w:pPr><w:pStyle w:val="Head"/></w:pPr><w:r><w:t>a</w:t></w:r><w:r><w:rPr><w:rStyle w:val="Red"/><w:b w:val="0"/><w:u w:val="none"/></w:rPr><w:t>b</w:t></w:r></w:p>
+            <w:p><w:r><w:t>c</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Loop"/></w:pPr><w:r><w:t>d</w:t></w:r></w:p>
+        </w:body></w:document>"#;
+        let file = Docx::open(zipped(&[
+            ("_rels/.rels", RELS),
+            ("word/document.xml", document),
+            (
+                "word/_rels/document.xml.rels",
+                r#"<Relationships><Relationship Type="x/styles" Target="styles.xml"/></Relationships>"#,
+            ),
+            ("word/styles.xml", styles),
+        ]))
+        .unwrap();
+        let document = file.document();
+        let formats: Vec<CharFormat> = document
+            .paragraphs()
+            .iter()
+            .flat_map(|p| p.inlines.iter().map(|i| (p.style.as_deref(), i)))
+            .filter_map(|(style, inline)| match inline {
+                Inline::Text { format, .. } => {
+                    Some(document.styles.resolve(style, format.as_ref()))
+                }
+                Inline::Opaque { .. } => None,
+            })
+            .collect();
+        let normal = CharFormat {
+            color: Some(0),
+            half_points: Some(22),
+            ..CharFormat::default()
+        };
+        let head = CharFormat {
+            bold: Some(true),
+            half_points: Some(40),
+            ..normal
+        };
+        let red = CharFormat {
+            bold: Some(false),
+            underline: Some(false),
+            color: Some(0xff0000),
+            ..head
+        };
+        let looped = CharFormat {
+            italic: Some(true),
+            half_points: Some(22),
+            ..CharFormat::default()
+        };
+        assert_eq!(formats, [head, red, normal, looped]);
+    }
+
+    #[test]
+    fn opens_with_broken_or_missing_styles() {
+        let rels =
+            r#"<Relationships><Relationship Type="x/styles" Target="styles.xml"/></Relationships>"#;
+        let document =
+            "<w:document><w:body><w:p><w:r><w:t>a</w:t></w:r></w:p></w:body></w:document>";
+        let parts = [
+            ("_rels/.rels", RELS),
+            ("word/document.xml", document),
+            ("word/_rels/document.xml.rels", rels),
+            ("word/styles.xml", "<w:styles><w:style>"),
+        ];
+        for parts in [&parts[..], &parts[..3]] {
+            let file = Docx::open(zipped(parts)).unwrap();
+            assert_eq!(texts(file.document()), ["a"]);
+        }
     }
 
     #[test]

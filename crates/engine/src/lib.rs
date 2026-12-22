@@ -268,7 +268,11 @@ mod tests {
                 }))
             })
             .collect();
-        Store::new(Document { version: 0, blocks })
+        Store::new(Document {
+            version: 0,
+            blocks,
+            styles: Arc::default(),
+        })
     }
 
     fn edit(

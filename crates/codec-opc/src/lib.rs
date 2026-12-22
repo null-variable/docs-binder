@@ -66,7 +66,18 @@ impl Package {
 
     /// Name of the part that the package relationships mark as the main document.
     pub fn main_part(&mut self) -> Result<String, OpcError> {
-        let rels = self.part("_rels/.rels")?;
+        self.related("", "/officeDocument")?
+            .ok_or(OpcError::NoMainPart)
+    }
+
+    /// Name of the part that `source` refers to with a relationship type ending in `kind`.
+    /// The package itself is the source `""`.
+    pub fn related(&mut self, source: &str, kind: &str) -> Result<Option<String>, OpcError> {
+        let (folder, name) = source.rsplit_once('/').unwrap_or(("", source));
+        let rels = match self.part(&resolve(folder, &format!("_rels/{name}.rels"))) {
+            Err(OpcError::Zip(ZipError::FileNotFound)) => return Ok(None),
+            other => other?,
+        };
         let mut reader = Reader::from_str(&rels);
         loop {
             match reader.read_event()? {
@@ -79,13 +90,13 @@ impl Package {
                             None => Ok(None),
                         }
                     };
-                    if attr("Type")?.is_some_and(|t| t.ends_with("/officeDocument"))
+                    if attr("Type")?.is_some_and(|t| t.ends_with(kind))
                         && let Some(target) = attr("Target")?
                     {
-                        return Ok(target.trim_start_matches('/').to_owned());
+                        return Ok(Some(resolve(folder, &target)));
                     }
                 }
-                Event::Eof => return Err(OpcError::NoMainPart),
+                Event::Eof => return Ok(None),
                 _ => {}
             }
         }
@@ -115,6 +126,25 @@ impl Package {
     }
 }
 
+/// Part name of a relationship target, which is relative to `folder` unless it starts with `/`.
+fn resolve(folder: &str, target: &str) -> String {
+    let mut path: Vec<&str> = match target.starts_with('/') {
+        true => Vec::new(),
+        false => folder.split('/').collect(),
+    };
+    for segment in target.split('/') {
+        match segment {
+            ".." => {
+                path.pop();
+            }
+            "." => {}
+            _ => path.push(segment),
+        }
+    }
+    path.retain(|s| !s.is_empty());
+    path.join("/")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +166,14 @@ mod tests {
             Package::open(bytes),
             Err(OpcError::Limit("unpacked size"))
         ));
+    }
+
+    #[test]
+    fn resolves_relationship_targets() {
+        assert_eq!(resolve("word", "styles.xml"), "word/styles.xml");
+        assert_eq!(resolve("word", "/word/styles.xml"), "word/styles.xml");
+        assert_eq!(resolve("a/b", "../c/./d.xml"), "a/c/d.xml");
+        assert_eq!(resolve("", "word/document.xml"), "word/document.xml");
     }
 
     #[test]

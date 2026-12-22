@@ -136,7 +136,7 @@ pub(super) struct Offsets {
 }
 
 impl Offsets {
-    fn shown(&self, i: usize) -> usize {
+    pub fn shown(&self, i: usize) -> usize {
         if i <= self.hidden.start {
             i
         } else if i >= self.hidden.end {
@@ -174,6 +174,18 @@ impl Editing {
     pub fn composition_in(&self, node: NodeId) -> Option<(Range<usize>, &Composition)> {
         let caret = self.caret.filter(|c| c.node == node)?;
         Some((caret.range(), self.composition.as_ref()?))
+    }
+
+    /// The paragraph as it will be when the composition is committed.
+    pub fn composed(&self, p: &Paragraph) -> Option<Paragraph> {
+        let (range, composition) = self.composition_in(p.id)?;
+        let text = p.text();
+        let at = count(&text[..range.start]);
+        let range = at..at + count(&text[range]);
+        Some(Paragraph {
+            inlines: p.replaced(range, &composition.text).ok()?,
+            ..p.clone()
+        })
     }
 }
 
@@ -1063,6 +1075,7 @@ mod tests {
                 paragraph(5, "gh", 0),
                 paragraph(6, "ij", 0),
             ],
+            styles: Arc::default(),
         };
         // Selected backwards.
         let caret = Caret {

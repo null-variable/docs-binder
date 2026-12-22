@@ -1,6 +1,6 @@
 //! Format-independent document model. Snapshots share unchanged blocks through `Arc`.
 
-use std::{ops::Range, sync::Arc};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
@@ -19,6 +19,54 @@ pub type SourceSpan = Range<usize>;
 pub struct Document {
     pub version: u64,
     pub blocks: Vec<Arc<Block>>,
+    pub styles: Arc<Styles>,
+}
+
+/// Character formatting. `None` leaves the value to the style below.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CharFormat {
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub underline: Option<bool>,
+    pub strike: Option<bool>,
+    /// 0xRRGGBB
+    pub color: Option<u32>,
+    pub half_points: Option<u32>,
+}
+
+impl CharFormat {
+    /// This format with the values that `over` sets replaced.
+    pub fn with(self, over: Self) -> Self {
+        Self {
+            bold: over.bold.or(self.bold),
+            italic: over.italic.or(self.italic),
+            underline: over.underline.or(self.underline),
+            strike: over.strike.or(self.strike),
+            color: over.color.or(self.color),
+            half_points: over.half_points.or(self.half_points),
+        }
+    }
+}
+
+/// Formatting of the opened file, for display only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Styles {
+    /// For paragraphs without a known style.
+    pub default: CharFormat,
+    pub paragraphs: BTreeMap<String, CharFormat>,
+    /// By the start of the source span in `Inline::Text::format`.
+    pub runs: BTreeMap<usize, CharFormat>,
+}
+
+impl Styles {
+    /// The format of text in a paragraph with this style.
+    pub fn resolve(&self, style: Option<&str>, run: Option<&SourceSpan>) -> CharFormat {
+        let base = style.and_then(|s| self.paragraphs.get(s));
+        let run = run.and_then(|r| self.runs.get(&r.start));
+        base.copied()
+            .unwrap_or(self.default)
+            .with(run.copied().unwrap_or_default())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +120,9 @@ pub enum OpaqueKind {
 }
 
 impl Inline {
-    fn len(&self) -> usize {
+    /// Length in the paragraph text.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
         match self {
             Inline::Text { text, .. } => text.len(),
             Inline::Opaque {
@@ -414,7 +464,8 @@ impl Paragraph {
         })
     }
 
-    fn replaced(&self, range: Range<usize>, new: &str) -> Result<Vec<Inline>, EditError> {
+    /// The content after replacing a range of grapheme clusters.
+    pub fn replaced(&self, range: Range<usize>, new: &str) -> Result<Vec<Inline>, EditError> {
         let bounds = self.bounds();
         if range.start > range.end || range.end >= bounds.len() {
             return Err(EditError::OutOfRange {
@@ -509,6 +560,7 @@ mod tests {
         Document {
             version: 0,
             blocks: vec![Arc::new(Block::Paragraph(p))],
+            styles: Arc::default(),
         }
     }
 
