@@ -570,18 +570,23 @@ impl Evaluator<'_> {
     }
 
     fn date(&self, serial: f64) -> Result<(i64, i64, i64)> {
-        let serial = serial.floor();
-        if !(0. ..=2_958_465.).contains(&serial) {
-            return Err(CellError::Number.into());
-        }
-        let serial = serial as i64;
-        Ok(match serial {
-            _ if self.book.from_1904 => civil(serial + days(1904, 1, 1)),
-            0 => (1900, 1, 0),
-            60 => (1900, 2, 29),
-            _ => civil(serial + days(1899, 12, 30) + i64::from(serial < 60)),
-        })
+        date(serial, self.book.from_1904).ok_or(CellError::Number.into())
     }
+}
+
+/// Year, month and day of a date in a workbook.
+pub(crate) fn date(serial: f64, from_1904: bool) -> Option<(i64, i64, i64)> {
+    let serial = serial.floor();
+    if !(0. ..=2_958_465.).contains(&serial) {
+        return None;
+    }
+    let serial = serial as i64;
+    Some(match serial {
+        _ if from_1904 => civil(serial + days(1904, 1, 1)),
+        0 => (1900, 1, 0),
+        60 => (1900, 2, 29),
+        _ => civil(serial + days(1899, 12, 30) + i64::from(serial < 60)),
+    })
 }
 
 /// Days since 1970-01-01 in the Gregorian calendar, with years that start in March.
@@ -647,11 +652,11 @@ fn average(numbers: &[f64]) -> Result<Value> {
 }
 
 /// Excel shows and compares 15 digits.
-fn digits_15(n: f64) -> f64 {
+pub(crate) fn digits_15(n: f64) -> f64 {
     format!("{n:.14e}").parse().unwrap_or(n)
 }
 
-fn rounded(n: f64, digits: f64, round: fn(f64) -> f64) -> f64 {
+pub(crate) fn rounded(n: f64, digits: f64, round: fn(f64) -> f64) -> f64 {
     if digits > 300. {
         return n;
     }

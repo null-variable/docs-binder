@@ -1,6 +1,7 @@
 //! Calculates spreadsheets: reads formulas, follows what depends on what, and works out values.
 
 mod evaluate;
+mod format;
 mod parse;
 
 use std::collections::{HashMap, HashSet};
@@ -8,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use model::grid::{Area, Cell, Place, Value, Workbook};
 
 pub use evaluate::{FUNCTIONS, evaluate};
+pub use format::{Shown, show};
 pub use parse::{Expr, Operator, ParseError, parse};
 
 /// The formulas of a workbook and the cells they read.
@@ -203,7 +205,7 @@ mod tests {
         }
         Workbook {
             sheets: vec![sheet, Sheet::new("It's 2")],
-            from_1904: false,
+            ..Workbook::default()
         }
     }
 
