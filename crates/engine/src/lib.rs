@@ -265,7 +265,7 @@ mod tests {
                     source: 0..0,
                     parent: 0,
                     ends_section: false,
-                    align: None,
+                    format: Default::default(),
                 }))
             })
             .collect();

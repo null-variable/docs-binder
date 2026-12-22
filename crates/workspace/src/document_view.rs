@@ -14,16 +14,20 @@ use gpui::{
     StrikethroughStyle, StyledText, Toggled, UnderlineStyle, Window, canvas, combine_highlights,
     div, list, point, prelude::*, px, rgb,
 };
-use model::{Align, Block, CharFormat, Document, Inline, NodeId, Op, Paragraph, RunFormat, Styles};
+use model::{
+    Align, Block, CharFormat, Document, Inline, LineSpacing, NodeId, Op, Paragraph, RunFormat,
+    Styles,
+};
 use run_text::RunText;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    AlignCenter, AlignJustify, AlignLeft, AlignRight, Backspace, Bold, CopyText, Cut, Delete, Down,
-    FocusNext, FocusPrevious, InsertTab, Italic, LargerText, Left, LineBreak, LineEnd, LineStart,
-    NewParagraph, Paste, Redo, Right, SaveCopy, SelectAll, SelectDown, SelectLeft, SelectLineEnd,
-    SelectLineStart, SelectRight, SelectUp, SharedSession, SmallerText, Strikethrough, Underline,
-    Undo, Up, lock,
+    AlignCenter, AlignJustify, AlignLeft, AlignRight, Backspace, Bold, CopyText, Cut, Delete,
+    DoubleSpacing, Down, FocusNext, FocusPrevious, IndentLess, IndentMore, InsertTab, Italic,
+    LargerText, Left, LineBreak, LineEnd, LineStart, NewParagraph, OneAndHalfSpacing, Paste, Redo,
+    Right, SaveCopy, SelectAll, SelectDown, SelectLeft, SelectLineEnd, SelectLineStart,
+    SelectRight, SelectUp, SharedSession, SingleSpacing, SmallerText, SpaceAfter, SpaceBefore,
+    Strikethrough, Underline, Undo, Up, lock,
 };
 
 const SURFACE: u32 = 0xffffff;
@@ -110,14 +114,45 @@ fn describe(document: &Document, op: &Op) -> Option<SharedString> {
             let part = part.get(range.clone())?.to_vec();
             (part, values.into_iter().flatten().collect::<Vec<_>>())
         }
-        Op::SetAlign { align, .. } => {
-            let value = match align.unwrap_or_default() {
-                Align::Left => "aligned left",
-                Align::Center => "centered",
-                Align::Right => "aligned right",
-                Align::Justify => "justified",
+        Op::FormatParagraph { format, .. } => {
+            let old = document.paragraph(op.nodes()[0])?.format;
+            let points = |twips: u32| twips as f32 / 20.;
+            let length = |name, new: Option<u32>, old| {
+                let new = new.filter(|_| new != old);
+                new.map(|v| format!("{name} {} pt", points(v)))
             };
-            (text.graphemes(true).collect(), vec![value.into()])
+            let align = format.align.filter(|_| format.align != old.align);
+            let first_line = format
+                .first_line
+                .filter(|_| format.first_line != old.first_line);
+            let spacing = format.line_spacing;
+            let spacing = spacing.filter(|_| spacing != old.line_spacing);
+            let values = [
+                align.map(|align| match align {
+                    Align::Left => "aligned left".into(),
+                    Align::Center => "centered".into(),
+                    Align::Right => "aligned right".into(),
+                    Align::Justify => "justified".into(),
+                }),
+                length("space before", format.space_before, old.space_before),
+                length("space after", format.space_after, old.space_after),
+                length("left indent", format.indent_left, old.indent_left),
+                length("right indent", format.indent_right, old.indent_right),
+                first_line.map(|v| {
+                    let kind = if v < 0 { "hanging" } else { "indent" };
+                    format!("first line {kind} {} pt", points(v.unsigned_abs()))
+                }),
+                spacing.map(|v| match v {
+                    LineSpacing::Multiple(v) => format!("line spacing {}", v as f32 / 240.),
+                    LineSpacing::AtLeast(v) => format!("line spacing at least {} pt", points(v)),
+                    LineSpacing::Exactly(v) => format!("line spacing {} pt", points(v)),
+                }),
+            ];
+            let values: Vec<String> = values.into_iter().flatten().collect();
+            if values.is_empty() {
+                return None;
+            }
+            (text.graphemes(true).collect(), values)
         }
         _ => return None,
     };
@@ -499,6 +534,19 @@ impl DocumentView {
         .on_action(cx.listener(|this, _: &AlignCenter, _, cx| this.set_align(Align::Center, cx)))
         .on_action(cx.listener(|this, _: &AlignRight, _, cx| this.set_align(Align::Right, cx)))
         .on_action(cx.listener(|this, _: &AlignJustify, _, cx| this.set_align(Align::Justify, cx)))
+        .on_action(cx.listener(|this, _: &IndentMore, _, cx| this.step_indent(true, cx)))
+        .on_action(cx.listener(|this, _: &IndentLess, _, cx| this.step_indent(false, cx)))
+        .on_action(cx.listener(|this, _: &SingleSpacing, _, cx| this.set_line_spacing(240, cx)))
+        .on_action(cx.listener(|this, _: &OneAndHalfSpacing, _, cx| this.set_line_spacing(360, cx)))
+        .on_action(cx.listener(|this, _: &DoubleSpacing, _, cx| this.set_line_spacing(480, cx)))
+        .on_action(cx.listener(|this, _: &SpaceBefore, _, cx| {
+            this.toggle_space(|f| &mut f.space_before, cx)
+        }))
+        .on_action(
+            cx.listener(|this, _: &SpaceAfter, _, cx| {
+                this.toggle_space(|f| &mut f.space_after, cx)
+            }),
+        )
         .on_action(cx.listener(|this, _: &LargerText, _, cx| this.step_size(true, cx)))
         .on_action(cx.listener(|this, _: &SmallerText, _, cx| this.step_size(false, cx)))
         .on_action(cx.listener(|this, _: &Bold, _, cx| this.toggle_format(|f| &mut f.bold, cx)))
@@ -1086,7 +1134,7 @@ mod tests {
             source: 0..0,
             parent: 0,
             ends_section: false,
-            align: None,
+            format: Default::default(),
         };
         // White text is not drawn white, because the shading behind it is not drawn yet.
         let highlight = HighlightStyle {
@@ -1165,9 +1213,14 @@ mod tests {
                 range: 1..3,
                 changes,
             },
-            Op::SetAlign {
+            Op::FormatParagraph {
                 node,
-                align: Some(Align::Center),
+                format: model::ParagraphFormat {
+                    align: Some(Align::Center),
+                    first_line: Some(-360),
+                    line_spacing: Some(LineSpacing::Multiple(360)),
+                    ..Default::default()
+                },
             },
         ];
         let tx = engine::Transaction {
@@ -1177,7 +1230,8 @@ mod tests {
         };
         store.propose(String::new(), tx).unwrap();
         let change = &pending(store)[0];
-        assert_eq!(change.notes, ["“ne”: bold, 10.5 pt", "“one”: centered"]);
+        let layout = "“one”: centered, first line hanging 18 pt, line spacing 1.5";
+        assert_eq!(change.notes, ["“ne”: bold, 10.5 pt", layout]);
         // Unchanged text is not shown as a text change.
         assert_eq!(change.edits, Ok(Vec::new()));
 
@@ -1570,5 +1624,25 @@ mod tests {
         cx.simulate_keystrokes("secondary-z");
         assert_eq!(aligns(), [Align::Center, Align::Justify]);
         assert_eq!(texts(), ["xyz", "w"]);
+
+        let layouts = || -> Vec<_> {
+            let d = lock(&session).document(1).unwrap().store.snapshot();
+            let all = d.paragraphs().into_iter();
+            all.map(|p| d.styles.layout(p)).collect()
+        };
+        cx.simulate_keystrokes("secondary-a secondary-] secondary-] secondary-[");
+        cx.dispatch_action(OneAndHalfSpacing);
+        cx.dispatch_action(SpaceAfter);
+        for layout in layouts() {
+            assert_eq!(layout.indent_left, Some(720));
+            assert_eq!(layout.line_spacing, Some(LineSpacing::Multiple(360)));
+            assert_eq!(layout.space_after, Some(240));
+        }
+        cx.dispatch_action(SpaceAfter);
+        assert!(layouts().iter().all(|l| l.space_after == Some(0)));
+        cx.simulate_keystrokes("secondary-z");
+        assert!(layouts().iter().all(|l| l.space_after == Some(240)));
+        // The alignment set before is kept.
+        assert_eq!(aligns(), [Align::Center, Align::Justify]);
     }
 }

@@ -237,7 +237,7 @@ impl<'a> BlockReader<'a> {
             parent,
             ends_section: properties
                 .is_some_and(|p| p.child(&format!("{}sectPr", self.w)).is_some()),
-            align: None,
+            format: ParagraphFormat::default(),
         })
     }
 
@@ -381,10 +381,7 @@ fn write_paragraph(
             _ => kept.push_str(&source[properties.span.clone()]),
         }
     }
-    match p.align {
-        Some(align) => out.push_str(&styles::aligned(w, &kept, align)?),
-        None => out.push_str(&kept),
-    }
+    out.push_str(&styles::paragraph_properties(w, &kept, p.format)?);
 
     for inline in &p.inlines {
         match inline {
@@ -608,7 +605,11 @@ mod tests {
             let mut d = file.document().clone();
             let node = d.paragraphs()[0].id;
             let align = Some(model::Align::Center);
-            let undo = d.apply(Op::SetAlign { node, align }).unwrap();
+            let format = ParagraphFormat {
+                align,
+                ..ParagraphFormat::default()
+            };
+            let undo = d.apply(Op::FormatParagraph { node, format }).unwrap();
             let saved = Docx::open(file.save(&d).unwrap()).unwrap();
             let expected = format!("<w:p>{after}</w:p><w:p/>");
             assert!(saved.xml.contains(&expected), "{}", saved.xml);
@@ -618,6 +619,27 @@ mod tests {
             d.apply(undo).unwrap();
             assert_eq!(&d, file.document());
         }
+    }
+
+    #[test]
+    fn spacing_and_indents_keep_what_was_not_changed() {
+        let before = r#"<w:pPr><w:spacing w:beforeLines="50" w:before='120' w:afterAutospacing="1"/><w:jc w:val="both"/></w:pPr>"#;
+        let after = r#"<w:pPr><w:spacing w:beforeLines="50" w:before='120' w:after="0" w:line="360" w:lineRule="auto"/><w:ind w:left="720" w:hanging="360"/><w:jc w:val="both"/></w:pPr>"#;
+        let file = Docx::open(docx(&format!("<w:p>{before}</w:p>"))).unwrap();
+        let mut d = file.document().clone();
+        let node = d.paragraphs()[0].id;
+        let format = ParagraphFormat {
+            space_after: Some(0),
+            indent_left: Some(720),
+            first_line: Some(-360),
+            line_spacing: Some(model::LineSpacing::Multiple(360)),
+            ..ParagraphFormat::default()
+        };
+        d.apply(Op::FormatParagraph { node, format }).unwrap();
+        let saved = Docx::open(file.save(&d).unwrap()).unwrap();
+        assert!(saved.xml.contains(after), "{}", saved.xml);
+        let layout = |d: &Document| d.styles.layout(d.paragraphs()[0]);
+        assert_eq!(layout(&d), layout(saved.document()));
     }
 
     #[test]

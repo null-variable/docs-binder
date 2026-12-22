@@ -11,7 +11,10 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, Pixels, Point, UTF16Selection, Window, canvas, fill, point,
     prelude::*, px, rgb, rgba,
 };
-use model::{Align, CharFormat, Document, EditError, Inline, NodeId, OBJECT, Op, Paragraph};
+use model::{
+    Align, CharFormat, Document, EditError, Inline, LineSpacing, NodeId, OBJECT, Op, Paragraph,
+    ParagraphFormat,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{ACCENT, DocumentView, TEXT};
@@ -887,13 +890,75 @@ impl DocumentView {
 
     /// Aligns every paragraph the selection touches, or the one with the caret.
     pub(super) fn set_align(&mut self, align: Align, cx: &mut Context<Self>) {
+        let changes = |now: ParagraphFormat| ParagraphFormat {
+            align: (now.align.unwrap_or_default() != align).then_some(align),
+            ..ParagraphFormat::default()
+        };
+        self.format_paragraphs(changes, cx);
+    }
+
+    /// Moves the left edge to the next or previous half inch.
+    pub(super) fn step_indent(&mut self, more: bool, cx: &mut Context<Self>) {
+        const STEP: u32 = 720;
+        const MAX: u32 = 31680;
+        let changes = |now: ParagraphFormat| {
+            let left = now.indent_left.unwrap_or(0);
+            let next = match more {
+                true => ((left / STEP + 1) * STEP).min(MAX),
+                false => left.saturating_sub(1) / STEP * STEP,
+            };
+            ParagraphFormat {
+                indent_left: Some(next).filter(|next| *next != left),
+                ..ParagraphFormat::default()
+            }
+        };
+        self.format_paragraphs(changes, cx);
+    }
+
+    /// Sets the line spacing, in 240ths of a single line.
+    pub(super) fn set_line_spacing(&mut self, lines: u32, cx: &mut Context<Self>) {
+        let new = LineSpacing::Multiple(lines);
+        let changes = |now: ParagraphFormat| ParagraphFormat {
+            line_spacing: (now.line_spacing.unwrap_or(LineSpacing::Multiple(240)) != new)
+                .then_some(new),
+            ..ParagraphFormat::default()
+        };
+        self.format_paragraphs(changes, cx);
+    }
+
+    /// Adds 12 points of space above or below, or removes it when every paragraph has some.
+    pub(super) fn toggle_space(
+        &mut self,
+        field: fn(&mut ParagraphFormat) -> &mut Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        let space = |mut now: ParagraphFormat| field(&mut now).unwrap_or(0);
+        let layout = |(p, _): (&Paragraph, _)| self.document.styles.layout(p);
+        let add = self.selected_paragraphs().any(|p| space(layout(p)) == 0);
+        let changes = |now: ParagraphFormat| {
+            let mut changes = ParagraphFormat::default();
+            if (space(now) == 0) == add {
+                *field(&mut changes) = Some(if add { 240 } else { 0 });
+            }
+            changes
+        };
+        self.format_paragraphs(changes, cx);
+    }
+
+    /// Changes every paragraph the selection touches, or the one with the caret, as one undo step.
+    fn format_paragraphs(
+        &mut self,
+        changes: impl Fn(ParagraphFormat) -> ParagraphFormat,
+        cx: &mut Context<Self>,
+    ) {
         self.finish_composition(cx);
         let ops: Vec<Op> = self
             .selected_paragraphs()
-            .filter(|(p, _)| self.align_of(p) != align)
-            .map(|(p, _)| Op::SetAlign {
+            .map(|(p, _)| (p, changes(self.document.styles.layout(p))))
+            .filter(|(_, changes)| *changes != ParagraphFormat::default())
+            .map(|(p, changes)| Op::FormatParagraph {
                 node: p.id,
-                align: Some(align),
+                format: p.format.with(changes),
             })
             .collect();
         if ops.is_empty() {
@@ -1348,7 +1413,7 @@ mod tests {
                 source: 0..0,
                 parent,
                 ends_section: false,
-                align: None,
+                format: ParagraphFormat::default(),
             }))
         };
         let table = Arc::new(Block::Table(Table {
