@@ -10,9 +10,9 @@ use engine::{ChangeStatus, CommitError, Origin, Store};
 use gpui::{
     AnyElement, AvailableSpace, Bounds, ClickEvent, Context, Div, FocusHandle, FontStyle,
     FontWeight, HighlightStyle, IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, PromptLevel, Render, Role, SharedString, Size,
-    Stateful, StrikethroughStyle, StyledText, Toggled, UnderlineStyle, Window, canvas,
-    combine_highlights, div, list, point, prelude::*, px, rgb,
+    MouseUpEvent, Pixels, Point, PromptLevel, Render, Role, SharedString, Size, Stateful,
+    StrikethroughStyle, StyledText, Toggled, UnderlineStyle, Window, canvas, combine_highlights,
+    div, list, point, prelude::*, px, rgb,
 };
 use model::{Block, CharFormat, Document, Inline, NodeId, Op, Paragraph, RunFormat, Styles};
 use run_text::RunText;
@@ -369,9 +369,6 @@ impl DocumentView {
                     this.mouse_down(id, e, window, cx);
                 }),
             )
-            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
-                this.mouse_drag(id, e, cx);
-            }))
             .child(self.caret_layer(id, text.layout().clone(), offsets, cx))
             .pt(pixels(layout.space_before))
             .pb(pixels(layout.space_after))
@@ -999,16 +996,18 @@ mod tests {
     }
 
     fn session(dir: &std::path::Path) -> SharedSession {
+        session_with(dir, "<w:p><w:r><w:t>one</w:t></w:r></w:p>")
+    }
+
+    fn session_with(dir: &std::path::Path, body: &str) -> SharedSession {
+        let document = format!("<w:document><w:body>{body}</w:body></w:document>");
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         for (name, content) in [
             (
                 "_rels/.rels",
                 r#"<Relationships><Relationship Type="x/officeDocument" Target="word/document.xml"/></Relationships>"#,
             ),
-            (
-                "word/document.xml",
-                "<w:document><w:body><w:p><w:r><w:t>one</w:t></w:r></w:p></w:body></w:document>",
-            ),
+            ("word/document.xml", document.as_str()),
         ] {
             zip.start_file(name, SimpleFileOptions::default()).unwrap();
             zip.write_all(content.as_bytes()).unwrap();
@@ -1077,6 +1076,59 @@ mod tests {
         assert_eq!(text(), "one");
         // Back at the content of the file, so there is nothing to lose.
         assert!(cx.simulate_close());
+    }
+
+    #[gpui::test]
+    fn selecting_past_the_page_scrolls_and_the_column_is_kept(cx: &mut TestAppContext) {
+        cx.update(crate::bind_keys);
+        let dir = tempfile::tempdir().unwrap();
+        let paragraph = |text: &str| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
+        let mut body = ["abcdef", "a", "abcdef"].map(paragraph).concat();
+        body.push_str(&paragraph("more").repeat(97));
+        let session = session_with(dir.path(), &body);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| DocumentView::new(session.clone(), 1, window, cx));
+        cx.simulate_resize(gpui::size(px(800.), px(400.)));
+        cx.run_until_parked();
+        let copied = |cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("secondary-c");
+            cx.read_from_clipboard().and_then(|item| item.text())
+        };
+
+        // The column survives the short paragraph, and moving sideways sets a new one.
+        cx.simulate_keystrokes("right right right right down down shift-right");
+        assert_eq!(copied(cx).as_deref(), Some("e"));
+        cx.simulate_keystrokes("left left up up shift-right");
+        assert_eq!(copied(cx).as_deref(), Some("d"));
+
+        let first = view.read_with(cx, |view, _| {
+            let id = view.document.paragraphs()[0].id;
+            view.editing.painted[&id].0.bounds()
+        });
+        let from = point(first.left(), first.center().y);
+        let below = point(first.left() + px(200.), px(500.));
+        let frames = |cx: &mut VisualTestContext, count| {
+            for _ in 0..count {
+                cx.update(|window, cx| window.simulate_next_frame(cx));
+                cx.run_until_parked();
+            }
+        };
+        let top = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let top = view.blocks.logical_scroll_top();
+                (top.item_ix, top.offset_in_item)
+            })
+        };
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(below, MouseButton::Left, Modifiers::default());
+        frames(cx, 10);
+        let scrolled = top(cx);
+        assert!(scrolled.0 > 0, "{scrolled:?}");
+        cx.simulate_mouse_up(below, MouseButton::Left, Modifiers::default());
+        frames(cx, 10);
+        assert_eq!(top(cx), scrolled);
+        let lines = copied(cx).unwrap().lines().count();
+        assert!(lines > scrolled.0 && lines < 100, "{lines}");
     }
 
     #[gpui::test]

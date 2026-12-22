@@ -169,6 +169,8 @@ pub(super) struct Editing {
     selected: Vec<Span>,
     /// The mouse button went down in the document and is still held.
     pub selecting: bool,
+    /// Where moving up and down started, kept across shorter lines.
+    column: Option<Pixels>,
     composition: Option<Composition>,
     typing: Option<Typing>,
     /// Format chosen at the caret for the text typed next.
@@ -406,6 +408,7 @@ impl DocumentView {
         self.set_caret(Some(caret));
         self.editing.typing = None;
         self.editing.next_format = None;
+        self.editing.column = None;
         cx.notify();
     }
 
@@ -452,8 +455,19 @@ impl DocumentView {
             (Motion::Right, _, Some((node, range))) if collapses => (*node, range.end),
             _ => self.destination(caret, motion),
         };
+        let column = matches!(motion, Motion::Up | Motion::Down)
+            .then(|| self.column(caret))
+            .flatten();
         self.place(node, head, extend, cx);
+        self.editing.column = column;
         self.reveal_caret();
+    }
+
+    fn column(&self, caret: Caret) -> Option<Pixels> {
+        self.editing.column.or_else(|| {
+            let (layout, offsets) = self.editing.painted.get(&caret.node)?;
+            Some(layout.caret(offsets.shown(caret.head))?.left())
+        })
     }
 
     fn destination(&self, caret: Caret, motion: Motion) -> (NodeId, usize) {
@@ -501,7 +515,6 @@ impl DocumentView {
         (node, near)
     }
 
-    // shortcut: the column is not remembered across short lines, store it when users miss it
     fn vertical(&self, caret: Caret, down: bool) -> (NodeId, usize) {
         let Some((layout, offsets)) = self.editing.painted.get(&caret.node) else {
             return self.beside(caret, down, None);
@@ -509,16 +522,17 @@ impl DocumentView {
         let Some(at) = layout.caret(offsets.shown(caret.head)) else {
             return self.beside(caret, down, None);
         };
+        let x = self.column(caret).unwrap_or(at.left());
         let y = if down {
             at.bottom() + px(1.)
         } else {
             at.top() - px(1.)
         };
         if y > layout.bounds().top() && y < layout.bounds().bottom() {
-            let i = layout.index_at(point(at.left(), y));
+            let i = layout.index_at(point(x, y));
             (caret.node, offsets.paragraph(i))
         } else {
-            self.beside(caret, down, Some(at.left()))
+            self.beside(caret, down, Some(x))
         }
     }
 
@@ -571,18 +585,47 @@ impl DocumentView {
         }
     }
 
-    pub(super) fn mouse_drag(
-        &mut self,
-        node: NodeId,
-        event: &MouseMoveEvent,
-        cx: &mut Context<Self>,
-    ) {
-        if event.dragging()
-            && self.editing.composition.is_none()
-            && self.editing.selecting
-            && let Some(head) = self.hit(node, event.position)
+    /// Extends the selection to the text on screen that is closest to the pointer.
+    fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.editing.selecting || self.editing.composition.is_some() {
+            return;
+        }
+        let page = self.blocks.viewport_bounds();
+        let y = position.y.min(page.bottom() - px(1.)).max(page.top());
+        let position = point(position.x, y);
+        let outside = |at: Pixels, from: Pixels, to: Pixels| (from - at).max(at - to).max(px(0.));
+        let closest = self
+            .editing
+            .painted
+            .iter()
+            .map(|(node, (layout, _))| (*node, layout.bounds()))
+            .filter(|(_, b)| b.bottom() > page.top() && b.top() < page.bottom())
+            .min_by_key(|(_, b)| {
+                (
+                    outside(y, b.top(), b.bottom()),
+                    outside(position.x, b.left(), b.right()),
+                )
+            });
+        if let Some((node, _)) = closest
+            && let Some(head) = self.hit(node, position)
         {
             self.place(node, head, true, cx);
+        }
+    }
+
+    /// How far to scroll in this frame while selecting past the top or bottom of the page.
+    // shortcut: faster on displays with a higher refresh rate, use the frame time when that bothers users
+    fn drag_scroll(&self, pointer: Pixels) -> Pixels {
+        let page = self.blocks.viewport_bounds();
+        let past = if pointer < page.top() {
+            pointer - page.top()
+        } else {
+            (pointer - page.bottom()).max(px(0.))
+        };
+        if self.editing.selecting {
+            (past / 4.).max(px(-30.)).min(px(30.))
+        } else {
+            px(0.)
         }
     }
 
@@ -1035,6 +1078,22 @@ impl DocumentView {
         canvas(
             |_, _, _| (),
             move |bounds, _, window, cx| {
+                let this = view.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase.bubble() && event.dragging() {
+                        this.update(cx, |this, cx| this.drag_to(event.position, cx));
+                    }
+                });
+                if view.read(cx).drag_scroll(window.mouse_position().y) != px(0.) {
+                    let this = view.clone();
+                    window.on_next_frame(move |window, cx| {
+                        let pointer = window.mouse_position();
+                        this.update(cx, |this, cx| {
+                            this.blocks.scroll_by(this.drag_scroll(pointer.y));
+                            this.drag_to(pointer, cx);
+                        });
+                    });
+                }
                 window.handle_input(&focus, ElementInputHandler::new(bounds, view), cx);
             },
         )
