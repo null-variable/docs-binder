@@ -100,6 +100,34 @@ impl ParagraphFormat {
     }
 }
 
+/// Page setup of a section. Lengths are in twips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Section {
+    pub width: u32,
+    pub height: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub left: u32,
+    /// Goes on below the section before it instead of on a new page.
+    pub continuous: bool,
+}
+
+impl Default for Section {
+    /// US Letter with margins of one inch, which Word uses when the file says nothing.
+    fn default() -> Self {
+        Self {
+            width: 12240,
+            height: 15840,
+            top: 1440,
+            right: 1440,
+            bottom: 1440,
+            left: 1440,
+            continuous: false,
+        }
+    }
+}
+
 /// Formatting of a piece of text: what the file says, and what was changed since.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunFormat {
@@ -122,6 +150,9 @@ pub struct Styles {
     pub layouts: BTreeMap<String, ParagraphFormat>,
     /// What paragraphs set themselves, by the start of `Paragraph::source`.
     pub own_layouts: BTreeMap<usize, ParagraphFormat>,
+    /// Sections that end in a paragraph, by the start of its `Paragraph::source`.
+    pub sections: BTreeMap<usize, Section>,
+    pub last_section: Section,
 }
 
 impl Styles {
@@ -169,6 +200,8 @@ pub struct Paragraph {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
     pub id: NodeId,
+    /// Widths of the grid columns in twips, as far as the file gives them.
+    pub columns: Vec<u32>,
     /// Rows of cells; each cell holds blocks.
     pub rows: Vec<Vec<Vec<Arc<Block>>>>,
 }
