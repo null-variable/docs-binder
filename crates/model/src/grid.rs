@@ -6,6 +6,8 @@ use std::{
     sync::Arc,
 };
 
+use crate::{Align, CharFormat};
+
 pub const MAX_ROWS: u32 = 1_048_576;
 pub const MAX_COLUMNS: u32 = 16_384;
 /// Rows per block.
@@ -136,12 +138,127 @@ pub struct Formula {
     pub offset: (i32, i32),
 }
 
+/// Widths of columns or heights of rows in twips. Hidden ones are 0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sizes {
+    default: u32,
+    /// Those that differ from the default, in order.
+    spans: Vec<Span>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Span {
+    first: u32,
+    last: u32,
+    size: u32,
+    /// Distance of `first` from the start of the sheet.
+    start: u64,
+}
+
+impl Span {
+    fn end(&self) -> u64 {
+        self.start + u64::from(self.last - self.first + 1) * u64::from(self.size)
+    }
+}
+
+impl Sizes {
+    pub fn new(default: u32) -> Self {
+        Self {
+            default,
+            spans: Vec::new(),
+        }
+    }
+
+    /// Sets the size from `first` to `last`. Has to be called in order: a range that starts
+    /// before the end of the one before is left out.
+    pub fn push(&mut self, first: u32, last: u32, size: u32) {
+        let is_next = self.spans.last().is_none_or(|s| s.last < first);
+        if !is_next || last < first || size == self.default {
+            return;
+        }
+        let start = self.start(first);
+        match self.spans.last_mut() {
+            Some(s) if s.last + 1 == first && s.size == size => s.last = last,
+            _ => self.spans.push(Span {
+                first,
+                last,
+                size,
+                start,
+            }),
+        }
+    }
+
+    /// Distance of a row or column from the start of the sheet.
+    pub fn start(&self, index: u32) -> u64 {
+        let default = u64::from(self.default);
+        let next = self.spans.partition_point(|s| s.first <= index);
+        let Some(span) = next.checked_sub(1).map(|i| &self.spans[i]) else {
+            return u64::from(index) * default;
+        };
+        if index <= span.last {
+            span.start + u64::from(index - span.first) * u64::from(span.size)
+        } else {
+            span.end() + u64::from(index - span.last - 1) * default
+        }
+    }
+
+    pub fn size(&self, index: u32) -> u32 {
+        (self.start(index + 1) - self.start(index)) as u32
+    }
+
+    /// The row or column at a distance from the start. May be past the end of the sheet.
+    pub fn at(&self, distance: u64) -> u32 {
+        let next = self.spans.partition_point(|s| s.start <= distance);
+        let (from, start) = match next.checked_sub(1).map(|i| &self.spans[i]) {
+            Some(s) if distance < s.end() => {
+                return s.first + ((distance - s.start) / u64::from(s.size)) as u32;
+            }
+            Some(s) => (s.last + 1, s.end()),
+            None => (0, 0),
+        };
+        let more = (distance - start).checked_div(u64::from(self.default));
+        let more = more.and_then(|n| u32::try_from(n).ok());
+        from.saturating_add(more.unwrap_or(u32::MAX))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Vertical {
+    Top,
+    Middle,
+    #[default]
+    Bottom,
+}
+
+/// How a cell looks.
+// shortcut: borders are not read, add them when cells are drawn with their own lines
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CellStyle {
+    pub text: CharFormat,
+    /// 0xRRGGBB
+    pub fill: Option<u32>,
+    /// Number format such as `#,##0`. Empty means `General`.
+    pub number: Arc<str>,
+    /// `None` puts numbers to the right and text to the left.
+    pub align: Option<Align>,
+    pub vertical: Vertical,
+    pub wrap: bool,
+}
+
 /// Cells of one column with their row in the block.
 type Block = Vec<(u16, Cell)>;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Sheet {
     pub name: String,
+    pub is_hidden: bool,
+    pub has_gridlines: bool,
+    pub columns: Sizes,
+    pub rows: Sizes,
+    /// Rows and columns that stay in place while scrolling.
+    pub frozen: (u32, u32),
+    /// First and last cell of areas shown as one cell.
+    pub merged: Vec<(At, At)>,
     /// By column and block, so that whole columns are read in one go. Cells are sorted by row.
     blocks: BTreeMap<(u32, u32), Arc<Block>>,
     pub formulas: HashMap<At, Formula>,
@@ -152,7 +269,16 @@ impl Sheet {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            ..Self::default()
+            is_hidden: false,
+            has_gridlines: true,
+            // 64 and 20 pixels, as in a new workbook.
+            columns: Sizes::new(960),
+            rows: Sizes::new(300),
+            frozen: (0, 0),
+            merged: Vec::new(),
+            blocks: BTreeMap::new(),
+            formulas: HashMap::new(),
+            size: (0, 0),
         }
     }
 
@@ -214,6 +340,8 @@ impl Sheet {
 #[derive(Debug, Clone, Default)]
 pub struct Workbook {
     pub sheets: Vec<Sheet>,
+    /// By `Cell::style`.
+    pub styles: Vec<CellStyle>,
     /// Days count from 1904 instead of 1900.
     pub from_1904: bool,
 }
@@ -241,6 +369,27 @@ mod tests {
         assert_eq!(rows(at(4, 1), at(1024, 9)), [1023, 1024]);
         let all = rows(at(0, 0), at(MAX_ROWS - 1, MAX_COLUMNS - 1));
         assert_eq!(all, [0, 3, 1023, 1024, 5000]);
+    }
+
+    #[test]
+    fn sizes_and_distances_match() {
+        let mut sizes = Sizes::new(10);
+        sizes.push(2, 3, 25);
+        sizes.push(4, 4, 25);
+        sizes.push(6, 7, 0);
+        // Overlaps the one before.
+        sizes.push(7, 9, 99);
+        let starts: Vec<_> = (0..10).map(|i| sizes.start(i)).collect();
+        assert_eq!(starts, [0, 10, 20, 45, 70, 95, 105, 105, 105, 115]);
+        for i in (0..10).filter(|i| sizes.size(*i) > 0) {
+            assert_eq!(sizes.at(sizes.start(i)), i);
+            assert_eq!(sizes.at(sizes.start(i + 1) - 1), i);
+        }
+        // Only the listed rows are visible.
+        let mut hidden = Sizes::new(0);
+        hidden.push(5, 5, 10);
+        assert_eq!((hidden.at(0), hidden.at(9)), (5, 5));
+        assert_eq!(hidden.at(10), u32::MAX);
     }
 
     #[test]
