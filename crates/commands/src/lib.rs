@@ -61,6 +61,8 @@ pub enum CommandError {
     Color(String),
     #[error("size must be 1 to 1638 points in steps of 0.5, not {0}")]
     Size(f64),
+    #[error("a font name must have 1 to 31 printable characters, not {0:?}")]
+    Font(String),
 }
 
 pub struct OpenDocument {
@@ -354,6 +356,14 @@ fn formats(document: &Document, p: &Paragraph) -> Value {
         if let Some(half_points) = format.half_points {
             piece["size"] = json!(f64::from(half_points) / 2.);
         }
+        for (name, font) in [
+            ("font", format.latin_font),
+            ("east_asian_font", format.east_asian_font),
+        ] {
+            if let Some(font) = font {
+                piece[name] = json!(&*font);
+            }
+        }
         piece
     });
     pieces.collect()
@@ -481,6 +491,10 @@ struct Format {
     color: Option<String>,
     /// Text size in points, in steps of 0.5.
     size: Option<f64>,
+    /// Font name for Latin text.
+    font: Option<String>,
+    /// Font name for Korean, Chinese and Japanese text.
+    east_asian_font: Option<String>,
     /// Applies to the whole paragraph, like all values below.
     align: Option<Alignment>,
     /// Space above the paragraph in points.
@@ -562,6 +576,16 @@ impl Format {
                 Err(CommandError::Size(size))
             }
         };
+        let font = |name: &String| {
+            let is_printable = |c: char| !c.is_control() && !matches!(c, '\u{FFFE}' | '\u{FFFF}');
+            // Word cuts longer names off.
+            let fits = (1..=31).contains(&name.encode_utf16().count());
+            if fits && !name.trim().is_empty() && name.chars().all(is_printable) {
+                Ok(name.as_str().into())
+            } else {
+                Err(CommandError::Font(name.clone()))
+            }
+        };
         Ok(CharFormat {
             bold: self.bold,
             italic: self.italic,
@@ -569,6 +593,8 @@ impl Format {
             strike: self.strikethrough,
             color: self.color.as_ref().map(color).transpose()?,
             half_points: self.size.map(half_points).transpose()?,
+            latin_font: self.font.as_ref().map(font).transpose()?,
+            east_asian_font: self.east_asian_font.as_ref().map(font).transpose()?,
         })
     }
 }
@@ -954,6 +980,12 @@ mod tests {
             let result = format(&mut s, None, json!({ "size": size }));
             assert!(matches!(result, Err(CommandError::Size(_))));
         }
+        for font in ["", " ", "a\nb", &"a".repeat(32)] {
+            for name in ["font", "east_asian_font"] {
+                let result = format(&mut s, None, json!({ name: font }));
+                assert!(matches!(result, Err(CommandError::Font(_))));
+            }
+        }
         for (name, value) in [
             ("indent_left", -1.),
             ("space_after", 1585.),
@@ -967,7 +999,7 @@ mod tests {
         let nothing = format(&mut s, None, json!({}));
         assert!(matches!(nothing, Err(CommandError::NoChange)));
 
-        let all = json!({ "bold": true, "color": "c00000", "size": 10.5, "align": "center", "indent_left": 36, "first_line": -18, "space_after": 6, "line_spacing": 1.5 });
+        let all = json!({ "bold": true, "color": "c00000", "size": 10.5, "font": "Arial", "east_asian_font": "맑은 고딕", "align": "center", "indent_left": 36, "first_line": -18, "space_after": 6, "line_spacing": 1.5 });
         format(&mut s, Some("나 가"), all).unwrap();
         let saved = call(&mut s, "save", json!({ "doc_id": 1 })).unwrap();
         call(&mut s, "open", json!({ "path": saved["path"] })).unwrap();
@@ -978,7 +1010,7 @@ mod tests {
         assert_eq!(layout, [36., -18., 6., 1.5].map(|v| json!(v)).each_ref());
         assert!(p.get("space_before").is_none());
         let pieces = p["formats"].as_array().unwrap();
-        let changed = json!({ "text": "나 가", "bold": true, "color": "C00000", "size": 10.5 });
+        let changed = json!({ "text": "나 가", "bold": true, "color": "C00000", "size": 10.5, "font": "Arial", "east_asian_font": "맑은 고딕" });
         assert_eq!(pieces.iter().filter(|p| p["bold"] == true).count(), 1);
         assert!(pieces.contains(&changed));
         let text: String = pieces.iter().filter_map(|p| p["text"].as_str()).collect();

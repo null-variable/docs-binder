@@ -11,7 +11,7 @@ use model::{
     Table,
 };
 use quick_xml::escape::partial_escape;
-use styles::StyleSheet;
+use styles::{StyleSheet, Theme};
 use xml::Element;
 
 #[derive(Debug, thiserror::Error)]
@@ -42,9 +42,14 @@ impl Docx {
         let part = package.main_part()?;
         let xml = package.part(&part)?;
         // Styles only affect display and are saved untouched, so broken ones must not block opening.
-        let sheet = read_styles(&mut package, &part);
+        let theme = read_theme(&mut package, &part).unwrap_or_default();
+        let sheet = read_styles(&mut package, &part, theme.clone());
         let styles_known = sheet.is_ok();
-        let original = read(&xml, sheet.unwrap_or_default())?;
+        let sheet = sheet.unwrap_or_else(|_| StyleSheet {
+            theme,
+            ..StyleSheet::default()
+        });
+        let original = read(&xml, sheet)?;
         Ok(Self {
             package,
             part,
@@ -114,10 +119,20 @@ fn split(name: &str) -> (&str, &str) {
     name.split_at(name.find(':').map_or(0, |i| i + 1))
 }
 
-fn read_styles(package: &mut Package, part: &str) -> Result<StyleSheet, DocxError> {
+fn read_styles(package: &mut Package, part: &str, theme: Theme) -> Result<StyleSheet, DocxError> {
     match package.related(part, "/styles")? {
-        Some(name) => StyleSheet::read(&package.part(&name)?),
-        None => Ok(StyleSheet::default()),
+        Some(name) => StyleSheet::read(&package.part(&name)?, theme),
+        None => Ok(StyleSheet {
+            theme,
+            ..StyleSheet::default()
+        }),
+    }
+}
+
+fn read_theme(package: &mut Package, part: &str) -> Result<Theme, DocxError> {
+    match package.related(part, "/theme")? {
+        Some(name) => Theme::read(&package.part(&name)?),
+        None => Ok(Theme::default()),
     }
 }
 
@@ -388,7 +403,8 @@ fn write_paragraph(
             Inline::Text { text, .. } if text.is_empty() => {}
             Inline::Text { text, format } => {
                 let source = format.source.clone().map_or("", |f| &xml[f]);
-                let properties = styles::run_properties(w, source, format.changes, inherited)?;
+                let properties =
+                    styles::run_properties(w, source, &format.changes, inherited.as_ref())?;
                 write_run(w, &properties, text, out)?;
             }
             Inline::Opaque { source: span, .. } => {
@@ -683,13 +699,13 @@ mod tests {
         let head = CharFormat {
             bold: Some(true),
             half_points: Some(40),
-            ..normal
+            ..normal.clone()
         };
         let red = CharFormat {
             bold: Some(false),
             underline: Some(false),
             color: Some(0xff0000),
-            ..head
+            ..head.clone()
         };
         let looped = CharFormat {
             italic: Some(true),
@@ -697,6 +713,49 @@ mod tests {
             ..CharFormat::default()
         };
         assert_eq!(formats, [head, red, normal, looped]);
+    }
+
+    #[test]
+    fn resolves_theme_fonts() {
+        let styles = r#"<w:styles><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:eastAsiaTheme="minorEastAsia"/></w:rPr></w:rPrDefault></w:docDefaults></w:styles>"#;
+        let theme = r#"<a:theme><a:themeElements><a:fontScheme><a:majorFont><a:latin typeface="Major"/><a:ea typeface="바탕"/></a:majorFont><a:minorFont><a:latin typeface="Minor"/><a:ea typeface=""/><a:font script="Jpan" typeface="J"/><a:font script="Hang" typeface="맑은 고딕"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#;
+        let document = r#"<w:document><w:body><w:p><w:r><w:t>a</w:t></w:r><w:r><w:rPr><w:rFonts w:ascii="X" w:asciiTheme="majorAscii" w:eastAsiaTheme="majorEastAsia"/></w:rPr><w:t>b</w:t></w:r><w:r><w:rPr><w:rFonts w:hAnsi="Arial"/></w:rPr><w:t>c</w:t></w:r></w:p></w:body></w:document>"#;
+        let fonts = |theme: &str| -> Vec<(Option<String>, Option<String>)> {
+            let file = Docx::open(zipped(&[
+                ("_rels/.rels", RELS),
+                ("word/document.xml", document),
+                (
+                    "word/_rels/document.xml.rels",
+                    r#"<Relationships><Relationship Type="x/styles" Target="styles.xml"/><Relationship Type="x/theme" Target="theme/theme1.xml"/></Relationships>"#,
+                ),
+                ("word/styles.xml", styles),
+                ("word/theme/theme1.xml", theme),
+            ]))
+            .unwrap();
+            let d = file.document();
+            let inlines = d.paragraphs()[0].inlines.iter();
+            inlines
+                .filter_map(|inline| match inline {
+                    Inline::Text { format, .. } => Some(d.styles.resolve(None, format)),
+                    Inline::Opaque { .. } => None,
+                })
+                .map(|f| {
+                    let name = |font: Option<Arc<str>>| font.map(|f| f.to_string());
+                    (name(f.latin_font), name(f.east_asian_font))
+                })
+                .collect()
+        };
+        let pair =
+            |latin: &str, east_asian: &str| Some((Some(latin.into()), Some(east_asian.into())));
+        let expected = [
+            pair("Minor", "맑은 고딕"),
+            pair("Major", "바탕"),
+            pair("Arial", "맑은 고딕"),
+        ];
+        assert_eq!(fonts(theme), expected.map(Option::unwrap));
+        // Without a readable theme only the names that are given count.
+        let named = |latin: &str| (Some(latin.to_owned()), None);
+        assert_eq!(fonts("<broken"), [(None, None), named("X"), named("Arial")]);
     }
 
     #[test]
@@ -764,7 +823,7 @@ mod tests {
     #[test]
     fn format_changes_keep_other_properties() {
         let file = Docx::open(docx(
-            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="A"/><w:b w:val="0"/><w:dstrike/><w:sz w:val="20"/><w:u w:val="double"/><w:lang/></w:rPr><w:t>ab</w:t></w:r><w:r><w:t>c</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:ascii="A" w:cs="D"/><w:b w:val="0"/><w:dstrike/><w:sz w:val="20"/><w:u w:val="double"/><w:lang/></w:rPr><w:t>ab</w:t></w:r><w:r><w:t>c</w:t></w:r></w:p>"#,
         ))
         .unwrap();
         let mut document = file.document().clone();
@@ -775,20 +834,22 @@ mod tests {
             strike: Some(false),
             color: Some(0xff),
             half_points: Some(30),
+            latin_font: Some("B & \"C\"".into()),
+            east_asian_font: Some("맑은 고딕".into()),
         };
         let node = document.paragraphs()[0].id;
         document
             .apply(Op::Format {
                 node,
                 range: 1..3,
-                changes,
+                changes: changes.clone(),
             })
             .unwrap();
         let saved = Docx::open(file.save(&document).unwrap()).unwrap();
         for expected in [
-            r#"<w:r><w:rPr><w:rFonts w:ascii="A"/><w:b w:val="0"/><w:dstrike/><w:sz w:val="20"/><w:u w:val="double"/><w:lang/></w:rPr><w:t xml:space="preserve">a</w:t></w:r>"#,
-            r#"<w:r><w:rPr><w:rFonts w:ascii="A"/><w:b w:val="1"/><w:i w:val="1"/><w:color w:val="0000FF"/><w:sz w:val="30"/><w:lang/></w:rPr><w:t xml:space="preserve">b</w:t></w:r>"#,
-            r#"<w:r><w:rPr><w:b w:val="1"/><w:i w:val="1"/><w:color w:val="0000FF"/><w:sz w:val="30"/></w:rPr><w:t xml:space="preserve">c</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:ascii="A" w:cs="D"/><w:b w:val="0"/><w:dstrike/><w:sz w:val="20"/><w:u w:val="double"/><w:lang/></w:rPr><w:t xml:space="preserve">a</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:cs="D" w:ascii="B &amp; &quot;C&quot;" w:hAnsi="B &amp; &quot;C&quot;" w:eastAsia="맑은 고딕"/><w:b w:val="1"/><w:i w:val="1"/><w:color w:val="0000FF"/><w:sz w:val="30"/><w:lang/></w:rPr><w:t xml:space="preserve">b</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="B &amp; &quot;C&quot;" w:hAnsi="B &amp; &quot;C&quot;" w:eastAsia="맑은 고딕"/><w:b w:val="1"/><w:i w:val="1"/><w:color w:val="0000FF"/><w:sz w:val="30"/></w:rPr><w:t xml:space="preserve">c</w:t></w:r>"#,
         ] {
             assert!(saved.xml.contains(expected), "{}", saved.xml);
         }

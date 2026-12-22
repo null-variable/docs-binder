@@ -1,18 +1,20 @@
 //! Window content: the document, and the pending suggestions beside it.
 
 mod editing;
+pub(crate) mod fonts;
 mod run_text;
 
 use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
-use editing::{Editing, Motion, Offsets, all_on, size_of};
+use editing::{Editing, Motion, Offsets, all_on, formats_in, size_of};
 use engine::{ChangeStatus, CommitError, Origin, Store};
+use fonts::Fonts;
 use gpui::{
     AnyElement, AvailableSpace, Bounds, ClickEvent, Context, Div, FocusHandle, FontStyle,
     FontWeight, HighlightStyle, IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent,
     MouseUpEvent, Pixels, Point, PromptLevel, Render, Role, SharedString, Size, Stateful,
     StrikethroughStyle, StyledText, Toggled, UnderlineStyle, Window, canvas, combine_highlights,
-    div, list, point, prelude::*, px, rgb,
+    div, list, point, prelude::*, px, rgb, uniform_list,
 };
 use model::{
     Align, Block, CharFormat, Document, Inline, LineSpacing, NodeId, Op, Paragraph, RunFormat,
@@ -110,6 +112,11 @@ fn describe(document: &Document, op: &Op) -> Option<SharedString> {
                 switch(changes.strike, "struck through", "not struck through"),
                 changes.color.map(|c| format!("color #{c:06X}")),
                 changes.half_points.map(|v| format!("{} pt", v as f32 / 2.)),
+                changes.latin_font.as_ref().map(|f| format!("font {f}")),
+                changes
+                    .east_asian_font
+                    .as_ref()
+                    .map(|f| format!("Korean font {f}")),
             ];
             let part = part.get(range.clone())?.to_vec();
             (part, values.into_iter().flatten().collect::<Vec<_>>())
@@ -224,6 +231,8 @@ pub struct DocumentView {
     blocks: ListState,
     focus: FocusHandle,
     editing: Editing,
+    /// The list of fonts in the format bar is open.
+    choosing_font: bool,
 }
 
 impl DocumentView {
@@ -267,6 +276,7 @@ impl DocumentView {
             message: None,
             focus,
             editing: Editing::default(),
+            choosing_font: false,
         };
         this.refresh(cx);
         this
@@ -399,8 +409,9 @@ impl DocumentView {
     fn paragraph(&self, p: &Paragraph, cx: &Context<Self>) -> Div {
         let id = p.id;
         let composed = self.editing.composed(p);
-        let (mut sizes, formats) =
-            text_formats(&self.document.styles, composed.as_ref().unwrap_or(p));
+        let source = composed.as_ref().unwrap_or(p);
+        let (mut sizes, formats) = text_formats(&self.document.styles, source);
+        let mut fonts = formats_in(&self.document, source, 0..source.text().len());
         let diff = self
             .changes
             .iter()
@@ -438,6 +449,9 @@ impl DocumentView {
             for (at, _) in &mut sizes {
                 *at = offsets.shown(*at);
             }
+            for (range, _) in &mut fonts {
+                *range = offsets.shown(range.start)..offsets.shown(range.end);
+            }
             let shown = styled(
                 &[
                     (&d.before, Mark::None),
@@ -458,7 +472,9 @@ impl DocumentView {
         let layout = self.document.styles.layout(p);
         // A twip is 1/15 of a pixel.
         let pixels = |twips: Option<u32>| px(twips.unwrap_or(0) as f32 / 15.);
-        let text = RunText::new(text, highlights, sizes, layout);
+        let installed = cx.try_global::<Fonts>();
+        let families = installed.map_or(Vec::new(), |f| f.families(&text, &fonts));
+        let text = RunText::new(text, highlights, sizes, families, layout);
         div()
             .relative()
             .cursor_text()
@@ -592,7 +608,7 @@ impl DocumentView {
         let item = |id, name, label, on, changes: CharFormat| {
             choice(id, name, label, on).on_click(cx.listener(
                 move |this, _: &ClickEvent, window, cx| {
-                    this.set_format(changes, cx);
+                    this.set_format(changes.clone(), cx);
                     // Typing goes on in the document.
                     window.focus(&this.focus, cx);
                 },
@@ -655,18 +671,57 @@ impl DocumentView {
             let dot = div().size(px(12.)).rounded_full().bg(rgb(color));
             item(id, name, dot, on, changes)
         });
+        let installed = cx.try_global::<Fonts>().map_or(0, |f| f.0.len());
+        let label = div().px(px(6.)).truncate().child(self.font_label());
+        let font = tool("font", "Font", label)
+            .w(px(120.))
+            .justify_start()
+            .aria_expanded(self.choosing_font)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.choosing_font = !this.choosing_font;
+                cx.notify();
+            }));
+        let view = cx.entity();
+        let choices = uniform_list("fonts", installed, move |range, _, cx| {
+            let names = cx.global::<Fonts>().0[range].to_vec();
+            let item = |name: SharedString| {
+                let view = view.clone();
+                div()
+                    .id(name.clone())
+                    .debug_selector(|| format!("font-{name}"))
+                    .role(Role::Button)
+                    .aria_label(name.clone())
+                    .tab_index(0)
+                    .w_full()
+                    .h(px(24.))
+                    .px(px(8.))
+                    .truncate()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(ACCENT_SOFT)))
+                    .focus_visible(|s| s.bg(rgb(ACCENT_SOFT)))
+                    .child(name.clone())
+                    .on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.set_format(fonts::choice(&name, cx), cx);
+                            this.choosing_font = false;
+                            window.focus(&this.focus, cx);
+                        });
+                    })
+            };
+            names.into_iter().map(item).collect()
+        })
+        .w(px(240.))
+        .h(px(240.));
         let bar = div()
-            .occlude()
             .h(px(32.))
             .px(px(4.))
             .flex()
             .items_center()
             .gap(px(2.))
-            .rounded(px(10.))
-            .bg(rgb(SURFACE))
-            .border_1()
-            .border_color(rgb(LINE))
-            .shadow_md()
+            .when(installed > 0, |bar| {
+                bar.child(font)
+                    .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(rgb(LINE)))
+            })
             .child(resize(
                 "size-smaller",
                 "Smaller text",
@@ -709,13 +764,42 @@ impl DocumentView {
             .children(colors)
             .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(rgb(LINE)))
             .children(aligns);
+        let panel = || {
+            div()
+                .occlude()
+                .rounded(px(10.))
+                .bg(rgb(SURFACE))
+                .border_1()
+                .border_color(rgb(LINE))
+                .shadow_md()
+        };
+        let bar = div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(4.))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if this.choosing_font && event.keystroke.key == "escape" {
+                    this.choosing_font = false;
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }
+            }))
+            .child(panel().child(bar))
+            .when(self.choosing_font, |bar| bar.child(panel().child(choices)));
+        // The list with its border and the gap above it.
+        let list_height = if self.choosing_font { px(246.) } else { px(0.) };
         let view = cx.entity();
         // Placed once the text has its position in this frame, so it follows scrolling.
         let place = canvas(
             move |page, window, cx| {
                 let mut bar = bar.into_any_element();
                 let size = bar.layout_as_root(AvailableSpace::min_size(), window, cx);
-                let at = bar_origin(page, size, &view.read(cx).selection_on_screen());
+                // Opening the list must not move the bar away from the pointer.
+                let closed = gpui::size(size.width, size.height - list_height);
+                let mut at = bar_origin(page, closed, &view.read(cx).selection_on_screen());
+                let lowest = page.bottom() - px(4.) - size.height;
+                at.y = at.y.min(lowest).max(page.top() + px(4.));
                 bar.prepaint_at(at, window, cx);
                 bar
             },
@@ -791,6 +875,9 @@ impl Render for DocumentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_window_edited(self.modified);
         self.editing.painted.clear();
+        if self.bar_formats().is_none() {
+            self.choosing_font = false;
+        }
         let status = match &self.message {
             Some(message) => message.clone(),
             None if self.modified => "Not saved".into(),
@@ -1644,5 +1731,24 @@ mod tests {
         assert!(layouts().iter().all(|l| l.space_after == Some(240)));
         // The alignment set before is kept.
         assert_eq!(aligns(), [Align::Center, Align::Justify]);
+
+        let names = ["Arial", "Menlo"].map(SharedString::from).to_vec();
+        cx.update(|_, cx| cx.set_global(Fonts(names)));
+        cx.simulate_keystrokes("secondary-a");
+        let closed = cx.debug_bounds("font").unwrap();
+        click(cx, "font");
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("font").unwrap(), closed);
+        cx.simulate_keystrokes("escape");
+        assert!(cx.debug_bounds("font-Menlo").is_none());
+        click(cx, "font");
+        click(cx, "font-Menlo");
+        let label = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.font_label());
+        assert_eq!(label(cx), "Menlo");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("font-Menlo").is_none());
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(label(cx), "Font");
+        assert_eq!(texts(), ["xyz", "w"]);
     }
 }

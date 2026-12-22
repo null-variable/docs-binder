@@ -99,6 +99,7 @@ pub fn run(files: Vec<PathBuf>) {
 
     gpui_platform::application().run(move |cx: &mut App| {
         bind_keys(cx);
+        document_view::fonts::load(cx);
         cx.set_menus([
             Menu::new("docs-binder").items([MenuItem::action("Quit docs-binder", Quit)]),
             Menu::new("File").items([

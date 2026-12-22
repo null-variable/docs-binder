@@ -4,12 +4,15 @@
 
 use std::{collections::HashMap, ops::Range};
 
-use super::run_text::RunLayout;
+use super::{
+    fonts::{font_of, scripts},
+    run_text::RunLayout,
+};
 use engine::{CommitError, Origin, Store, Transaction};
 use gpui::{
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, IntoElement,
-    MouseDownEvent, MouseMoveEvent, Pixels, Point, UTF16Selection, Window, canvas, fill, point,
-    prelude::*, px, rgb, rgba,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, SharedString, UTF16Selection, Window, canvas,
+    fill, point, prelude::*, px, rgb, rgba,
 };
 use model::{
     Align, CharFormat, Document, EditError, Inline, LineSpacing, NodeId, OBJECT, Op, Paragraph,
@@ -199,7 +202,7 @@ impl Editing {
         composed.inlines = p
             .replaced(at..at + count(&text[range]), &composition.text)
             .ok()?;
-        if let Some(changes) = self.next_format {
+        if let Some(changes) = self.next_format.clone() {
             composed.inlines = composed.formatted(at..end, changes).ok()?;
         }
         Some(composed)
@@ -258,7 +261,7 @@ fn storable(text: &str) -> String {
 }
 
 /// The formats of the text in a byte range of the paragraph, and the part each one covers.
-fn formats_in(
+pub(super) fn formats_in(
     document: &Document,
     p: &Paragraph,
     range: Range<usize>,
@@ -670,7 +673,7 @@ impl DocumentView {
             range: first..first + count(&text[start..end]),
             text: new.clone(),
         }];
-        if let Some(changes) = self.editing.next_format.filter(|_| !new.is_empty()) {
+        if let Some(changes) = self.editing.next_format.clone().filter(|_| !new.is_empty()) {
             ops.push(Op::Format {
                 node,
                 range: first..count(&[&text[..start], &new].concat()),
@@ -822,7 +825,7 @@ impl DocumentView {
 
     /// Sets format values for the selection, or without one for the text typed next.
     pub(super) fn set_format(&mut self, changes: CharFormat, cx: &mut Context<Self>) {
-        self.change_format(|_| changes, cx);
+        self.change_format(|_| changes.clone(), cx);
     }
 
     /// Makes the text one step larger or smaller. Text of several sizes keeps its differences.
@@ -844,8 +847,8 @@ impl DocumentView {
             return;
         };
         if caret.is_empty() {
-            let next = self.editing.next_format.unwrap_or_default();
-            let changes = changes(self.format_at(caret).with(next));
+            let next = self.editing.next_format.clone().unwrap_or_default();
+            let changes = changes(self.format_at(caret).with(next.clone()));
             self.editing.next_format = Some(next.with(changes));
             cx.notify();
             return;
@@ -996,7 +999,7 @@ impl DocumentView {
     fn current_formats(&self) -> Vec<CharFormat> {
         match self.editing.caret {
             Some(caret) if caret.is_empty() => {
-                let next = self.editing.next_format.unwrap_or_default();
+                let next = self.editing.next_format.clone().unwrap_or_default();
                 vec![self.format_at(caret).with(next)]
             }
             _ => self
@@ -1004,6 +1007,40 @@ impl DocumentView {
                 .flat_map(|(p, range)| formats_in(&self.document, p, range))
                 .map(|(_, format)| format)
                 .collect(),
+        }
+    }
+
+    /// The font of the selected letters, or of the text typed next.
+    pub(super) fn font_label(&self) -> SharedString {
+        let mut names: Vec<Option<String>> = Vec::new();
+        let mut add = |format: &CharFormat, east_asian| {
+            let name = font_of(format, east_asian).map(String::from);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        };
+        if self.editing.caret.is_some_and(|c| c.is_empty()) {
+            for format in self.current_formats() {
+                add(&format, false);
+            }
+        } else {
+            for (p, selected) in self.selected_paragraphs() {
+                let text = p.text();
+                for (range, format) in formats_in(&self.document, p, selected) {
+                    let text = &text[range];
+                    for (part, east_asian) in scripts(text) {
+                        // Spaces between Korean words would count as Latin text.
+                        if text[part].contains(char::is_alphanumeric) {
+                            add(&format, east_asian);
+                        }
+                    }
+                }
+            }
+        }
+        match names.as_slice() {
+            [Some(name)] => name.clone().into(),
+            [] | [None] => "Font".into(),
+            _ => "–".into(),
         }
     }
 
@@ -1044,7 +1081,7 @@ impl DocumentView {
             let mut typed = p.clone();
             typed.inlines = p.replaced(at..at, "x").ok()?;
             let formats = formats_in(&self.document, &typed, caret.head..caret.head + 1);
-            formats.first().map(|(_, format)| *format)
+            formats.first().map(|(_, format)| format.clone())
         });
         typed.unwrap_or_default()
     }
@@ -1155,13 +1192,14 @@ impl DocumentView {
                 }
             },
             move |_, _, window, _| {
-                if focus.is_focused(window) {
-                    if composed.is_none() && !selected.is_empty() {
-                        let range = offsets.shown(selected.start)..offsets.shown(selected.end);
-                        for bounds in layout.selection(range) {
-                            window.paint_quad(fill(bounds, rgba(SELECTION)));
-                        }
+                // Also without focus: the format bar acts on the selection while it has the focus.
+                if composed.is_none() && !selected.is_empty() {
+                    let range = offsets.shown(selected.start)..offsets.shown(selected.end);
+                    for bounds in layout.selection(range) {
+                        window.paint_quad(fill(bounds, rgba(SELECTION)));
                     }
+                }
+                if focus.is_focused(window) {
                     let head = caret.map(|caret| match composed {
                         Some(end) => selected.start + end,
                         None => offsets.shown(caret.head),
