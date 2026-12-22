@@ -40,6 +40,10 @@ impl Caret {
         self.anchor_node != self.node
     }
 
+    fn is_empty(&self) -> bool {
+        !self.spans_paragraphs() && self.anchor == self.head
+    }
+
     /// The selection when it is inside one paragraph.
     fn range(&self) -> Range<usize> {
         self.anchor.min(self.head)..self.anchor.max(self.head)
@@ -261,6 +265,14 @@ fn formats_in(document: &Document, p: &Paragraph, range: Range<usize>) -> Vec<Ch
         }
     }
     formats
+}
+
+/// Whether all of the formats have a switch turned on.
+pub(super) fn all_on(
+    formats: &[CharFormat],
+    field: fn(&mut CharFormat) -> &mut Option<bool>,
+) -> bool {
+    formats.iter().all(|f| *field(&mut f.clone()) == Some(true))
 }
 
 /// Where the changed text ends in `new`, or `None` when no text changed.
@@ -741,44 +753,70 @@ impl DocumentView {
         let Some(caret) = self.editing.caret else {
             return;
         };
-        let is_on = |mut format: CharFormat| *field(&mut format) == Some(true);
-        if !caret.spans_paragraphs() && caret.anchor == caret.head {
-            let mut next = self.editing.next_format.unwrap_or_default();
-            let current = self.format_at(caret).with(next);
-            *field(&mut next) = Some(!is_on(current));
-            self.editing.next_format = Some(next);
+        let formats = self.current_formats();
+        if formats.is_empty() {
             return;
         }
-        let mut formats = Vec::new();
-        let mut ranges = Vec::new();
-        for (node, range) in &self.editing.selected {
-            let Some(p) = self.document.paragraph(*node) else {
-                continue;
-            };
-            let found = formats_in(&self.document, p, range.clone());
-            if !found.is_empty() {
-                let text = p.text();
-                let at = count(&text[..range.start]);
-                ranges.push((*node, at..at + count(&text[range.clone()])));
-                formats.extend(found);
-            }
-        }
-        if ranges.is_empty() {
+        let on = Some(!all_on(&formats, field));
+        if caret.is_empty() {
+            *field(self.editing.next_format.get_or_insert_default()) = on;
+            cx.notify();
             return;
         }
         let mut changes = CharFormat::default();
-        *field(&mut changes) = Some(!formats.into_iter().all(is_on));
+        *field(&mut changes) = on;
+        let ranges = self.selected_paragraphs().filter_map(|(p, range)| {
+            if formats_in(&self.document, p, range.clone()).is_empty() {
+                return None;
+            }
+            let text = p.text();
+            let at = count(&text[..range.start]);
+            Some((p.id, at..at + count(&text[range])))
+        });
         let format = |(node, range)| Op::Format {
             node,
             range,
             changes,
         };
         let tx = Transaction {
-            ops: ranges.into_iter().map(format).collect(),
+            ops: ranges.map(format).collect(),
             origin: Origin::User,
             base_version: self.document.version,
         };
         self.edit(cx, |store| store.commit(tx));
+    }
+
+    fn selected_paragraphs(&self) -> impl Iterator<Item = (&Paragraph, Range<usize>)> {
+        let selected = &self.editing.selected;
+        let first = selected.first().map(|(node, _)| *node);
+        let all = self.document.paragraphs().into_iter();
+        all.skip_while(move |p| Some(p.id) != first)
+            .zip(selected)
+            .map(|(p, (_, range))| (p, range.clone()))
+    }
+
+    /// The formats of the selected text, or of the text typed next.
+    fn current_formats(&self) -> Vec<CharFormat> {
+        match self.editing.caret {
+            Some(caret) if caret.is_empty() => {
+                let next = self.editing.next_format.unwrap_or_default();
+                vec![self.format_at(caret).with(next)]
+            }
+            _ => self
+                .selected_paragraphs()
+                .flat_map(|(p, range)| formats_in(&self.document, p, range))
+                .collect(),
+        }
+    }
+
+    /// What the format bar shows. It is there for selected text and for a format chosen at the
+    /// caret, and stays out of the way while the mouse is selecting.
+    pub(super) fn bar_formats(&self) -> Option<Vec<CharFormat>> {
+        let is_empty = self.editing.caret?.is_empty();
+        if self.editing.selecting || is_empty && self.editing.next_format.is_none() {
+            return None;
+        }
+        Some(self.current_formats()).filter(|f| !f.is_empty())
     }
 
     /// The format that text typed at the caret takes over.
