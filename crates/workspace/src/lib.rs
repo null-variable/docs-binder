@@ -1,6 +1,8 @@
 //! The desktop app: one window per document, with AI suggestions to review beside it.
 
 mod document_view;
+#[cfg(unix)]
+mod instance;
 
 use std::{
     path::PathBuf,
@@ -67,7 +69,16 @@ fn lock(session: &SharedSession) -> MutexGuard<'_, Session> {
 }
 
 /// Runs the app until the last window closes. Without files it asks for one.
+/// When the app already runs, passes the files to it and returns.
 pub fn run(files: Vec<PathBuf>) {
+    let (requested, mut requests) = mpsc::unbounded::<Vec<PathBuf>>();
+    // shortcut: every launch on Windows is its own app, add a named pipe when the app is built there
+    #[cfg(unix)]
+    if hand_over(&files, requested) {
+        return;
+    }
+    #[cfg(not(unix))]
+    drop(requested);
     let session: SharedSession = Arc::new(Mutex::new(Session::new(Origin::User, true)));
     let (changed, mut changes) = mpsc::unbounded::<()>();
     #[cfg(unix)]
@@ -118,6 +129,19 @@ pub fn run(files: Vec<PathBuf>) {
         cx.spawn(async move |cx| {
             while changes.next().await.is_some() {
                 cx.update(refresh_all);
+            }
+        })
+        .detach();
+
+        cx.spawn({
+            let session = session.clone();
+            async move |cx| {
+                while let Some(files) = requests.next().await {
+                    cx.update(|cx| cx.activate(true));
+                    if !files.is_empty() {
+                        open_all(files, session.clone(), cx).await;
+                    }
+                }
             }
         })
         .detach();
@@ -201,11 +225,34 @@ fn bind_keys(cx: &mut App) {
     cx.bind_keys(bindings);
 }
 
+/// Whether a running app took the files. Otherwise this app takes those of later launches.
+#[cfg(unix)]
+fn hand_over(files: &[PathBuf], requested: mpsc::UnboundedSender<Vec<PathBuf>>) -> bool {
+    let bound = instance::path().and_then(|path| match mcp_server::socket::bind(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            instance::send(&path, files).map(|()| None)
+        }
+        bound => bound.map(Some),
+    });
+    match bound {
+        Ok(None) => return true,
+        Ok(Some(listener)) => {
+            std::thread::spawn(move || {
+                let open = |files| requested.unbounded_send(files).is_ok();
+                if let Err(e) = instance::serve(&listener, open) {
+                    eprintln!("Files opened later get their own app: {e}");
+                }
+            });
+        }
+        Err(e) => eprintln!("Cannot share windows with other launches: {e}"),
+    }
+    false
+}
+
 #[cfg(unix)]
 fn serve_clients(session: SharedSession, changed: mpsc::UnboundedSender<()>) {
     use mcp_server::socket;
 
-    // shortcut: a second app instance runs without AI access, hand its files to the first one when files open from the OS
     match socket::path().and_then(|path| socket::bind(&path)) {
         Ok(listener) => {
             std::thread::spawn(move || {
