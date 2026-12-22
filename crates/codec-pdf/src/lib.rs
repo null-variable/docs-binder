@@ -163,7 +163,15 @@ impl Pdf {
                 // Line breaks added by pdfium have no place.
                 Err(_) => Area::default(),
             };
-            characters.push(Character { value, area });
+            let origin = match c.origin() {
+                Ok((x, y)) => place(x, y)?,
+                Err(_) => (area.left, area.bottom),
+            };
+            characters.push(Character {
+                value,
+                area,
+                origin,
+            });
         }
         Ok(Text { characters })
     }
