@@ -750,21 +750,23 @@ impl DocumentView {
         cx: &mut Context<Self>,
     ) {
         self.finish_composition(cx);
+        let mut changes = CharFormat::default();
+        *field(&mut changes) = Some(!all_on(&self.current_formats(), field));
+        self.set_format(changes, cx);
+    }
+
+    /// Sets format values for the selection, or without one for the text typed next.
+    pub(super) fn set_format(&mut self, changes: CharFormat, cx: &mut Context<Self>) {
+        self.finish_composition(cx);
         let Some(caret) = self.editing.caret else {
             return;
         };
-        let formats = self.current_formats();
-        if formats.is_empty() {
-            return;
-        }
-        let on = Some(!all_on(&formats, field));
         if caret.is_empty() {
-            *field(self.editing.next_format.get_or_insert_default()) = on;
+            let next = self.editing.next_format.unwrap_or_default();
+            self.editing.next_format = Some(next.with(changes));
             cx.notify();
             return;
         }
-        let mut changes = CharFormat::default();
-        *field(&mut changes) = on;
         let ranges = self.selected_paragraphs().filter_map(|(p, range)| {
             if formats_in(&self.document, p, range.clone()).is_empty() {
                 return None;
@@ -778,8 +780,12 @@ impl DocumentView {
             range,
             changes,
         };
+        let ops: Vec<Op> = ranges.map(format).collect();
+        if ops.is_empty() {
+            return;
+        }
         let tx = Transaction {
-            ops: ranges.map(format).collect(),
+            ops,
             origin: Origin::User,
             base_version: self.document.version,
         };

@@ -20,7 +20,7 @@ use crate::{
     Backspace, Bold, CopyText, Cut, Delete, Down, FocusNext, FocusPrevious, InsertTab, Italic,
     Left, LineBreak, LineEnd, LineStart, NewParagraph, Paste, Redo, Right, SaveCopy, SelectAll,
     SelectDown, SelectLeft, SelectLineEnd, SelectLineStart, SelectRight, SelectUp, SharedSession,
-    Underline, Undo, Up, lock,
+    Strikethrough, Underline, Undo, Up, lock,
 };
 
 const SURFACE: u32 = 0xffffff;
@@ -30,6 +30,13 @@ const TEXT: u32 = 0x1c1b19;
 const MUTED: u32 = 0x6f6c66;
 const ACCENT: u32 = 0x2563eb;
 const ACCENT_SOFT: u32 = 0xe5edff;
+/// Text colors on offer, dark enough to read on white paper.
+const COLORS: [(&str, &str, u32); 4] = [
+    ("color-black", "Black text", 0x000000),
+    ("color-red", "Red text", 0xc00000),
+    ("color-blue", "Blue text", 0x1f4e9e),
+    ("color-green", "Green text", 0x2e7d32),
+];
 const AI: u32 = 0x7c3aed;
 const AI_SOFT: u32 = 0xf4efff;
 const RED: u32 = 0xc2261d;
@@ -416,6 +423,9 @@ impl DocumentView {
         .on_action(cx.listener(|this, _: &LineBreak, _, cx| this.insert("\n", cx)))
         .on_action(cx.listener(|this, _: &NewParagraph, _, cx| this.new_paragraph(cx)))
         .on_action(cx.listener(|this, _: &Bold, _, cx| this.toggle_format(|f| &mut f.bold, cx)))
+        .on_action(
+            cx.listener(|this, _: &Strikethrough, _, cx| this.toggle_format(|f| &mut f.strike, cx)),
+        )
         .on_action(cx.listener(|this, _: &Italic, _, cx| this.toggle_format(|f| &mut f.italic, cx)))
         .on_action(
             cx.listener(|this, _: &Underline, _, cx| this.toggle_format(|f| &mut f.underline, cx)),
@@ -425,9 +435,7 @@ impl DocumentView {
     // shortcut: covers a line at the top of a scrolled page, place it next to the selection when that gets in the way
     fn format_bar(&self, cx: &Context<Self>) -> Option<Div> {
         let formats = self.bar_formats()?;
-        type Field = fn(&mut CharFormat) -> &mut Option<bool>;
-        let item = |id: &'static str, name: &'static str, label: Div, field: Field| {
-            let on = all_on(&formats, field);
+        let item = |id: &'static str, name: &'static str, label: Div, on, changes: CharFormat| {
             div()
                 .id(id)
                 .debug_selector(|| id.into())
@@ -449,11 +457,27 @@ impl DocumentView {
                 .cursor_pointer()
                 .child(label)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.toggle_format(field, cx);
+                    this.set_format(changes, cx);
                     // Typing goes on in the document.
                     window.focus(&this.focus, cx);
                 }))
         };
+        type Field = fn(&mut CharFormat) -> &mut Option<bool>;
+        let switch = |id, name, label, field: Field| {
+            let on = all_on(&formats, field);
+            let mut changes = CharFormat::default();
+            *field(&mut changes) = Some(!on);
+            item(id, name, label, on, changes)
+        };
+        let colors = COLORS.map(|(id, name, color)| {
+            let on = formats.iter().all(|f| f.color.unwrap_or(0) == color);
+            let changes = CharFormat {
+                color: Some(color),
+                ..CharFormat::default()
+            };
+            let dot = div().size(px(12.)).rounded_full().bg(rgb(color));
+            item(id, name, dot, on, changes)
+        });
         let bar = div()
             .occlude()
             .h(px(32.))
@@ -466,24 +490,32 @@ impl DocumentView {
             .border_1()
             .border_color(rgb(LINE))
             .shadow_md()
-            .child(item(
+            .child(switch(
                 "format-bold",
                 "Bold",
                 div().font_weight(FontWeight::BOLD).child("B"),
                 |f| &mut f.bold,
             ))
-            .child(item(
+            .child(switch(
                 "format-italic",
                 "Italic",
                 div().italic().child("I"),
                 |f| &mut f.italic,
             ))
-            .child(item(
+            .child(switch(
                 "format-underline",
                 "Underline",
                 div().underline().child("U"),
                 |f| &mut f.underline,
-            ));
+            ))
+            .child(switch(
+                "format-strike",
+                "Strikethrough",
+                div().line_through().child("S"),
+                |f| &mut f.strike,
+            ))
+            .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(rgb(LINE)))
+            .children(colors);
         // It fits in the empty space above the first line.
         let place = div().absolute().top(px(4.)).left_0().right_0();
         Some(place.flex().justify_center().child(bar))
@@ -1109,5 +1141,23 @@ mod tests {
         cx.simulate_keystrokes("y");
         assert_eq!((texts(), bold()), (vec!["xy".into()], "y".into()));
         assert!(cx.debug_bounds("format-bold").is_none());
+
+        // A color leaves the other formats alone, and each change is one undo step.
+        let shown = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let formats = view.bar_formats().unwrap();
+                let struck = all_on(&formats, |f| &mut f.strike);
+                let colors: Vec<_> = formats.iter().map(|f| f.color).collect();
+                (struck, colors)
+            })
+        };
+        cx.simulate_keystrokes("secondary-a secondary-shift-x");
+        click(cx, "color-red");
+        assert_eq!(shown(cx), (true, vec![Some(0xc00000); 2]));
+        assert_eq!(bold(), "y");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(shown(cx), (true, vec![None; 2]));
+        click(cx, "format-strike");
+        assert_eq!(shown(cx), (false, vec![None; 2]));
     }
 }

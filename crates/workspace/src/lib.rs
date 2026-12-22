@@ -53,6 +53,7 @@ actions!(
         Bold,
         Italic,
         Underline,
+        Strikethrough,
     ]
 );
 
@@ -92,6 +93,7 @@ pub fn run(files: Vec<PathBuf>) {
                 MenuItem::action("Bold", Bold),
                 MenuItem::action("Italic", Italic),
                 MenuItem::action("Underline", Underline),
+                MenuItem::action("Strikethrough", Strikethrough),
             ]),
         ]);
         cx.on_action({
@@ -164,6 +166,7 @@ fn bind_keys(cx: &mut App) {
         ("secondary-b", Box::new(Bold)),
         ("secondary-i", Box::new(Italic)),
         ("secondary-u", Box::new(Underline)),
+        ("secondary-shift-x", Box::new(Strikethrough)),
     ];
     if cfg!(target_os = "macos") {
         document.extend::<[(&str, Box<dyn Action>); 4]>([
