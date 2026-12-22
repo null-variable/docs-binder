@@ -1,0 +1,182 @@
+"""Writes synthetic DOCX files, each about one thing that layout has to get right:
+`corpus.py <folder> <Korean font>`. Turn them into reference PDFs with `soffice --convert-to pdf`."""
+
+import pathlib
+import sys
+import zipfile
+
+folder, korean_font = pathlib.Path(sys.argv[1]), sys.argv[2]
+
+W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+R = "http://schemas.openxmlformats.org/package/2006/relationships"
+OFFICE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+WORD = "application/vnd.openxmlformats-officedocument.wordprocessingml"
+
+LATIN = (
+    "The committee reviewed the annual report and agreed that the figures for the third quarter "
+    "were better than expected, although several departments still have to send their details. "
+)
+KOREAN = (
+    "위원회는 연간 보고서를 검토하고 3분기 실적이 예상보다 좋았다는 데 동의하였으나, "
+    "일부 부서는 아직 세부 자료를 제출하지 않았으므로 다음 회의에서 다시 논의하기로 하였다. "
+)
+MIXED = "2026년 매출은 1,234억 원(전년 대비 +12.5%)이며 Cloud 사업부의 ARR은 USD 45M입니다. "
+
+A4 = '<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>'
+WIDE = '<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1000" w:right="1200" w:bottom="1000" w:left="1200"/>'
+LETTER = '<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>'
+NARROW = '<w:pgSz w:w="8391" w:h="11906"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>'
+
+
+def r(text, props=""):
+    return f'<w:r><w:rPr>{props}</w:rPr><w:t xml:space="preserve">{text}</w:t></w:r>'
+
+
+def p(content, props=""):
+    runs = content if content.startswith("<") or not content else r(content)
+    return f"<w:p><w:pPr>{props}</w:pPr>{runs}</w:p>"
+
+
+def font(name):
+    return f'<w:rFonts w:ascii="{name}" w:hAnsi="{name}" w:cs="{name}"/>'
+
+
+def size(points):
+    return f'<w:sz w:val="{round(points * 2)}"/>'
+
+
+def cell(content, width, props=""):
+    blocks = content if content.startswith("<w:p>") else p(content)
+    return f'<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/>{props}</w:tcPr>{blocks}</w:tc>'
+
+
+def row(cells, props=""):
+    return f"<w:tr><w:trPr>{props}</w:trPr>{''.join(cells)}</w:tr>"
+
+
+def table(widths, rows):
+    sides = ("top", "left", "bottom", "right", "insideH", "insideV")
+    borders = "".join(f'<w:{s} w:val="single" w:sz="4" w:space="0" w:color="000000"/>' for s in sides)
+    grid = "".join(f'<w:gridCol w:w="{w}"/>' for w in widths)
+    return (
+        f'<w:tbl><w:tblPr><w:tblW w:w="{sum(widths)}" w:type="dxa"/><w:tblBorders>{borders}</w:tblBorders>'
+        f'<w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>{grid}</w:tblGrid>{"".join(rows)}</w:tbl>'
+    )
+
+
+def simple_table(widths, texts):
+    return table(widths, [row([cell(t, w) for t, w in zip(line, widths)]) for line in texts])
+
+
+def section(page, props=""):
+    return f"<w:sectPr>{props}{page}</w:sectPr>"
+
+
+PAGE_BREAK = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
+HEADER = "<w:tblHeader/>"
+WHOLE = "<w:cantSplit/>"
+
+STYLES = f"""<w:styles xmlns:w="{W}"><w:docDefaults><w:rPrDefault><w:rPr>
+<w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial" w:eastAsia="{korean_font}"/><w:sz w:val="22"/>
+</w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="259" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>
+<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
+<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/>
+<w:pPr><w:spacing w:before="360" w:after="80"/></w:pPr><w:rPr><w:b/><w:sz w:val="40"/></w:rPr></w:style>
+<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Heading1"/>
+<w:pPr><w:spacing w:before="160"/></w:pPr><w:rPr><w:color w:val="0F4761"/><w:sz w:val="32"/></w:rPr></w:style>
+<w:style w:type="paragraph" w:styleId="Quote"><w:name w:val="Quote"/><w:basedOn w:val="Normal"/>
+<w:pPr><w:ind w:left="720" w:right="720"/><w:jc w:val="center"/></w:pPr><w:rPr><w:i/></w:rPr></w:style>
+</w:styles>"""
+
+
+def spacing(line, rule):
+    return f'<w:spacing w:line="{line}" w:lineRule="{rule}"/>'
+
+
+def jc(value):
+    return f'<w:jc w:val="{value}"/>'
+
+
+def paragraphs(text, count, props=""):
+    return "".join(p(f"{i + 1}. {text * (1 + i % 3)}", props) for i in range(count))
+
+
+FILES = {
+    "latin": paragraphs(LATIN, 6),
+    "latin-long": paragraphs(LATIN, 60),
+    "korean": paragraphs(KOREAN, 6),
+    "korean-long": paragraphs(KOREAN, 60),
+    "mixed": paragraphs(MIXED, 12),
+    "serif": p(r(LATIN * 3, font("Times New Roman"))) * 4,
+    "mono": p(r(LATIN * 2, font("Courier New"))) * 4,
+    "fonts-in-a-line": p(r("Arial, ", font("Arial")) + r("Times, ", font("Times New Roman")) + r("Courier, ", font("Courier New")) + r("한글")) * 8,
+    "align-left": paragraphs(LATIN, 5, jc("left")),
+    "align-center": paragraphs(LATIN, 5, jc("center")),
+    "align-right": paragraphs(KOREAN, 5, jc("right")),
+    "justify-latin": paragraphs(LATIN, 6, jc("both")),
+    "justify-korean": paragraphs(KOREAN, 6, jc("both")),
+    "sizes": "".join(p(r(f"{s} pt 가나다 text", size(s))) for s in (8, 9, 10, 10.5, 11, 12, 14, 18, 24, 36, 48)),
+    "sizes-in-a-line": p(r("small ", size(8)) + r("large ", size(28)) + r("보통 크기") + r(LATIN)) * 5,
+    "styles-of-text": p(r("bold ", "<w:b/>") + r("italic ", "<w:i/>") + r("both ", "<w:b/><w:i/>") + r("underline ", '<w:u w:val="single"/>') + r("strike ", "<w:strike/>") + r("red", '<w:color w:val="C00000"/>')) * 6,
+    "bold-korean": p(r(KOREAN, "<w:b/>")) * 4,
+    "headings": "".join(p(f"Heading {i}", '<w:pStyle w:val="Heading1"/>') + p(LATIN * 2) + p(f"제목 {i}", '<w:pStyle w:val="Heading2"/>') + p(KOREAN * 2) for i in range(1, 6)),
+    "quote": p(LATIN) + p(LATIN, '<w:pStyle w:val="Quote"/>') + p(KOREAN, '<w:pStyle w:val="Quote"/>'),
+    "line-spacing": "".join(p(LATIN * 2, spacing(line, "auto")) for line in (240, 276, 360, 480)),
+    "line-spacing-korean": "".join(p(KOREAN * 2, spacing(line, "auto")) for line in (240, 276, 360, 480)),
+    "line-exact": p(LATIN * 2, spacing(300, "exact")) + p(KOREAN * 2, spacing(400, "exact")),
+    "line-at-least": p(LATIN * 2, spacing(200, "atLeast")) + p(KOREAN * 2, spacing(500, "atLeast")),
+    "space-around": "".join(p(LATIN, f'<w:spacing w:before="{b}" w:after="{a}"/>') for b, a in ((0, 0), (240, 0), (0, 240), (240, 240), (600, 120))),
+    "indents": p(LATIN * 2, '<w:ind w:left="720"/>') + p(LATIN * 2, '<w:ind w:left="720" w:right="1440"/>') + p(KOREAN * 2, '<w:ind w:firstLine="480"/>') + p(LATIN * 2, '<w:ind w:left="720" w:hanging="720"/>'),
+    "tabs": p("<w:r><w:t>a</w:t><w:tab/><w:t>b</w:t><w:tab/><w:t>가나</w:t><w:tab/><w:t>end</w:t></w:r>") * 6,
+    "line-breaks": p("<w:r><w:t>first</w:t><w:br/><w:t>둘째 줄</w:t><w:br/><w:br/><w:t>fourth</w:t></w:r>") * 4,
+    "empty-paragraphs": (p(LATIN) + p("") * 3) * 4,
+    "long-words": p("Supercalifragilisticexpialidocious" * 6) + p("https://example.com/" + "path/" * 40) + p("가" * 200),
+    "punctuation": p("“따옴표” (괄호), 「낫표」 그리고… 말줄임표! 물음표? 쉼표, 마침표. " * 10) + p("‘One’ — “two” – three; (four) [five]: six/seven. " * 8),
+    "page-breaks": p(LATIN) + PAGE_BREAK + p(KOREAN) + PAGE_BREAK + p(MIXED),
+    "letter": (paragraphs(LATIN, 20), LETTER),
+    "landscape": (paragraphs(KOREAN, 20), WIDE),
+    "narrow-page": (paragraphs(MIXED, 20), NARROW),
+    "sections": p(LATIN * 2) + p("", section(A4)) + p(KOREAN * 2) + p("", section(WIDE)) + p(MIXED * 2),
+    "continuous-section": p(LATIN * 2) + p("", section(A4)) + p(KOREAN * 2, section(A4, '<w:type w:val="continuous"/>')) + p(MIXED * 2),
+    "table": p("Before") + simple_table((3000, 3000, 3000), [("Name", "부서", "Amount"), ("Kim", "영업부", "1,200"), ("Lee", "개발부", "3,400")]) + p("After"),
+    "table-wrapped": simple_table((2000, 4500, 2500), [(LATIN, KOREAN, MIXED)] * 4) + p("After"),
+    "table-long": table((1500, 7500), [row([cell("No.", 1500), cell("내용", 7500)], HEADER)] + [row([cell(str(i), 1500), cell(MIXED, 7500)]) for i in range(1, 60)]) + p("After"),
+    "table-whole-rows": table((4500, 4500), [row([cell(LATIN * 3, 4500), cell(KOREAN * 2, 4500)], WHOLE)] * 8) + p("After"),
+    "table-merged": table(
+        (3000, 3000, 3000),
+        [
+            row([cell("두 칸 병합", 6000, '<w:gridSpan w:val="2"/>'), cell("c", 3000)]),
+            row([cell("down", 3000, '<w:vMerge w:val="restart"/>'), cell("b", 3000), cell("c", 3000)]),
+            row([cell("", 3000, "<w:vMerge/>"), cell("b", 3000), cell("c", 3000)]),
+        ],
+    )
+    + p("After"),
+    "table-aligned": table((4500, 4500), [row([cell(p("center", jc("center")), 4500), cell(p("오른쪽", jc("right")), 4500)])] * 5) + p("After"),
+    "official-letter": p(r("협조 요청", "<w:b/>" + size(20)), jc("center")) + p("수신: 각 부서장") + p("제목: 2026년 예산 자료 제출 협조 요청") + paragraphs(KOREAN, 3, jc("both")) + simple_table((2000, 7000), [("제출 기한", "2026. 12. 31."), ("제출 방법", "전자 문서")]) + p("끝.", jc("right")),
+    "report": "".join(p(f"{i}. 추진 현황", '<w:pStyle w:val="Heading1"/>') + paragraphs(KOREAN + MIXED, 4, jc("both")) + simple_table((3000, 6000), [("항목", "내용"), ("일정", MIXED)]) + p("") for i in range(1, 6)),
+}
+
+TYPES = f"""<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Override PartName="/word/document.xml" ContentType="{WORD}.document.main+xml"/>
+<Override PartName="/word/styles.xml" ContentType="{WORD}.styles+xml"/></Types>"""
+
+
+def relation(kind, target):
+    return f'<Relationships xmlns="{R}"><Relationship Id="rId1" Type="{OFFICE}/{kind}" Target="{target}"/></Relationships>'
+
+
+folder.mkdir(parents=True, exist_ok=True)
+for name, content in FILES.items():
+    body, page = content if isinstance(content, tuple) else (content, A4)
+    # LibreOffice takes a space after Korean text from the Korean font, but by the DOCX standard it
+    # belongs to the Latin one. With one font for both, that does not hide other differences.
+    has_korean = any("\uac00" <= c <= "\ud7a3" for c in body)
+    styles = STYLES.replace('"Arial"', f'"{korean_font}"') if has_korean else STYLES
+    with zipfile.ZipFile(folder / f"{name}.docx", "w", zipfile.ZIP_DEFLATED) as file:
+        file.writestr("[Content_Types].xml", TYPES)
+        file.writestr("_rels/.rels", relation("officeDocument", "word/document.xml"))
+        file.writestr("word/_rels/document.xml.rels", relation("styles", "styles.xml"))
+        file.writestr("word/styles.xml", styles)
+        file.writestr("word/document.xml", f'<w:document xmlns:w="{W}"><w:body>{body}{section(page)}</w:body></w:document>')
+print(len(FILES), "files")
