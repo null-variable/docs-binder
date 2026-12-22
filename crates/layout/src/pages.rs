@@ -314,10 +314,14 @@ fn fitting(pieces: &[Piece], room: i32, force: bool) -> (usize, i32) {
         let end = height
             .saturating_add(piece.before)
             .saturating_add(piece.height);
-        if end > room && !(force && i == 0) {
+        let below = end.saturating_add(piece.after);
+        // The last piece goes on if the space below it does not fit, but a single one may stay.
+        let is_last = i > 0 && i + 1 == pieces.len();
+        let needed = if is_last { below } else { end };
+        if needed > room && !(force && i == 0) {
             return (i, height);
         }
-        height = end.saturating_add(piece.after);
+        height = below.min(room.max(end));
     }
     (pieces.len(), height)
 }
@@ -502,8 +506,11 @@ impl Flow {
             loop {
                 let room = self.bottom() - self.y;
                 let fits = |c: &CellBox| fitting(&c.pieces, room, false).0;
-                let is_whole = cells.iter().all(|c| fits(c) == c.pieces.len());
-                let is_stuck = cells.iter().any(|c| !c.pieces.is_empty() && fits(c) == 0);
+                let is_whole = |c: &CellBox| fitting(&c.pieces, i32::MAX, false).1 <= room;
+                let is_whole = cells.iter().all(is_whole);
+                // Nothing may stay, or nothing would go on.
+                let is_stuck = cells.iter().any(|c| !c.pieces.is_empty() && fits(c) == 0)
+                    || cells.iter().all(|c| fits(c) == c.pieces.len());
                 if !is_whole && (row.keep_whole || is_stuck) && !self.at_top() {
                     self.next_table_page(header, header_height);
                     continue;
@@ -729,6 +736,35 @@ mod tests {
         let all = |keep_whole| nodes(&lines(vec![table(keep_whole)], Styles::default()));
         assert_eq!(all(false), [vec![1, 2, 3, 3, 4], vec![1, 3]]);
         assert_eq!(all(true), [vec![1, 2], vec![1, 3, 3, 3, 4]]);
+
+        // Space below that does not fit moves the last line of a cell, but not its only one.
+        let spaced = |texts: &[(u64, &str)]| {
+            let mut row = row(texts);
+            for cell in &mut row.cells {
+                for block in &mut cell.blocks {
+                    if let Block::Paragraph(p) = Arc::make_mut(block) {
+                        p.format.space_after = Some(100);
+                    }
+                }
+            }
+            row
+        };
+        let split = |rows| {
+            let table = Table {
+                id: NodeId(9),
+                columns: vec![1000, 0],
+                rows,
+            };
+            nodes(&lines(vec![Block::Table(table)], Styles::default()))
+        };
+        assert_eq!(
+            split(vec![row(&[(1, "a\na")]), spaced(&[(2, "b"), (3, "c\nc")])]),
+            [vec![1, 1, 2, 3], vec![3]]
+        );
+        assert_eq!(
+            split(vec![row(&[(1, "a\na\na")]), spaced(&[(2, "b")])]),
+            [vec![1, 1, 1], vec![2]]
+        );
 
         let Block::Table(mut table) = table(false) else {
             unreachable!();
