@@ -111,6 +111,10 @@ impl Styles {
         base.copied()
             .unwrap_or(self.default_layout)
             .with(own.copied().unwrap_or_default())
+            .with(ParagraphFormat {
+                align: p.align,
+                ..ParagraphFormat::default()
+            })
     }
 
     /// The format of text in a paragraph with this style.
@@ -141,6 +145,8 @@ pub struct Paragraph {
     pub parent: usize,
     /// A section break follows and is stored in this paragraph.
     pub ends_section: bool,
+    /// Set since the file was opened. `None` leaves what the file says.
+    pub align: Option<Align>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,6 +210,8 @@ pub enum Op {
     },
     /// Restores exact paragraph content. This is the inverse of every text and format edit.
     SetInlines { node: NodeId, inlines: Vec<Inline> },
+    /// Aligns a paragraph, or with `None` as the file says. Its inverse is the same op.
+    SetAlign { node: NodeId, align: Option<Align> },
     /// Moves the text from grapheme cluster `at` on into a new paragraph after this one.
     SplitParagraph {
         node: NodeId,
@@ -225,7 +233,8 @@ impl Op {
         match self {
             Op::ReplaceText { node, .. }
             | Op::Format { node, .. }
-            | Op::SetInlines { node, .. } => vec![*node],
+            | Op::SetInlines { node, .. }
+            | Op::SetAlign { node, .. } => vec![*node],
             Op::SplitParagraph { node, new_node, .. } => vec![*node, *new_node],
             Op::MergeParagraphs { node, next } => vec![*node, *next],
             Op::ReplaceParagraphs { nodes, paragraphs } => {
@@ -300,6 +309,12 @@ impl Document {
                 self.set_inlines(node, inlines)
             }
             Op::SetInlines { node, inlines } => self.set_inlines(node, inlines),
+            Op::SetAlign { node, align } => {
+                let paragraph = paragraph_mut(&mut self.blocks, node)
+                    .ok_or(EditError::NoSuchParagraph(node))?;
+                let align = std::mem::replace(&mut paragraph.align, align);
+                Ok(Op::SetAlign { node, align })
+            }
             Op::SplitParagraph { node, at, new_node } => {
                 let halves = get(node)?.split(at, new_node)?;
                 self.replace_paragraphs(&[node], halves.into())
@@ -675,6 +690,7 @@ mod tests {
             source: 0..0,
             parent: 0,
             ends_section: false,
+            align: None,
         };
         Document {
             version: 0,

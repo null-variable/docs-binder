@@ -11,7 +11,7 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, Pixels, Point, UTF16Selection, Window, canvas, fill, point,
     prelude::*, px, rgb, rgba,
 };
-use model::{CharFormat, Document, EditError, Inline, NodeId, OBJECT, Op, Paragraph};
+use model::{Align, CharFormat, Document, EditError, Inline, NodeId, OBJECT, Op, Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{ACCENT, DocumentView, TEXT};
@@ -885,6 +885,39 @@ impl DocumentView {
         self.edit(cx, |store| store.commit(tx));
     }
 
+    /// Aligns every paragraph the selection touches, or the one with the caret.
+    pub(super) fn set_align(&mut self, align: Align, cx: &mut Context<Self>) {
+        self.finish_composition(cx);
+        let ops: Vec<Op> = self
+            .selected_paragraphs()
+            .filter(|(p, _)| self.align_of(p) != align)
+            .map(|(p, _)| Op::SetAlign {
+                node: p.id,
+                align: Some(align),
+            })
+            .collect();
+        if ops.is_empty() {
+            return;
+        }
+        let tx = Transaction {
+            ops,
+            origin: Origin::User,
+            base_version: self.document.version,
+        };
+        self.edit(cx, |store| store.commit(tx));
+        self.editing.typing = None;
+    }
+
+    fn align_of(&self, p: &Paragraph) -> Align {
+        self.document.styles.layout(p).align.unwrap_or_default()
+    }
+
+    /// Whether every paragraph the selection touches is aligned this way.
+    pub(super) fn is_aligned(&self, align: Align) -> bool {
+        self.selected_paragraphs()
+            .all(|(p, _)| self.align_of(p) == align)
+    }
+
     fn selected_paragraphs(&self) -> impl Iterator<Item = (&Paragraph, Range<usize>)> {
         let selected = &self.editing.selected;
         let first = selected.first().map(|(node, _)| *node);
@@ -1307,6 +1340,7 @@ mod tests {
                 source: 0..0,
                 parent,
                 ends_section: false,
+                align: None,
             }))
         };
         let table = Arc::new(Block::Table(Table {

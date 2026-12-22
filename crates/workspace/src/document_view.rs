@@ -14,15 +14,16 @@ use gpui::{
     StrikethroughStyle, StyledText, Toggled, UnderlineStyle, Window, canvas, combine_highlights,
     div, list, point, prelude::*, px, rgb,
 };
-use model::{Block, CharFormat, Document, Inline, NodeId, Op, Paragraph, RunFormat, Styles};
+use model::{Align, Block, CharFormat, Document, Inline, NodeId, Op, Paragraph, RunFormat, Styles};
 use run_text::RunText;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    Backspace, Bold, CopyText, Cut, Delete, Down, FocusNext, FocusPrevious, InsertTab, Italic,
-    LargerText, Left, LineBreak, LineEnd, LineStart, NewParagraph, Paste, Redo, Right, SaveCopy,
-    SelectAll, SelectDown, SelectLeft, SelectLineEnd, SelectLineStart, SelectRight, SelectUp,
-    SharedSession, SmallerText, Strikethrough, Underline, Undo, Up, lock,
+    AlignCenter, AlignLeft, AlignRight, Backspace, Bold, CopyText, Cut, Delete, Down, FocusNext,
+    FocusPrevious, InsertTab, Italic, LargerText, Left, LineBreak, LineEnd, LineStart,
+    NewParagraph, Paste, Redo, Right, SaveCopy, SelectAll, SelectDown, SelectLeft, SelectLineEnd,
+    SelectLineStart, SelectRight, SelectUp, SharedSession, SmallerText, Strikethrough, Underline,
+    Undo, Up, lock,
 };
 
 const SURFACE: u32 = 0xffffff;
@@ -431,6 +432,9 @@ impl DocumentView {
         .on_action(cx.listener(|this, _: &InsertTab, _, cx| this.insert("\t", cx)))
         .on_action(cx.listener(|this, _: &LineBreak, _, cx| this.insert("\n", cx)))
         .on_action(cx.listener(|this, _: &NewParagraph, _, cx| this.new_paragraph(cx)))
+        .on_action(cx.listener(|this, _: &AlignLeft, _, cx| this.set_align(Align::Left, cx)))
+        .on_action(cx.listener(|this, _: &AlignCenter, _, cx| this.set_align(Align::Center, cx)))
+        .on_action(cx.listener(|this, _: &AlignRight, _, cx| this.set_align(Align::Right, cx)))
         .on_action(cx.listener(|this, _: &LargerText, _, cx| this.step_size(true, cx)))
         .on_action(cx.listener(|this, _: &SmallerText, _, cx| this.step_size(false, cx)))
         .on_action(cx.listener(|this, _: &Bold, _, cx| this.toggle_format(|f| &mut f.bold, cx)))
@@ -464,7 +468,7 @@ impl DocumentView {
                 .cursor_pointer()
                 .child(label)
         };
-        let item = |id, name, label, on, changes: CharFormat| {
+        let choice = |id, name, label, on| {
             tool(id, name, label)
                 .aria_toggled(if on { Toggled::True } else { Toggled::False })
                 .when(on, |s| {
@@ -472,12 +476,41 @@ impl DocumentView {
                         .bg(rgb(ACCENT_SOFT))
                         .text_color(rgb(ACCENT))
                 })
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+        };
+        let item = |id, name, label, on, changes: CharFormat| {
+            choice(id, name, label, on).on_click(cx.listener(
+                move |this, _: &ClickEvent, window, cx| {
                     this.set_format(changes, cx);
                     // Typing goes on in the document.
                     window.focus(&this.focus, cx);
-                }))
+                },
+            ))
         };
+        let aligns = [
+            ("align-left", "Align left", Align::Left),
+            ("align-center", "Align center", Align::Center),
+            ("align-right", "Align right", Align::Right),
+        ]
+        .map(|(id, name, align)| {
+            let on = self.is_aligned(align);
+            let line = |width| {
+                let color = if on { ACCENT } else { TEXT };
+                div().w(px(width)).h(px(1.5)).bg(rgb(color))
+            };
+            let icon = div().w(px(14.)).flex().flex_col().gap(px(2.5));
+            let icon = match align {
+                Align::Left => icon.items_start(),
+                Align::Center => icon.items_center(),
+                Align::Right => icon.items_end(),
+            };
+            let icon = icon.children([14., 8., 14., 8.].map(line));
+            choice(id, name, icon, on).on_click(cx.listener(
+                move |this, _: &ClickEvent, window, cx| {
+                    this.set_align(align, cx);
+                    window.focus(&this.focus, cx);
+                },
+            ))
+        });
         let resize = |id, name, label, larger| {
             tool(id, name, label).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.step_size(larger, cx);
@@ -557,7 +590,9 @@ impl DocumentView {
                 |f| &mut f.strike,
             ))
             .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(rgb(LINE)))
-            .children(colors);
+            .children(colors)
+            .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(rgb(LINE)))
+            .children(aligns);
         let view = cx.entity();
         // Placed once the text has its position in this frame, so it follows scrolling.
         let place = canvas(
@@ -982,6 +1017,7 @@ mod tests {
             source: 0..0,
             parent: 0,
             ends_section: false,
+            align: None,
         };
         // White text is not drawn white, because the shading behind it is not drawn yet.
         let highlight = HighlightStyle {
@@ -1347,5 +1383,24 @@ mod tests {
         // At the caret the steps add up for the text typed next.
         cx.simulate_keystrokes("right secondary-> secondary-> z shift-left");
         assert_eq!((texts(), sizes(cx)), (vec!["xyz".into()], vec![28]));
+
+        // Alignment covers whole paragraphs, needs no selection, and is one undo step.
+        let aligns = || -> Vec<Align> {
+            let d = lock(&session).document(1).unwrap().store.snapshot();
+            let all = d.paragraphs().into_iter();
+            all.map(|p| d.styles.layout(p).align.unwrap_or_default())
+                .collect()
+        };
+        cx.simulate_keystrokes("right secondary-e enter w");
+        assert_eq!(aligns(), [Align::Center; 2]);
+        cx.simulate_keystrokes("secondary-r");
+        assert_eq!(aligns(), [Align::Center, Align::Right]);
+        cx.simulate_keystrokes("shift-up");
+        click(cx, "align-left");
+        assert_eq!(aligns(), [Align::Left; 2]);
+        view.read_with(cx, |view, _| assert!(view.is_aligned(Align::Left)));
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(aligns(), [Align::Center, Align::Right]);
+        assert_eq!(texts(), ["xyz", "w"]);
     }
 }
