@@ -4,6 +4,7 @@ mod document_view;
 
 use std::{
     path::PathBuf,
+    rc::Rc,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
@@ -12,12 +13,45 @@ use document_view::DocumentView;
 use engine::Origin;
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    Action, App, AppContext, AsyncApp, Bounds, KeyBinding, Menu, MenuItem, PathPromptOptions,
-    PromptLevel, TitlebarOptions, WindowBounds, WindowOptions, actions, px, size,
+    Action, App, AppContext, AsyncApp, Bounds, KeyBinding, KeyBindingContextPredicate, Menu,
+    MenuItem, PathPromptOptions, PromptLevel, TitlebarOptions, WindowBounds, WindowOptions,
+    actions, px, size,
 };
 
 // shortcut: UI text is English only, move it to Fluent messages when the Korean UI is added
-actions!(docs_binder, [Open, SaveCopy, Undo, Redo, Quit]);
+actions!(
+    docs_binder,
+    [
+        Open,
+        SaveCopy,
+        Undo,
+        Redo,
+        Quit,
+        FocusNext,
+        FocusPrevious,
+        Left,
+        Right,
+        Up,
+        Down,
+        LineStart,
+        LineEnd,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
+        SelectLineStart,
+        SelectLineEnd,
+        SelectParagraph,
+        Backspace,
+        Delete,
+        Cut,
+        CopyText,
+        Paste,
+        InsertTab,
+        LineBreak,
+        NewParagraph,
+    ]
+);
 
 type SharedSession = Arc<Mutex<Session>>;
 
@@ -46,6 +80,10 @@ pub fn run(files: Vec<PathBuf>) {
             Menu::new("Edit").items([
                 MenuItem::action("Undo", Undo),
                 MenuItem::action("Redo", Redo),
+                MenuItem::separator(),
+                MenuItem::action("Cut", Cut),
+                MenuItem::action("Copy", CopyText),
+                MenuItem::action("Paste", Paste),
             ]),
         ]);
         cx.on_action({
@@ -80,17 +118,64 @@ pub fn run(files: Vec<PathBuf>) {
 }
 
 fn bind_keys(cx: &mut App) {
-    let keys: [(&str, Box<dyn Action>); 5] = [
+    let everywhere: Vec<(&str, Box<dyn Action>)> = vec![
         ("secondary-o", Box::new(Open)),
         ("secondary-s", Box::new(SaveCopy)),
         ("secondary-z", Box::new(Undo)),
         ("secondary-shift-z", Box::new(Redo)),
         ("secondary-q", Box::new(Quit)),
+        ("tab", Box::new(FocusNext)),
+        ("shift-tab", Box::new(FocusPrevious)),
+        // Tab types a tab in the document, so F6 is the way out of it.
+        ("f6", Box::new(FocusNext)),
+        ("shift-f6", Box::new(FocusPrevious)),
     ];
+    let mut document: Vec<(&str, Box<dyn Action>)> = vec![
+        ("left", Box::new(Left)),
+        ("right", Box::new(Right)),
+        ("up", Box::new(Up)),
+        ("down", Box::new(Down)),
+        ("home", Box::new(LineStart)),
+        ("end", Box::new(LineEnd)),
+        ("shift-left", Box::new(SelectLeft)),
+        ("shift-right", Box::new(SelectRight)),
+        ("shift-up", Box::new(SelectUp)),
+        ("shift-down", Box::new(SelectDown)),
+        ("shift-home", Box::new(SelectLineStart)),
+        ("shift-end", Box::new(SelectLineEnd)),
+        ("secondary-a", Box::new(SelectParagraph)),
+        ("backspace", Box::new(Backspace)),
+        ("shift-backspace", Box::new(Backspace)),
+        ("delete", Box::new(Delete)),
+        ("secondary-x", Box::new(Cut)),
+        ("secondary-c", Box::new(CopyText)),
+        ("secondary-v", Box::new(Paste)),
+        ("tab", Box::new(InsertTab)),
+        ("shift-enter", Box::new(LineBreak)),
+        ("enter", Box::new(NewParagraph)),
+    ];
+    if cfg!(target_os = "macos") {
+        document.extend::<[(&str, Box<dyn Action>); 4]>([
+            ("cmd-left", Box::new(LineStart)),
+            ("cmd-right", Box::new(LineEnd)),
+            ("cmd-shift-left", Box::new(SelectLineStart)),
+            ("cmd-shift-right", Box::new(SelectLineEnd)),
+        ]);
+    }
+    let in_document: Rc<_> = KeyBindingContextPredicate::parse("Document")
+        .expect("built-in context")
+        .into();
+    let keys = everywhere.into_iter().map(|(k, a)| (k, a, None)).chain(
+        document
+            .into_iter()
+            .map(|(k, a)| (k, a, Some(in_document.clone()))),
+    );
     // Only `load` resolves `secondary` to Cmd or Ctrl.
-    let bindings = keys.map(|(key, action)| {
-        KeyBinding::load(key, action, None, false, None, cx).expect("built-in shortcut")
-    });
+    let bindings: Vec<_> = keys
+        .map(|(key, action, context)| {
+            KeyBinding::load(key, action, context, false, None, cx).expect("built-in shortcut")
+        })
+        .collect();
     cx.bind_keys(bindings);
 }
 
@@ -205,6 +290,12 @@ fn report(message: String, cx: &mut App) {
 fn quit(session: SharedSession, cx: &mut App) {
     // The window that dispatched the action is busy until this returns.
     cx.defer(move |cx| {
+        for window in cx.windows() {
+            if let Some(window) = window.downcast::<DocumentView>() {
+                // Fails only for a window that is closing.
+                let _ = window.update(cx, |view, _, cx| view.finish_composition(cx));
+            }
+        }
         let modified = lock(&session).documents.values().any(|d| d.is_modified());
         let front = cx.active_window().or_else(|| cx.windows().first().copied());
         let (true, Some(window)) = (modified, front) else {
