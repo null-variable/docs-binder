@@ -1,4 +1,6 @@
-//! OPC container (ZIP + relationships) shared by the OOXML codecs.
+//! OPC container (ZIP + relationships) and XML tree shared by the codecs of zipped formats.
+
+pub mod xml;
 
 use std::{
     collections::BTreeMap,

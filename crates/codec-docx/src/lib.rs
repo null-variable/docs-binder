@@ -1,25 +1,26 @@
 //! DOCX reader and patch writer. Saving rewrites only the paragraphs that changed.
 
 mod styles;
-mod xml;
 
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
-use codec_opc::{OpcError, Package};
+use codec_opc::{
+    OpcError, Package,
+    xml::{self, Element, XmlError},
+};
 use model::{
     Block, Cell, CharFormat, Document, Inline, NodeId, OpaqueKind, Paragraph, ParagraphFormat, Row,
     RunFormat, Table,
 };
 use quick_xml::escape::partial_escape;
 use styles::{StyleSheet, Theme};
-use xml::Element;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DocxError {
     #[error(transparent)]
     Package(#[from] OpcError),
-    #[error("invalid document XML: {0}")]
-    Xml(#[from] quick_xml::Error),
+    #[error(transparent)]
+    Xml(#[from] XmlError),
     #[error("invalid document: {0}")]
     Malformed(&'static str),
     #[error("text contains the character U+{0:04X}, which XML cannot store")]
@@ -253,8 +254,8 @@ impl<'a> BlockReader<'a> {
         let properties = element.child(&format!("{}tcPr", self.w));
         let value = |name: &str| -> Result<Option<Option<String>>, DocxError> {
             let e = properties.and_then(|p| p.child(&format!("{}{name}", self.w)));
-            e.map(|e| e.attr(self.xml, &format!("{}val", self.w)))
-                .transpose()
+            Ok(e.map(|e| e.attr(self.xml, &format!("{}val", self.w)))
+                .transpose()?)
         };
         let span = value("gridSpan")?.flatten().and_then(|v| v.parse().ok());
         let merge = value("vMerge")?;

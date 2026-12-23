@@ -8,10 +8,9 @@ use std::{
 use model::{Align, CharFormat, LineSpacing, ParagraphFormat, Styles};
 use quick_xml::escape::escape;
 
-use crate::{
-    DocxError, split,
-    xml::{self, Element},
-};
+use codec_opc::xml::{self, Element};
+
+use crate::{DocxError, split};
 
 /// Formats of the style sheet with inheritance resolved.
 #[derive(Default)]
@@ -274,7 +273,7 @@ pub fn paragraph_format(
 pub fn section(xml: &str, w: &str, properties: &Element) -> Result<model::Section, DocxError> {
     let value = |element: &str, name: &str| -> Result<Option<String>, DocxError> {
         match properties.child(&format!("{w}{element}")) {
-            Some(e) => e.attr(xml, &format!("{w}{name}")),
+            Some(e) => Ok(e.attr(xml, &format!("{w}{name}"))?),
             None => Ok(None),
         }
     };

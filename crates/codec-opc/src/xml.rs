@@ -4,9 +4,15 @@ use std::ops::Range;
 
 use quick_xml::{Reader, XmlVersion, escape::resolve_predefined_entity, events::Event};
 
-use crate::DocxError;
-
 const MAX_DEPTH: usize = 256;
+
+#[derive(Debug, thiserror::Error)]
+pub enum XmlError {
+    #[error("invalid document XML: {0}")]
+    Xml(#[from] quick_xml::Error),
+    #[error("invalid document: {0}")]
+    Malformed(&'static str),
+}
 
 #[derive(Debug)]
 pub struct Element<'a> {
@@ -27,7 +33,7 @@ impl<'a> Element<'a> {
         self.content.start == self.span.end
     }
 
-    pub fn attr(&self, xml: &str, name: &str) -> Result<Option<String>, DocxError> {
+    pub fn attr(&self, xml: &str, name: &str) -> Result<Option<String>, XmlError> {
         let tag = &xml[self.span.start..self.content.start];
         let (Event::Start(e) | Event::Empty(e)) = Reader::from_str(tag).read_event()? else {
             return Ok(None);
@@ -41,7 +47,7 @@ impl<'a> Element<'a> {
     }
 
     /// Character data directly inside the element.
-    pub fn text(&self, xml: &str) -> Result<String, DocxError> {
+    pub fn text(&self, xml: &str) -> Result<String, XmlError> {
         let mut reader = Reader::from_str(&xml[self.content.clone()]);
         let mut out = String::new();
         loop {
@@ -52,7 +58,7 @@ impl<'a> Element<'a> {
                     Some(c) => out.push(c),
                     None => out.push_str(
                         resolve_predefined_entity(&r.xml10_content())
-                            .ok_or(DocxError::Malformed("unknown entity"))?,
+                            .ok_or(XmlError::Malformed("unknown entity"))?,
                     ),
                 },
                 Event::Eof => return Ok(out),
@@ -62,7 +68,7 @@ impl<'a> Element<'a> {
     }
 }
 
-pub fn parse(xml: &str) -> Result<Element<'_>, DocxError> {
+pub fn parse(xml: &str) -> Result<Element<'_>, XmlError> {
     // The reader does not count a byte order mark in its positions.
     let base = xml.len() - xml.trim_start_matches('\u{FEFF}').len();
     let mut reader = Reader::from_str(&xml[base..]);
@@ -84,7 +90,7 @@ pub fn parse(xml: &str) -> Result<Element<'_>, DocxError> {
                     element
                 } else {
                     if stack.len() == MAX_DEPTH {
-                        return Err(DocxError::Malformed("XML is nested too deeply"));
+                        return Err(XmlError::Malformed("XML is nested too deeply"));
                     }
                     stack.push(element);
                     continue;
@@ -93,13 +99,13 @@ pub fn parse(xml: &str) -> Result<Element<'_>, DocxError> {
             Event::End(_) => {
                 let mut element = stack
                     .pop()
-                    .ok_or(DocxError::Malformed("unexpected closing tag"))?;
+                    .ok_or(XmlError::Malformed("unexpected closing tag"))?;
                 element.content.end = start;
                 element.span.end = end;
                 element
             }
-            Event::DocType(_) => return Err(DocxError::Malformed("DTD is not allowed")),
-            Event::Eof => return Err(DocxError::Malformed("unexpected end of XML")),
+            Event::DocType(_) => return Err(XmlError::Malformed("DTD is not allowed")),
+            Event::Eof => return Err(XmlError::Malformed("unexpected end of XML")),
             _ => continue,
         };
         match stack.last_mut() {
