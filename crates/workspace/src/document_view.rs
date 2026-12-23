@@ -1397,9 +1397,9 @@ mod tests {
             let d = lock(&session).document(1).unwrap().store.snapshot();
             let inlines = d.paragraphs()[0].inlines.clone();
             let bold = inlines.iter().filter_map(|i| match i {
-                Inline::Text { text, format } => {
-                    (d.styles.resolve(None, format).bold == Some(true)).then_some(text.as_str())
-                }
+                Inline::Text { text, format } => (d.styles.resolve(d.paragraphs()[0], format).bold
+                    == Some(true))
+                .then_some(text.as_str()),
                 Inline::Opaque { .. } => None,
             });
             bold.collect()

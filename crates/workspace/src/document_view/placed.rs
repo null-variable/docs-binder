@@ -113,7 +113,7 @@ mod tests {
             format: ParagraphFormat::default(),
         };
         let mut fonts = Fonts::system();
-        let lines = layout::paragraph(&paragraph, &Styles::default(), 40_000, &mut fonts);
+        let lines = layout::paragraph(&paragraph, &Styles::default(), 40_000, false, &mut fonts);
         let lines: Vec<_> = lines.into_iter().map(Arc::new).collect();
         assert_eq!(lines.len(), 4);
         let mut placed = PlacedLines::default();

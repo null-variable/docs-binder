@@ -944,9 +944,7 @@ mod tests {
         let look = |d: &Document| {
             let p = d.paragraphs()[0].clone();
             let runs = p.inlines.iter().filter_map(|i| match i {
-                Inline::Text { text, format } => {
-                    Some((text.clone(), d.styles.resolve(p.style.as_deref(), format)))
-                }
+                Inline::Text { text, format } => Some((text.clone(), d.styles.resolve(&p, format))),
                 Inline::Opaque { .. } => None,
             });
             (d.styles.layout(&p), runs.collect::<Vec<_>>())

@@ -90,6 +90,12 @@ STYLES = f"""<w:styles xmlns:w="{W}"><w:docDefaults><w:rPrDefault><w:rPr>
 <w:style w:type="table" w:styleId="Lines"><w:name w:val="Lines"/><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>
 <w:tblPr><w:tblBorders><w:top w:val="single" w:sz="12" w:space="0" w:color="315F97"/><w:bottom w:val="single" w:sz="12" w:space="0" w:color="315F97"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="A6A6A6"/></w:tblBorders>
 <w:tblCellMar><w:top w:w="60" w:type="dxa"/><w:left w:w="140" w:type="dxa"/><w:bottom w:w="60" w:type="dxa"/><w:right w:w="140" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style>
+<w:style w:type="table" w:styleId="Design"><w:name w:val="Design"/><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:rPr><w:sz w:val="20"/></w:rPr>
+<w:tblPr><w:tblStyleRowBandSize w:val="1"/><w:tblStyleColBandSize w:val="1"/><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="8EAADB"/><w:left w:val="single" w:sz="4" w:space="0" w:color="8EAADB"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="8EAADB"/><w:right w:val="single" w:sz="4" w:space="0" w:color="8EAADB"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="8EAADB"/></w:tblBorders></w:tblPr>
+<w:tblStylePr w:type="firstRow"><w:rPr><w:b/><w:color w:val="FFFFFF"/></w:rPr><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="2F5496"/></w:tcPr></w:tblStylePr>
+<w:tblStylePr w:type="lastRow"><w:rPr><w:b/></w:rPr><w:tcPr><w:tcBorders><w:top w:val="single" w:sz="12" w:space="0" w:color="2F5496"/></w:tcBorders></w:tcPr></w:tblStylePr>
+<w:tblStylePr w:type="firstCol"><w:rPr><w:b/></w:rPr></w:tblStylePr>
+<w:tblStylePr w:type="band1Horz"><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="D9E2F3"/></w:tcPr></w:tblStylePr></w:style>
 </w:styles>"""
 
 
@@ -158,6 +164,10 @@ FILES = {
     "table-styled": '<w:tbl><w:tblPr><w:tblStyle w:val="Lines"/><w:tblW w:w="9000" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="6000"/></w:tblGrid>'
     + row([cell("Item", 3000, '<w:shd w:val="clear" w:color="auto" w:fill="D9E2F3"/><w:vAlign w:val="center"/>'), cell("내용", 6000, '<w:shd w:val="clear" w:color="auto" w:fill="D9E2F3"/><w:vAlign w:val="bottom"/>')], '<w:trHeight w:val="800"/>')
     + "".join(row([cell(str(i), 3000, '<w:vAlign w:val="center"/>'), cell(MIXED, 6000)]) for i in range(1, 5))
+    + "</w:tbl>"
+    + p("After"),
+    "table-design": '<w:tbl><w:tblPr><w:tblStyle w:val="Design"/><w:tblW w:w="9000" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblLook w:val="04E0" w:firstRow="1" w:lastRow="1" w:firstColumn="1" w:lastColumn="0" w:noHBand="0" w:noVBand="1"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="5000"/><w:gridCol w:w="2000"/></w:tblGrid>'
+    + "".join(row([cell(a, 2000), cell(b, 5000), cell(c, 2000)]) for a, b, c in [("부서", "내용", "Amount")] + [(f"Team {i}", MIXED, f"{i},200") for i in range(1, 6)] + [("합계", "Total", "18,000")])
     + "</w:tbl>"
     + p("After"),
     "table-aligned": table((4500, 4500), [row([cell(p("center", jc("center")), 4500), cell(p("오른쪽", jc("right")), 4500)])] * 5) + p("After"),

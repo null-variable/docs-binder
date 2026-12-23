@@ -396,7 +396,7 @@ fn formats(document: &Document, p: &Paragraph) -> Value {
         let Inline::Text { text, format } = inline else {
             continue;
         };
-        let format = document.styles.resolve(p.style.as_deref(), format);
+        let format = document.styles.resolve(p, format);
         match pieces.last_mut() {
             Some((before, same)) if *same == format => before.push_str(text),
             _ => pieces.push((text.clone(), format)),

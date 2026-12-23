@@ -273,7 +273,7 @@ pub(super) fn formats_in(
         if let Inline::Text { format, .. } = inline
             && !part.is_empty()
         {
-            let format = document.styles.resolve(p.style.as_deref(), format);
+            let format = document.styles.resolve(p, format);
             formats.push((part, format));
         }
     }

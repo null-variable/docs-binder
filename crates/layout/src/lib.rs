@@ -125,13 +125,19 @@ struct Atom {
     glyphs: Vec<(u32, i32, i32)>,
 }
 
-/// Breaks the paragraph into lines that fit `width`.
-pub fn paragraph(p: &Paragraph, styles: &Styles, width: i32, fonts: &mut Fonts) -> Vec<Line> {
+/// Breaks the paragraph into lines that fit `width`. `on_fill` tells that it is in a filled cell.
+pub fn paragraph(
+    p: &Paragraph,
+    styles: &Styles,
+    width: i32,
+    on_fill: bool,
+    fonts: &mut Fonts,
+) -> Vec<Line> {
     let format = styles.layout(p);
     let resolve = |format: &RunFormat| {
-        let format = styles.resolve(p.style.as_deref(), format);
+        let format = styles.resolve(p, format);
         CharFormat {
-            color: format.color.filter(|c| readable(*c)),
+            color: format.color.filter(|c| on_fill || readable(*c)),
             ..format
         }
     };
@@ -181,7 +187,7 @@ pub fn paragraph(p: &Paragraph, styles: &Styles, width: i32, fonts: &mut Fonts) 
 }
 
 /// Whether text in this color shows on white paper.
-// shortcut: light text is drawn black, drop this when shading behind text is drawn
+// shortcut: light text outside of filled cells is drawn black, drop this when shading behind text is drawn
 fn readable(color: u32) -> bool {
     let [_, r, g, b] = color.to_be_bytes().map(u32::from);
     r * 299 + g * 587 + b * 114 < 200_000
@@ -571,7 +577,7 @@ mod tests {
             format,
         };
         let mut fonts = Fonts::new(fontdb::Database::new());
-        paragraph(&p, &Styles::default(), width, &mut fonts)
+        paragraph(&p, &Styles::default(), width, false, &mut fonts)
     }
 
     fn cut<'a>(text: &'a str, lines: &[Line]) -> Vec<&'a str> {

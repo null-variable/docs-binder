@@ -6,7 +6,8 @@ use std::{
 };
 
 use model::{
-    Align, Border, CellBorders, CellMargins, CharFormat, LineSpacing, ParagraphFormat, Styles,
+    Align, Border, CellAlign, CellBorders, CellMargins, CharFormat, LineSpacing, ParagraphFormat,
+    Styles,
 };
 use quick_xml::escape::escape;
 
@@ -21,22 +22,134 @@ pub struct StyleSheet {
     pub characters: BTreeMap<String, CharFormat>,
     /// What paragraph styles set, without the document defaults.
     pub own_layouts: BTreeMap<String, ParagraphFormat>,
-    pub tables: BTreeMap<String, TableFormat>,
+    own_formats: BTreeMap<String, CharFormat>,
+    defaults: CharFormat,
+    tables: BTreeMap<String, TableStyle>,
     /// For tables without a known style.
-    pub default_table: TableFormat,
+    default_table: TableStyle,
     pub theme: Theme,
 }
 
 /// Formatting of a table or a cell. `None` leaves the value of the level below.
-// shortcut: formats of first rows, bands and so on (`tblStylePr`) and text formats of table styles are not read, resolve them when documents show such designs
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct TableFormat {
     /// Top, right, bottom and left, then between rows and between columns.
     borders: [Option<Option<Border>>; 6],
     /// Top, right, bottom and left.
     margins: [Option<u32>; 4],
     fill: Option<Option<u32>>,
+    pub align: Option<CellAlign>,
     pub layout: ParagraphFormat,
+    pub text: CharFormat,
+}
+
+/// A table style: formats for the whole table and for parts of it such as `firstRow`.
+#[derive(Clone, Default)]
+struct TableStyle {
+    whole: TableFormat,
+    parts: BTreeMap<String, TableFormat>,
+    /// Rows and columns in one band.
+    bands: [Option<usize>; 2],
+}
+
+impl TableStyle {
+    fn with(mut self, over: Self) -> Self {
+        for (name, part) in over.parts {
+            let base = self.parts.remove(&name).unwrap_or_default();
+            self.parts.insert(name, base.with(part));
+        }
+        Self {
+            whole: self.whole.with(over.whole),
+            parts: self.parts,
+            bands: std::array::from_fn(|i| over.bands[i].or(self.bands[i])),
+        }
+    }
+}
+
+/// How a table looks: its style, the parts of the style it uses and what it sets itself.
+#[derive(Default)]
+pub struct TableDesign {
+    style: TableStyle,
+    own: TableFormat,
+    first_row: bool,
+    last_row: bool,
+    first_column: bool,
+    last_column: bool,
+    no_rows: bool,
+    no_columns: bool,
+}
+
+/// Where a cell is in its table.
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub row: usize,
+    /// Of the grid.
+    pub column: usize,
+    pub span: usize,
+    pub is_last_row: bool,
+    pub is_last_column: bool,
+}
+
+impl TableDesign {
+    /// The format of a cell that sets `own` itself.
+    pub fn cell(&self, own: TableFormat, place: Place) -> TableFormat {
+        let outer = [
+            place.row == 0,
+            place.is_last_column,
+            place.is_last_row,
+            place.column == 0,
+        ];
+        let [top, right, bottom, left] = outer;
+        let first_row = self.first_row && top;
+        let last_row = self.last_row && bottom && !first_row;
+        let first_column = self.first_column && left;
+        let last_column = self.last_column && right && !first_column;
+        // From the most general to the most specific, each with the sides that end the part.
+        let mut parts: Vec<(&str, [bool; 4])> = Vec::new();
+        let [rows, columns] = self.style.bands.map(|size| size.unwrap_or(1).max(1));
+        if !self.no_columns && !first_column && !last_column {
+            let i = place.column - usize::from(self.first_column);
+            let name = ["band1Vert", "band2Vert"][i / columns % 2];
+            let ends = (i + place.span).is_multiple_of(columns);
+            let starts = i.is_multiple_of(columns);
+            parts.push((name, [top, right || ends, bottom, left || starts]));
+        }
+        if !self.no_rows && !first_row && !last_row {
+            let i = place.row - usize::from(self.first_row);
+            let name = ["band1Horz", "band2Horz"][i / rows % 2];
+            let ends = (i + 1).is_multiple_of(rows);
+            let starts = i.is_multiple_of(rows);
+            parts.push((name, [top || starts, right, bottom || ends, left]));
+        }
+        for (is_in, name) in [(first_row, "firstRow"), (last_row, "lastRow")] {
+            if is_in {
+                parts.push((name, [true, right, true, left]));
+            }
+        }
+        for (is_in, name) in [(first_column, "firstCol"), (last_column, "lastCol")] {
+            if is_in {
+                parts.push((name, [top, true, bottom, true]));
+            }
+        }
+        for (is_in, name) in [
+            (first_row && first_column, "nwCell"),
+            (first_row && last_column, "neCell"),
+            (last_row && first_column, "swCell"),
+            (last_row && last_column, "seCell"),
+        ] {
+            if is_in {
+                parts.push((name, [true; 4]));
+            }
+        }
+        let parts = parts.into_iter();
+        let parts = parts.filter_map(|(name, outer)| Some((self.style.parts.get(name)?, outer)));
+        parts
+            .fold(self.style.whole.sides(outer), |all, (part, outer)| {
+                all.with(part.sides(outer))
+            })
+            .with(self.own.sides(outer))
+            .with(own)
+    }
 }
 
 impl TableFormat {
@@ -92,7 +205,15 @@ impl TableFormat {
                 margin(&["left", "start"])?,
             ],
             fill,
-            layout: ParagraphFormat::default(),
+            align: match properties.child(&format!("{w}vAlign")) {
+                Some(e) => Some(match e.attr(xml, &format!("{w}val"))?.as_deref() {
+                    Some("center") => CellAlign::Center,
+                    Some("bottom") => CellAlign::Bottom,
+                    _ => CellAlign::Top,
+                }),
+                None => None,
+            },
+            ..Self::default()
         })
     }
 
@@ -101,19 +222,26 @@ impl TableFormat {
             borders: std::array::from_fn(|i| over.borders[i].or(self.borders[i])),
             margins: std::array::from_fn(|i| over.margins[i].or(self.margins[i])),
             fill: over.fill.or(self.fill),
+            align: over.align.or(self.align),
             layout: self.layout.with(over.layout),
+            text: self.text.with(over.text),
         }
     }
 
-    /// What a cell shows. `outer` tells which of its sides are sides of the table, from the top
-    /// clockwise.
-    pub fn cell(&self, own: &Self, outer: [bool; 4]) -> (CellBorders, CellMargins, Option<u32>) {
-        let border = |side: usize| {
-            let inner = 4 + side % 2;
-            let table = self.borders[if outer[side] { side } else { inner }];
-            own.borders[side].or(table).flatten()
-        };
-        let margin = |side: usize| own.margins[side].or(self.margins[side]);
+    /// What this says about a cell. `outer` tells which of its sides, from the top clockwise, end
+    /// the part of the table this is for.
+    fn sides(&self, outer: [bool; 4]) -> Self {
+        let side = |i: usize| self.borders[if outer[i] { i } else { 4 + i % 2 }];
+        Self {
+            borders: [side(0), side(1), side(2), side(3), None, None],
+            ..self.clone()
+        }
+    }
+
+    /// What a cell with this format shows.
+    pub fn shown(&self) -> (CellBorders, CellMargins, Option<u32>) {
+        let border = |side: usize| self.borders[side].flatten();
+        let margin = |side: usize| self.margins[side];
         let usual = CellMargins::default();
         (
             CellBorders {
@@ -128,7 +256,7 @@ impl TableFormat {
                 bottom: margin(2).unwrap_or(usual.bottom),
                 left: margin(3).unwrap_or(usual.left),
             },
-            own.fill.or(self.fill).flatten(),
+            self.fill.flatten(),
         )
     }
 }
@@ -203,24 +331,60 @@ struct Style {
     based_on: Option<String>,
     format: CharFormat,
     layout: ParagraphFormat,
-    table: TableFormat,
+    table: TableStyle,
 }
 
 impl StyleSheet {
-    /// The format of a table: its style and what it sets itself.
+    /// For a document without styles.
+    pub fn new(theme: Theme) -> Self {
+        Self {
+            theme,
+            ..Self::default()
+        }
+    }
+
+    /// The base for text of a paragraph with this style where a table sets `table`: it wins over
+    /// the document defaults, but not over the paragraph style.
+    pub fn in_table(&self, style: Option<&str>, table: CharFormat) -> CharFormat {
+        let own = self.own_formats.get(style.unwrap_or(""));
+        let own = own.cloned().unwrap_or_default();
+        self.defaults.clone().with(table).with(own)
+    }
+
     pub fn table(
         &self,
         xml: &str,
         w: &str,
         properties: &Element,
-    ) -> Result<TableFormat, DocxError> {
+    ) -> Result<TableDesign, DocxError> {
         let style = match properties.child(&format!("{w}tblStyle")) {
             Some(e) => e.attr(xml, &format!("{w}val"))?,
             None => None,
         };
         let style = style.and_then(|id| self.tables.get(&id));
-        let style = style.copied().unwrap_or(self.default_table);
-        Ok(style.with(TableFormat::read(xml, w, properties)?))
+        let style = style.unwrap_or(&self.default_table).clone();
+        let look = properties.child(&format!("{w}tblLook"));
+        let value = |name: &str| -> Result<Option<String>, DocxError> {
+            let value = look.map(|e| e.attr(xml, &format!("{w}{name}")));
+            Ok(value.transpose()?.flatten())
+        };
+        let bits = value("val")?.and_then(|v| u32::from_str_radix(&v, 16).ok());
+        let is_set = |name: &str, bit: u32| -> Result<bool, DocxError> {
+            Ok(match value(name)? {
+                Some(v) => is_on(&v),
+                None => bits.unwrap_or(0) & bit != 0,
+            })
+        };
+        Ok(TableDesign {
+            style,
+            own: TableFormat::read(xml, w, properties)?,
+            first_row: is_set("firstRow", 0x20)?,
+            last_row: is_set("lastRow", 0x40)?,
+            first_column: is_set("firstColumn", 0x80)?,
+            last_column: is_set("lastColumn", 0x100)?,
+            no_rows: is_set("noHBand", 0x200)?,
+            no_columns: is_set("noVBand", 0x400)?,
+        })
     }
 
     pub fn read(xml: &str, theme: Theme) -> Result<Self, DocxError> {
@@ -281,13 +445,49 @@ impl StyleSheet {
                 Some(e) => paragraph_format(xml, w, e)?,
                 None => ParagraphFormat::default(),
             };
-            let mut table = TableFormat::default();
-            for part in ["tblPr", "tcPr"] {
-                if let Some(e) = element.child(&name(part)) {
-                    table = table.with(TableFormat::read(xml, w, e)?);
+            let read_table = |element: &Element| -> Result<TableFormat, DocxError> {
+                let mut table = TableFormat::default();
+                for part in ["tblPr", "tcPr"] {
+                    if let Some(e) = element.child(&name(part)) {
+                        table = table.with(TableFormat::read(xml, w, e)?);
+                    }
+                }
+                if let Some(e) = element.child(&name("pPr")) {
+                    table.layout = paragraph_format(xml, w, e)?;
+                }
+                if let Some(e) = element.child(&name("rPr")) {
+                    table.text = char_format(xml, w, e, &theme)?;
+                }
+                Ok(table)
+            };
+            let mut table = TableStyle {
+                whole: read_table(element)?,
+                ..TableStyle::default()
+            };
+            for part in element
+                .children
+                .iter()
+                .filter(|e| e.name == name("tblStylePr"))
+            {
+                let format = read_table(part)?;
+                match part.attr(xml, &name("type"))?.as_deref() {
+                    Some("wholeTable") => table.whole = table.whole.with(format),
+                    Some(kind) => {
+                        table.parts.insert(kind.to_owned(), format);
+                    }
+                    None => {}
                 }
             }
-            table.layout = layout;
+            if let Some(properties) = element.child(&name("tblPr")) {
+                for (i, size) in ["tblStyleRowBandSize", "tblStyleColBandSize"]
+                    .iter()
+                    .enumerate()
+                {
+                    if let Some(e) = properties.child(&name(size)) {
+                        table.bands[i] = e.attr(xml, &name("val"))?.and_then(|v| v.parse().ok());
+                    }
+                }
+            }
             let style = Style {
                 based_on,
                 format,
@@ -312,10 +512,10 @@ impl StyleSheet {
         let tables: BTreeMap<_, _> = tables
             .keys()
             .map(|id| {
-                let chain = chain(&tables, id).into_iter().map(|s| s.table);
+                let chain = chain(&tables, id).into_iter().map(|s| s.table.clone());
                 (
                     id.clone(),
-                    chain.fold(TableFormat::default(), TableFormat::with),
+                    chain.fold(TableStyle::default(), TableStyle::with),
                 )
             })
             .collect();
@@ -326,6 +526,10 @@ impl StyleSheet {
             });
             formats.collect::<BTreeMap<_, _>>()
         };
+        let mut own_formats = resolved(&paragraphs, CharFormat::default());
+        if let Some(own) = default_id.as_ref().and_then(|id| own_formats.get(id)) {
+            own_formats.insert(String::new(), own.clone());
+        }
         let paragraphs = resolved(&paragraphs, defaults.clone());
         Ok(Self {
             styles: Styles {
@@ -336,14 +540,16 @@ impl StyleSheet {
                 layouts,
                 default: default_id
                     .and_then(|id| paragraphs.get(&id).cloned())
-                    .unwrap_or(defaults),
+                    .unwrap_or_else(|| defaults.clone()),
                 paragraphs,
                 ..Styles::default()
             },
             characters: resolved(&characters, CharFormat::default()),
             own_layouts,
+            own_formats,
+            defaults,
             default_table: default_table
-                .and_then(|id| tables.get(&id).copied())
+                .and_then(|id| tables.get(&id).cloned())
                 .unwrap_or_default(),
             tables,
             theme,

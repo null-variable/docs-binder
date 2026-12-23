@@ -159,6 +159,9 @@ pub struct Styles {
     /// For paragraphs without a known style.
     pub default: CharFormat,
     pub paragraphs: BTreeMap<String, CharFormat>,
+    /// Instead of the style for paragraphs in tables whose design formats text, by the start of
+    /// `Paragraph::source`.
+    pub in_tables: BTreeMap<usize, CharFormat>,
     /// By the start of `RunFormat::source`.
     pub runs: BTreeMap<usize, CharFormat>,
     /// For paragraphs without a known style.
@@ -186,9 +189,10 @@ impl Styles {
             .with(p.format)
     }
 
-    /// The format of text in a paragraph with this style.
-    pub fn resolve(&self, style: Option<&str>, run: &RunFormat) -> CharFormat {
-        let base = style.and_then(|s| self.paragraphs.get(s));
+    /// The format of text in this paragraph.
+    pub fn resolve(&self, p: &Paragraph, run: &RunFormat) -> CharFormat {
+        let style = || p.style.as_ref().and_then(|s| self.paragraphs.get(s));
+        let base = self.in_tables.get(&p.source.start).or_else(style);
         let source = run.source.as_ref().and_then(|r| self.runs.get(&r.start));
         base.unwrap_or(&self.default)
             .clone()

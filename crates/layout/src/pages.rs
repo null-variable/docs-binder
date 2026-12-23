@@ -131,7 +131,13 @@ impl Cache {
     }
 
     /// `block` has to be a paragraph.
-    fn lines(&mut self, block: &Arc<Block>, width: i32, fonts: &mut Fonts) -> Vec<Arc<Line>> {
+    fn lines(
+        &mut self,
+        block: &Arc<Block>,
+        width: i32,
+        on_fill: bool,
+        fonts: &mut Fonts,
+    ) -> Vec<Arc<Line>> {
         let Block::Paragraph(p) = &**block else {
             return Vec::new();
         };
@@ -141,7 +147,7 @@ impl Cache {
             cached.round = self.round;
             return cached.lines.clone();
         }
-        let lines = paragraph(p, &self.styles, width, fonts);
+        let lines = paragraph(p, &self.styles, width, on_fill, fonts);
         let lines: Vec<_> = lines.into_iter().map(Arc::new).collect();
         let cached = Cached {
             block: block.clone(),
@@ -183,9 +189,9 @@ pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<P
                         flow.is_ended = true;
                     }
                     let block = std::slice::from_ref(block);
-                    flow.place(pieces(block, styles, width, fonts, cache));
+                    flow.place(pieces(block, styles, width, false, fonts, cache));
                 }
-                Block::Table(t) => flow.table(rows(t, styles, width, fonts, cache)),
+                Block::Table(t) => flow.table(rows(t, styles, width, false, fonts, cache)),
             }
         }
     }
@@ -198,6 +204,7 @@ fn pieces(
     blocks: &[Arc<Block>],
     styles: &Styles,
     width: i32,
+    on_fill: bool,
     fonts: &mut Fonts,
     cache: &mut Cache,
 ) -> Vec<Piece> {
@@ -207,7 +214,7 @@ fn pieces(
             Block::Paragraph(p) => p,
             Block::Table(t) => {
                 // shortcut: rows of a table inside a cell are not split, split them when a document shows it
-                let rows = rows(t, styles, width, fonts, cache);
+                let rows = rows(t, styles, width, on_fill, fonts, cache);
                 let count = rows.len();
                 let ends = rows.first().zip(rows.last());
                 let (above, below) = ends.map_or((0, 0), |(a, b)| (a.halves.0, b.halves.1));
@@ -233,7 +240,7 @@ fn pieces(
         };
         let format = styles.layout(p);
         let space = |v: Option<u32>| v.unwrap_or(0) as i32 * TWIP;
-        let lines = cache.lines(block, width, fonts);
+        let lines = cache.lines(block, width, on_fill, fonts);
         let count = lines.len();
         for (i, line) in lines.into_iter().enumerate() {
             out.push(Piece {
@@ -284,6 +291,7 @@ fn rows(
     t: &Table,
     styles: &Styles,
     width: i32,
+    on_fill: bool,
     fonts: &mut Fonts,
     cache: &mut Cache,
 ) -> Vec<RowBox> {
@@ -334,7 +342,8 @@ fn rows(
             let side = |twips: u32| twips.min(31680) as i32 * TWIP;
             let margins = &cell.margins;
             let room = width - side(margins.left) - side(margins.right);
-            let mut pieces = pieces(blocks, styles, room.max(0), fonts, cache);
+            let on_fill = on_fill || cell.fill.is_some();
+            let mut pieces = pieces(blocks, styles, room.max(0), on_fill, fonts, cache);
             if let Some(first) = pieces.first_mut() {
                 first.before = first.before.saturating_add(side(margins.top));
             }
@@ -1137,6 +1146,7 @@ mod tests {
             &table,
             &Styles::default(),
             10000,
+            false,
             &mut fonts,
             &mut Cache::default(),
         );
