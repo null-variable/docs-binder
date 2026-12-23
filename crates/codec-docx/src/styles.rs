@@ -647,6 +647,13 @@ pub fn paragraph_format(
     };
     let rule = value("spacing", &["lineRule"])?;
     let line = twips(value("spacing", &["line"])?).filter(|v| *v > 0);
+    let on = |name: &str| -> Result<Option<bool>, DocxError> {
+        let Some(e) = properties.child(&format!("{w}{name}")) else {
+            return Ok(None);
+        };
+        let value = e.attr(xml, &format!("{w}val"))?;
+        Ok(Some(is_on(value.as_deref().unwrap_or("1"))))
+    };
     Ok(ParagraphFormat {
         align: value("jc", &["val"])?.map(|v| match v.as_str() {
             "center" => Align::Center,
@@ -664,6 +671,12 @@ pub fn paragraph_format(
             Some("atLeast") => LineSpacing::AtLeast(v),
             _ => LineSpacing::Multiple(v),
         }),
+        keep_next: on("keepNext")?,
+        keep_lines: on("keepLines")?,
+        page_break_before: on("pageBreakBefore")?,
+        widow_control: on("widowControl")?,
+        // shortcut: `wordWrap` is not read, use it when it is known what Word does with Korean text
+        break_words: None,
     })
 }
 

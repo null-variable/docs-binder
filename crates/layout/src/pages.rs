@@ -64,6 +64,8 @@ struct Piece {
     items: Vec<Item>,
     /// Stays on one page with the piece after it.
     with_next: bool,
+    /// Does so, too, unless all pieces that are kept like this need more than a page.
+    keeps: bool,
     ends_page: bool,
 }
 
@@ -188,20 +190,34 @@ pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<P
             flow.enter(section);
         }
         let width = flow.text_width();
+        // Paragraphs that wait for the one they are kept with.
+        let mut held = Vec::new();
         for block in blocks {
             match &**block {
                 Block::Paragraph(p) => {
                     // The second half of a split paragraph has the same source.
                     let is_new = last.replace(p.source.start) != Some(p.source.start);
-                    if is_new && styles.breaks_before.contains(&p.source.start) && !flow.at_top() {
-                        flow.is_ended = true;
+                    if is_new && styles.breaks_before.contains(&p.source.start)
+                        || styles.layout(p).page_break_before == Some(true)
+                    {
+                        flow.place(std::mem::take(&mut held), 0);
+                        flow.is_ended |= !flow.at_top();
                     }
                     let block = std::slice::from_ref(block);
-                    flow.place(pieces(block, styles, width, false, fonts, cache));
+                    held.extend(pieces(block, styles, width, false, fonts, cache));
+                    if !held.last().is_some_and(|piece| piece.keeps) {
+                        flow.place(std::mem::take(&mut held), 0);
+                    }
                 }
-                Block::Table(t) => flow.table(rows(t, styles, width, false, fonts, cache)),
+                Block::Table(t) => {
+                    let rows = rows(t, styles, width, false, fonts, cache);
+                    let start = rows.first().map_or(0, least_start);
+                    flow.place(std::mem::take(&mut held), start);
+                    flow.table(rows);
+                }
             }
         }
+        flow.place(held, 0);
     }
     cache.finish();
     flow.pages
@@ -240,6 +256,7 @@ fn pieces(
                         after: if i + 1 == count { below } else { 0 },
                         items,
                         with_next: false,
+                        keeps: false,
                         ends_page: false,
                     });
                 }
@@ -248,6 +265,8 @@ fn pieces(
         };
         let format = styles.layout(p);
         let space = |v: Option<u32>| v.unwrap_or(0) as i32 * TWIP;
+        let no_widows = format.widow_control;
+        let no_widows = no_widows.unwrap_or(styles.profile == Profile::Word);
         let lines = cache.lines(block, width, on_fill, fonts);
         let count = lines.len();
         for (i, line) in lines.into_iter().enumerate() {
@@ -265,9 +284,15 @@ fn pieces(
                 } else {
                     0
                 },
-                // Word leaves no first or last line of a paragraph alone on a page.
-                // shortcut: `widowControl`, `keepNext`, `keepLines` and `pageBreakBefore` are not read, use them when a document shows it
-                with_next: !line.ends_page && i + 1 < count && (i == 0 || i + 2 == count),
+                with_next: no_widows
+                    && !line.ends_page
+                    && i + 1 < count
+                    && (i == 0 || i + 2 == count),
+                keeps: !line.ends_page
+                    && match i + 1 < count {
+                        true => format.keep_lines == Some(true),
+                        false => format.keep_next == Some(true),
+                    },
                 ends_page: line.ends_page,
                 items: vec![Item::Line {
                     node: p.id,
@@ -462,6 +487,20 @@ fn row_height(cells: &[CellBox], fits: &[(usize, i32)], least: i32, room: i32) -
     (all().map(needed).fold(height, i32::max), is_open)
 }
 
+/// The least height of a row that can stand at the end of a page.
+fn least_start(row: &RowBox) -> i32 {
+    if row.keep_whole {
+        let fits = row.cells.iter();
+        let fits = fits.map(|c| fitting(&c.pieces, row.halves, i32::MAX, true));
+        return row_height(&row.cells, &fits.collect::<Vec<_>>(), row.least, i32::MAX).0;
+    }
+    let first = row.cells.iter().filter_map(|c| c.pieces.first());
+    let first = first.map(|p| p.before.saturating_add(p.height)).max();
+    first
+        .unwrap_or(0)
+        .saturating_add(row.halves.0 + row.halves.1)
+}
+
 /// How many pieces of a cell fit into `room`, and the height they take with half of the borders.
 fn fitting(pieces: &[Piece], halves: (i32, i32), room: i32, force: bool) -> (usize, i32) {
     let room = room.saturating_sub(halves.1);
@@ -642,16 +681,13 @@ impl Flow {
         }
     }
 
-    fn place(&mut self, pieces: Vec<Piece>) {
-        let mut is_kept = false;
+    /// `next` is the height that has to follow the last piece if that is kept with it.
+    fn place(&mut self, pieces: Vec<Piece>, next: i32) {
+        // Where the groups end that were last looked at.
+        let mut ends = [0; 2];
         for i in 0..pieces.len() {
             if self.is_ended {
                 self.new_page(false);
-            }
-            // Pieces that stay together move on together, unless even a whole page is too small.
-            let mut end = i;
-            while !is_kept && pieces[end].with_next && end + 1 < pieces.len() {
-                end += 1;
             }
             let height = |pieces: &[Piece]| {
                 let all = pieces.iter().fold(0i32, |a, p| {
@@ -661,16 +697,24 @@ impl Flow {
             };
             let room = self.bottom() - self.y;
             let page = self.bottom() - self.section.top as i32 * TWIP;
-            let group = height(&pieces[i..=end]);
-            let needed = if group <= page {
-                group
-            } else {
-                height(&pieces[i..=i])
-            };
+            let mut needed = height(&pieces[i..=i]);
+            // Pieces that stay together move on together, unless even a whole page is too small.
+            for (end, keeps) in ends.iter_mut().zip([false, true]) {
+                if i < *end {
+                    continue;
+                }
+                let is_open = |p: &Piece| p.with_next || (keeps && p.keeps);
+                let count = pieces[i..].iter().take_while(|p| is_open(p)).count();
+                *end = (i + count + 1).min(pieces.len());
+                let after = if i + count == pieces.len() { next } else { 0 };
+                let group = height(&pieces[i..*end]).saturating_add(after);
+                if group <= page {
+                    needed = needed.max(group);
+                }
+            }
             if needed > room && !self.at_top() {
                 self.new_page(true);
             }
-            is_kept = pieces[i].with_next;
 
             let piece = &pieces[i];
             // Word drops the space above a paragraph that moved to a new page.
@@ -900,6 +944,70 @@ mod tests {
         document.styles = Arc::new(styles);
         let larger = pages(&document, &mut fonts, &mut cache);
         assert_eq!(line(&larger, 3).unwrap().height, 2600);
+    }
+
+    #[test]
+    fn paragraphs_are_kept_together() {
+        let block = |id, lines: &str, format| {
+            let p = text(id, lines);
+            Block::Paragraph(Paragraph { format, ..p })
+        };
+        let plain = ParagraphFormat::default();
+        let next = ParagraphFormat {
+            keep_next: Some(true),
+            ..plain
+        };
+        let whole = ParagraphFormat {
+            keep_lines: Some(true),
+            ..plain
+        };
+        let all = |blocks| nodes(&lines(blocks, Styles::default()));
+        let three = || block(1, "a\na\na", plain);
+        let heading = |format| vec![three(), block(2, "h", format), block(3, "b\nb", plain)];
+        assert_eq!(all(heading(plain)), [vec![1, 1, 1, 2], vec![3, 3]]);
+        assert_eq!(all(heading(next)), [vec![1, 1, 1], vec![2, 3, 3]]);
+
+        let cell = Cell {
+            blocks: vec![Arc::new(block(3, "c", plain))],
+            span: 1,
+            continues: false,
+            align: CellAlign::Top,
+            margins: Default::default(),
+            borders: Default::default(),
+            fill: None,
+        };
+        let table = Block::Table(Table {
+            id: NodeId(9),
+            columns: vec![1000],
+            rows: vec![Row {
+                cells: vec![cell],
+                ..Row::default()
+            }],
+        });
+        let blocks = vec![three(), block(2, "h", next), table];
+        assert_eq!(all(blocks), [vec![1, 1, 1], vec![2, 3]]);
+
+        let long = |lines, format| vec![block(1, "a\na", plain), block(2, lines, format)];
+        let four = "b\nb\nb\nb";
+        assert_eq!(all(long(four, plain)), [vec![1, 1, 2, 2], vec![2, 2]]);
+        assert_eq!(all(long(four, whole)), [vec![1, 1], vec![2; 4]]);
+        // What needs more than a page is divided as usual.
+        let five = "b\nb\nb\nb\nb";
+        assert_eq!(all(long(five, whole)), [vec![1, 1, 2, 2], vec![2; 3]]);
+
+        let alone = ParagraphFormat {
+            widow_control: Some(false),
+            ..plain
+        };
+        let blocks = |format| vec![three(), block(2, "b\nb", format)];
+        assert_eq!(all(blocks(plain)), [vec![1; 3], vec![2; 2]]);
+        assert_eq!(all(blocks(alone)), [vec![1, 1, 1, 2], vec![2]]);
+        let breaks = ParagraphFormat {
+            page_break_before: Some(true),
+            ..plain
+        };
+        let blocks = vec![block(1, "a", breaks), block(2, "b", breaks)];
+        assert_eq!(all(blocks), [vec![1], vec![2]]);
     }
 
     #[test]

@@ -368,7 +368,7 @@ impl Shaped {
         let mut indent = twips(format.indent_left);
         let first = (format.first_line.unwrap_or(0) * TWIP).max(-indent);
         let edge = width - twips(format.indent_right);
-        let breaks = breaks(text);
+        let breaks = breaks(text, format.break_words == Some(true));
         let at = |i: usize| self.atoms.get(i).map_or(text.len(), |a| a.at);
 
         let mut lines: Vec<Line> = Vec::new();
@@ -603,14 +603,15 @@ fn may_hang(text: &str, i: usize) -> bool {
         && text[..i].chars().next_back().is_some_and(hangul)
 }
 
-/// Offsets at which a line may start. Korean words are kept whole, as Word does by default.
+/// Offsets at which a line may start. Korean words are kept whole, as Word does by default,
+/// unless `in_words` is set.
 /// Between Korean and Latin text a line may end, as in LibreOffice, but not after the slash of `a/b`.
-fn breaks(text: &str) -> Vec<usize> {
+fn breaks(text: &str, in_words: bool) -> Vec<usize> {
     let in_word = |i: usize| {
         let (Some(a), Some(b)) = (text[..i].chars().next_back(), text[i..].chars().next()) else {
             return false;
         };
-        (hangul(a) && hangul(b)) || (a == '/' && b.is_ascii_alphanumeric())
+        (!in_words && hangul(a) && hangul(b)) || (a == '/' && b.is_ascii_alphanumeric())
     };
     let segmenter = LineSegmenter::new_for_non_complex_scripts(Default::default());
     segmenter
@@ -667,6 +668,15 @@ mod tests {
             let lines = lines(text, width, ParagraphFormat::default());
             assert_eq!(cut(text, &lines), expected, "{text:?}");
         }
+        let in_words = ParagraphFormat {
+            break_words: Some(true),
+            ..ParagraphFormat::default()
+        };
+        let text = "가나 다라마 abc";
+        assert_eq!(
+            cut(text, &lines(text, 4000, in_words)),
+            ["가나 다", "라마 abc"]
+        );
     }
 
     #[test]

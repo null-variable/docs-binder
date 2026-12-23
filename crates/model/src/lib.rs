@@ -94,6 +94,15 @@ pub struct ParagraphFormat {
     /// Added to the left indent in the first line. Negative when the first line hangs out.
     pub first_line: Option<i32>,
     pub line_spacing: Option<LineSpacing>,
+    /// Stays on one page with the start of what follows.
+    pub keep_next: Option<bool>,
+    /// Is not divided between pages.
+    pub keep_lines: Option<bool>,
+    pub page_break_before: Option<bool>,
+    /// Leaves no first or last line alone on a page. `None` is what the profile does.
+    pub widow_control: Option<bool>,
+    /// Lines may end inside of Korean words.
+    pub break_words: Option<bool>,
 }
 
 impl ParagraphFormat {
@@ -107,6 +116,11 @@ impl ParagraphFormat {
             indent_right: over.indent_right.or(self.indent_right),
             first_line: over.first_line.or(self.first_line),
             line_spacing: over.line_spacing.or(self.line_spacing),
+            keep_next: over.keep_next.or(self.keep_next),
+            keep_lines: over.keep_lines.or(self.keep_lines),
+            page_break_before: over.page_break_before.or(self.page_break_before),
+            widow_control: over.widow_control.or(self.widow_control),
+            break_words: over.break_words.or(self.break_words),
         }
     }
 }

@@ -623,6 +623,7 @@ impl Format {
             indent_right: self.indent_right.map(twips).transpose()?,
             first_line: self.first_line.map(first_line).transpose()?,
             line_spacing: self.line_spacing.map(line_spacing).transpose()?,
+            ..ParagraphFormat::default()
         })
     }
 

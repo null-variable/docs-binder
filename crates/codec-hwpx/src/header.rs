@@ -350,6 +350,13 @@ fn paragraph_format(xml: &str, e: &Element) -> Result<ParagraphFormat, HwpxError
         Some("RIGHT") => Align::Right,
         _ => Align::Justify,
     };
+    let breaks = child(e, "breakSetting");
+    let setting = |name: &str| -> Result<Option<String>, HwpxError> {
+        Ok(breaks.map(|b| b.attr(xml, name)).transpose()?.flatten())
+    };
+    let on = |name: &str| -> Result<Option<bool>, HwpxError> {
+        Ok(setting(name)?.map(|v| v == "1" || v == "true"))
+    };
     Ok(ParagraphFormat {
         align: Some(align),
         space_before: length("prev")?,
@@ -359,6 +366,12 @@ fn paragraph_format(xml: &str, e: &Element) -> Result<ParagraphFormat, HwpxError
         indent_right: length("right")?,
         first_line: Some(first),
         line_spacing,
+        keep_next: on("keepWithNext")?,
+        keep_lines: on("keepLines")?,
+        page_break_before: on("pageBreakBefore")?,
+        widow_control: on("widowOrphan")?,
+        // Files of Hangul break lines inside of words with `KEEP_WORD` and between them with `BREAK_WORD`.
+        break_words: setting("breakNonLatinWord")?.map(|v| v == "KEEP_WORD"),
     })
 }
 
