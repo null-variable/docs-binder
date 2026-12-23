@@ -78,7 +78,11 @@ fn printed_words(characters: &[Character]) -> Vec<Word> {
     let mut words: Vec<Word> = Vec::new();
     let mut last: Option<&Character> = None;
     for c in characters {
-        if c.value.is_whitespace() || c.value.is_control() {
+        // pdfium adds line breaks even within a line. Real ones show as a jump.
+        if c.value.is_control() {
+            continue;
+        }
+        if c.value.is_whitespace() {
             last = None;
             continue;
         }
@@ -250,8 +254,8 @@ mod tests {
 
     #[test]
     fn words_are_matched_around_missing_ones() {
-        // "ab" and "cd" have no space between them, only a jump.
-        let characters: Vec<Character> = [('a', 0.), ('b', 5.), ('c', 40.), ('d', 45.)]
+        // "ab" and "cd" have no space between them, only a jump. The line break has no width.
+        let characters: Vec<Character> = [('a', 0.), ('\r', 5.), ('b', 5.), ('c', 40.), ('d', 45.)]
             .map(|(value, x)| Character {
                 value,
                 area: Area {
