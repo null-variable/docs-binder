@@ -2,13 +2,9 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use model::{Block, Border, CellAlign, Document, NodeId, Section, Styles, Table};
+use model::{Block, Border, CellAlign, Document, NodeId, Profile, Section, Styles, Table};
 
 use crate::{Line, TWIP, fonts::Fonts, paragraph};
-
-/// Room for half of a border. Cells meet in the middle of it, as in LibreOffice.
-// shortcut: this is right for the usual 1/2 pt, use the width of each border when wide ones move text visibly
-const HALF: i32 = 25;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Page {
@@ -62,6 +58,8 @@ struct Piece {
     height: i32,
     /// Part of the height that may hang over the end of a page.
     spare: i32,
+    /// Part of `spare` that is left out at the end of a cell.
+    cut: i32,
     after: i32,
     items: Vec<Item>,
     /// Stays on one page with the piece after it.
@@ -93,6 +91,8 @@ type Edge = (i32, i32, Border);
 
 struct RowBox {
     cells: Vec<CellBox>,
+    /// Room for half of the widest border above and below. Rows meet in the middle of it.
+    halves: (i32, i32),
     least: i32,
     is_header: bool,
     keep_whole: bool,
@@ -209,16 +209,20 @@ fn pieces(
                 // shortcut: rows of a table inside a cell are not split, split them when a document shows it
                 let rows = rows(t, styles, width, fonts, cache);
                 let count = rows.len();
+                let ends = rows.first().zip(rows.last());
+                let (above, below) = ends.map_or((0, 0), |(a, b)| (a.halves.0, b.halves.1));
                 for (i, mut row) in rows.into_iter().enumerate() {
                     // The rows may end up on different pages, so no text may reach into the next.
                     row.cells.iter_mut().for_each(|c| c.below = 0);
-                    let (mut items, front, height, _) = fill(row.cells, row.least, i32::MAX, true);
+                    let (mut items, front, height, _) =
+                        fill(row.cells, row.halves, row.least, i32::MAX, true);
                     items.extend(front);
                     out.push(Piece {
-                        before: if i == 0 { HALF } else { 0 },
+                        before: if i == 0 { above } else { 0 },
                         height,
                         spare: 0,
-                        after: if i + 1 == count { HALF } else { 0 },
+                        cut: 0,
+                        after: if i + 1 == count { below } else { 0 },
                         items,
                         with_next: false,
                         ends_page: false,
@@ -240,6 +244,7 @@ fn pieces(
                 },
                 height: line.height,
                 spare: line.spare,
+                cut: line.cut,
                 after: if i + 1 == count {
                     space(format.space_after)
                 } else {
@@ -334,6 +339,8 @@ fn rows(
                 first.before = first.before.saturating_add(side(margins.top));
             }
             if let Some(last) = pieces.last_mut() {
+                last.height -= last.cut;
+                last.spare -= last.cut;
                 last.after = last.after.saturating_add(side(margins.bottom));
             }
             cells.push(CellBox {
@@ -358,8 +365,17 @@ fn rows(
             });
             at += cell.span;
         }
+        let half = |line: usize| match styles.profile {
+            // Hangul draws borders over the cells.
+            Profile::Hwp => 0,
+            Profile::Word => {
+                let widths = lines[line].iter().flatten().map(|b| b.width as i32);
+                widths.max().unwrap_or(0) / 2
+            }
+        };
         out.push(RowBox {
             cells,
+            halves: (half(i), half(i + 1)),
             least: row.height.min(31680) as i32 * TWIP,
             is_header: row.is_header,
             keep_whole: row.keep_whole,
@@ -377,7 +393,10 @@ fn rows(
             at += cell.span;
         }
         let row = &out[i];
-        let fits = row.cells.iter().map(|c| fitting(&c.pieces, i32::MAX, true));
+        let fits = row
+            .cells
+            .iter()
+            .map(|c| fitting(&c.pieces, row.halves, i32::MAX, true));
         heights[i] = row_height(&row.cells, &fits.collect::<Vec<_>>(), row.least, i32::MAX).0;
     }
     out
@@ -426,9 +445,10 @@ fn row_height(cells: &[CellBox], fits: &[(usize, i32)], least: i32, room: i32) -
     (all().map(needed).fold(height, i32::max), is_open)
 }
 
-/// How many pieces of a cell fit into `room`, and the height they take with half of its top border.
-fn fitting(pieces: &[Piece], room: i32, force: bool) -> (usize, i32) {
-    let mut height = HALF;
+/// How many pieces of a cell fit into `room`, and the height they take with half of the borders.
+fn fitting(pieces: &[Piece], halves: (i32, i32), room: i32, force: bool) -> (usize, i32) {
+    let room = room.saturating_sub(halves.1);
+    let mut height = halves.0;
     for (i, piece) in pieces.iter().enumerate() {
         let end = height
             .saturating_add(piece.before)
@@ -438,11 +458,11 @@ fn fitting(pieces: &[Piece], room: i32, force: bool) -> (usize, i32) {
         let is_last = i > 0 && i + 1 == pieces.len();
         let needed = if is_last { below } else { end };
         if needed.saturating_sub(piece.spare) > room && !(force && i == 0) {
-            return (i, height);
+            return (i, height.saturating_add(halves.1));
         }
         height = below.min(room.max(end.saturating_sub(piece.spare)));
     }
-    (pieces.len(), height)
+    (pieces.len(), height.saturating_add(halves.1))
 }
 
 /// Draws as much of a row as fits. Returns the backgrounds, the items in front of them, their height
@@ -450,13 +470,14 @@ fn fitting(pieces: &[Piece], room: i32, force: bool) -> (usize, i32) {
 /// With `force`, every cell gets at least one piece.
 fn fill(
     cells: Vec<CellBox>,
+    halves: (i32, i32),
     least: i32,
     room: i32,
     force: bool,
 ) -> (Vec<Item>, Vec<Item>, i32, Option<Vec<CellBox>>) {
     let fits: Vec<_> = cells
         .iter()
-        .map(|c| fitting(&c.pieces, room, force))
+        .map(|c| fitting(&c.pieces, halves, room, force))
         .collect();
     let (height, is_open) = row_height(&cells, &fits, least, room);
     let is_split = cells.iter().zip(&fits).any(|(c, f)| f.0 < c.pieces.len());
@@ -469,7 +490,7 @@ fn fill(
             true => 0,
             false => height + if is_open { cell.below } else { 0 } - used,
         };
-        let mut y = HALF
+        let mut y = halves.0
             + match cell.align {
                 CellAlign::Top => 0,
                 CellAlign::Center => free / 2,
@@ -652,12 +673,15 @@ impl Flow {
         if self.is_ended {
             self.new_page(false);
         }
-        self.open_table();
+        let ends = rows.first().zip(rows.last());
+        let (above, below) = ends.map_or((0, 0), |(a, b)| (a.halves.0, b.halves.1));
+        self.open_table(above);
         let count = rows.iter().take_while(|r| r.is_header).count();
         let mut header = (Vec::new(), Vec::new());
         let mut header_height = 0i32;
         for row in &rows[..count] {
-            let (behind, items, height, _) = fill(row.cells.clone(), row.least, i32::MAX, true);
+            let (behind, items, height, _) =
+                fill(row.cells.clone(), row.halves, row.least, i32::MAX, true);
             let moved = |item: Item| item.moved(0, header_height);
             header.0.extend(behind.into_iter().map(moved));
             header.1.extend(items.into_iter().map(moved));
@@ -672,19 +696,24 @@ impl Flow {
             let header = (i >= count).then_some(&header);
             let mut cells = row.cells;
             let mut least = row.least;
+            let halves = row.halves;
+            // Without a repeated header, the row comes first on the next page.
+            let first = header.filter(|(_, items)| !items.is_empty());
+            let first = first.map_or(halves.0, |_| above);
             loop {
-                let room = self.bottom() - self.y;
-                let fits = |c: &CellBox| fitting(&c.pieces, room, false).0;
-                let is_whole = |c: &CellBox| fitting(&c.pieces, i32::MAX, false).1 <= room;
+                // The other half of the border below has to fit, too.
+                let room = self.bottom() - self.y - halves.1;
+                let fits = |c: &CellBox| fitting(&c.pieces, halves, room, false).0;
+                let is_whole = |c: &CellBox| fitting(&c.pieces, halves, i32::MAX, false).1 <= room;
                 let is_whole = least <= room && cells.iter().all(is_whole);
                 // Nothing may stay, or nothing would go on.
                 let is_stuck = cells.iter().any(|c| !c.pieces.is_empty() && fits(c) == 0)
                     || cells.iter().all(|c| fits(c) == c.pieces.len());
                 if !is_whole && (row.keep_whole || is_stuck) && !self.at_top() {
-                    self.next_table_page(header, header_height);
+                    self.next_table_page(header, header_height, first);
                     continue;
                 }
-                let (behind, items, height, left) = fill(cells, least, room, self.at_top());
+                let (behind, items, height, left) = fill(cells, halves, least, room, self.at_top());
                 self.draw_behind(behind);
                 self.draw(items);
                 self.y = self.y.saturating_add(height);
@@ -692,23 +721,23 @@ impl Flow {
                     Some(left) => (cells, least) = (left, 0),
                     None => break,
                 }
-                self.next_table_page(header, header_height);
+                self.next_table_page(header, header_height, first);
             }
         }
-        self.y = self.y.saturating_add(HALF);
+        self.y = self.y.saturating_add(below);
     }
 
     /// Leaves room for the upper half of the first border.
-    fn open_table(&mut self) {
+    fn open_table(&mut self, half: i32) {
         if self.at_top() {
-            self.start += HALF;
+            self.start += half;
         }
-        self.y = self.y.saturating_add(HALF);
+        self.y = self.y.saturating_add(half);
     }
 
-    fn next_table_page(&mut self, header: Option<&(Vec<Item>, Vec<Item>)>, height: i32) {
+    fn next_table_page(&mut self, header: Option<&(Vec<Item>, Vec<Item>)>, height: i32, half: i32) {
         self.new_page(true);
-        self.open_table();
+        self.open_table(half);
         if let Some((behind, items)) = header.filter(|(_, items)| !items.is_empty()) {
             self.draw_behind(behind.clone());
             self.draw(items.clone());
@@ -1003,8 +1032,8 @@ mod tests {
             })
         };
         // The page starts at 500 and each row is 2000 high. A line is 1300 high with 100 above it.
-        let first = 500 + 2 * HALF;
-        let used = HALF + 100 + 1300;
+        let first = 500;
+        let used = 100 + 1300;
         let expected = [
             (1, first + (4000 - used) / 2 + 100),
             (2, first + 2000 - used + 100),
@@ -1021,6 +1050,47 @@ mod tests {
         assert_eq!(nodes(&pages), [vec![5, 5, 1, 2], vec![4]]);
         let start = first + 2600;
         assert_eq!(pages[0][2].1, start + (2000 - used) / 2 + 100);
+    }
+
+    #[test]
+    fn wide_borders_move_text_except_in_hangul() {
+        let row = |id, above, below| {
+            let border = |width| Some(Border { width, color: 0 });
+            let cell = Cell {
+                blocks: vec![Arc::new(Block::Paragraph(text(id, "a")))],
+                span: 1,
+                continues: false,
+                align: CellAlign::Top,
+                margins: Default::default(),
+                borders: model::CellBorders {
+                    top: border(above),
+                    bottom: border(below),
+                    left: None,
+                    right: None,
+                },
+                fill: None,
+            };
+            Row {
+                cells: vec![cell],
+                ..Row::default()
+            }
+        };
+        let place = |profile| {
+            let table = Table {
+                id: NodeId(9),
+                columns: vec![1000],
+                rows: vec![row(1, 100, 300), row(2, 300, 100)],
+            };
+            let blocks = vec![Block::Table(table), Block::Paragraph(text(3, "b"))];
+            let styles = Styles {
+                profile,
+                ..Styles::default()
+            };
+            lines(blocks, styles)
+        };
+        // Lines are 1300 high in Word and 1000 in Hangul.
+        assert_eq!(place(Profile::Word), [[(1, 600), (2, 2200), (3, 3600)]]);
+        assert_eq!(place(Profile::Hwp), [[(1, 500), (2, 1500), (3, 2500)]]);
     }
 
     #[test]

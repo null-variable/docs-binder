@@ -32,6 +32,8 @@ pub struct Line {
     pub baseline: i32,
     /// Part of the height, below the text, that may hang over the end of a page.
     pub spare: i32,
+    /// Part of `spare` that the last line of a table cell does not get.
+    cut: i32,
     /// What follows goes on a new page.
     pub ends_page: bool,
     pub runs: Vec<GlyphRun>,
@@ -100,6 +102,8 @@ struct Run {
     strike: bool,
     ascent: i32,
     descent: i32,
+    /// Part of the ascent that is only there for East Asian fonts.
+    more: i32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -171,6 +175,7 @@ pub fn paragraph(p: &Paragraph, styles: &Styles, width: i32, fonts: &mut Fonts) 
     if let (Profile::Word, true, Some(id)) = (styles.profile, text.is_empty(), face) {
         let run = &mut shaped.runs[empty];
         (run.ascent, run.descent) = fonts.face(id).plain_extents(run.size);
+        run.more = 0;
     }
     shaped.lines(&text, &format, width, empty)
 }
@@ -210,6 +215,10 @@ impl Shaped {
             (Profile::Word, Some((id, fonts))) => fonts.face(*id).extents(size),
             (Profile::Word, None) => (size, size * 3 / 10),
         };
+        let more = match (self.profile, &face) {
+            (Profile::Word, Some((id, fonts))) => ascent - fonts.face(*id).plain_extents(size).0,
+            _ => 0,
+        };
         let (is_bold, is_italic) = face.as_ref().map_or((false, false), |(id, fonts)| {
             let face = fonts.face(*id);
             (face.is_bold, face.is_italic)
@@ -224,6 +233,7 @@ impl Shaped {
             strike: format.strike == Some(true),
             ascent,
             descent,
+            more,
         });
         self.runs.len() - 1
     }
@@ -363,7 +373,7 @@ impl Shaped {
             align(atoms, &mut placed, left, edge, format.align, is_last);
 
             let ends_page = atoms.last().is_some_and(|a| a.kind == Kind::PageBreak);
-            let (baseline, height, spare) = self.height(atoms, empty, format.line_spacing);
+            let (baseline, height, spare, cut) = self.height(atoms, empty, format.line_spacing);
             let room = (edge - left).max(0);
             let end_x = match (placed.last(), format.align.unwrap_or_default()) {
                 (Some((x, advance)), _) => x + advance,
@@ -377,6 +387,7 @@ impl Shaped {
                 height,
                 baseline,
                 spare,
+                cut,
                 ends_page,
                 runs: self.glyph_runs(atoms, &placed),
                 stops: stops.collect(),
@@ -390,13 +401,14 @@ impl Shaped {
         }
     }
 
-    /// Distance from the top to the baseline and to the bottom, and the room added below the text.
+    /// Distance from the top to the baseline and to the bottom, the room added below the text,
+    /// and the part of it that the last line of a table cell does not get.
     fn height(
         &self,
         atoms: &[Atom],
         empty: usize,
         spacing: Option<LineSpacing>,
-    ) -> (i32, i32, i32) {
+    ) -> (i32, i32, i32, i32) {
         let used = atoms.iter().map(|a| &self.runs[a.run]);
         let extents = used.map(|run| (run.ascent, run.descent));
         let (ascent, descent) = extents
@@ -412,15 +424,21 @@ impl Shaped {
             Some(LineSpacing::Exactly(v)) => {
                 // LibreOffice puts the baseline at four fifths of an exact height, whatever the font.
                 let height = v as i32 * TWIP;
-                return (height / 5 * 4, height, 0);
+                return (height / 5 * 4, height, 0, 0);
             }
         };
         // Word adds the room of a multiple below the text, and any other room above it.
-        let is_below = matches!(spacing, Some(LineSpacing::Multiple(_))) && height > single;
-        if is_below {
-            (ascent, height, height - single)
-        } else {
-            (height - descent, height, 0)
+        match spacing {
+            Some(LineSpacing::Multiple(v)) if height > single => {
+                // At the end of a cell LibreOffice multiplies the height without East Asian room.
+                let used = atoms.iter().map(|a| &self.runs[a.run]);
+                let plain = used.map(|run| run.ascent - run.more).max();
+                let plain = plain.unwrap_or(ascent - self.runs[empty].more) + descent;
+                let last = i64::from(plain / TWIP) * (i64::from(v) - 240) / 240;
+                let spare = height - single;
+                (ascent, height, spare, (spare - last as i32 * TWIP).max(0))
+            }
+            _ => (height - descent, height, 0, 0),
         }
     }
 
@@ -617,6 +635,30 @@ mod tests {
         assert_eq!((line.height, line.baseline), (1500, 1200));
         let tab = &lines("a\tb", 9000, ParagraphFormat::default())[0];
         assert_eq!(tab.runs[0].width, TAB + 500);
+    }
+
+    #[test]
+    fn the_end_of_a_cell_gets_no_multiple_of_east_asian_room() {
+        let run = Run {
+            face: None,
+            size: 1000,
+            embolden: false,
+            slant: false,
+            color: 0,
+            underline: false,
+            strike: false,
+            ascent: 1300,
+            descent: 200,
+            more: 300,
+        };
+        let shaped = Shaped {
+            runs: vec![run],
+            ..Shaped::default()
+        };
+        // Half of 1500 is added below the text, but only half of 1200 in the last line of a cell.
+        let height = |v| shaped.height(&[], 0, Some(LineSpacing::Multiple(v)));
+        assert_eq!(height(360), (1300, 2250, 750, 150));
+        assert_eq!(height(240), (1300, 1500, 0, 0));
     }
 
     #[test]
