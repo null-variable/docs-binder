@@ -237,6 +237,23 @@ pub struct Row {
     pub height: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Border {
+    /// In 1/100 pt.
+    pub width: u32,
+    /// 0xRRGGBB
+    pub color: u32,
+}
+
+/// Lines around a cell. Where two cells meet, the wider one is shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CellBorders {
+    pub top: Option<Border>,
+    pub right: Option<Border>,
+    pub bottom: Option<Border>,
+    pub left: Option<Border>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CellAlign {
     #[default]
@@ -275,6 +292,9 @@ pub struct Cell {
     pub continues: bool,
     pub align: CellAlign,
     pub margins: CellMargins,
+    pub borders: CellBorders,
+    /// Background as 0xRRGGBB.
+    pub fill: Option<u32>,
 }
 
 impl Table {

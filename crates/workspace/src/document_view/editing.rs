@@ -1435,6 +1435,8 @@ mod tests {
             continues: false,
             align: Default::default(),
             margins: Default::default(),
+            borders: Default::default(),
+            fill: None,
         };
         let table = Arc::new(Block::Table(Table {
             id: NodeId(2),

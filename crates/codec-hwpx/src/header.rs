@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use codec_opc::xml::{self, Element};
-use model::{Align, CharFormat, LineSpacing, ParagraphFormat};
+use model::{Align, Border, CellBorders, CharFormat, LineSpacing, ParagraphFormat};
 use quick_xml::escape::escape;
 
 use crate::{HwpxError, split};
@@ -18,6 +18,8 @@ pub struct Header {
     pub paragraphs: BTreeMap<String, ParagraphFormat>,
     /// Character format of each style.
     pub styles: BTreeMap<String, String>,
+    /// Lines and background of table cells.
+    pub fills: BTreeMap<String, (CellBorders, Option<u32>)>,
 }
 
 pub fn local<'a>(e: &Element<'a>) -> &'a str {
@@ -80,13 +82,55 @@ impl Header {
                 styles.insert(id, char);
             }
         }
+        let mut fills = BTreeMap::new();
+        for (id, e) in entries(&xml, &root, "borderFills")? {
+            fills.insert(id, border_fill(&xml, e)?);
+        }
         Ok(Self {
             chars,
             paragraphs,
             styles,
+            fills,
             xml,
         })
     }
+}
+
+fn color(value: &str) -> Option<u32> {
+    let color = u32::from_str_radix(value.strip_prefix('#')?, 16).ok()?;
+    (color <= 0xFF_FFFF).then_some(color)
+}
+
+// shortcut: double and dashed lines are drawn solid, diagonals, patterns and gradients are left out, draw them when a document needs it
+fn border_fill(xml: &str, e: &Element) -> Result<(CellBorders, Option<u32>), HwpxError> {
+    let side = |name: &str| -> Result<Option<Border>, HwpxError> {
+        let Some(line) = child(e, name) else {
+            return Ok(None);
+        };
+        if matches!(line.attr(xml, "type")?.as_deref(), None | Some("NONE")) {
+            return Ok(None);
+        }
+        let width = line.attr(xml, "width")?.unwrap_or_default();
+        let width = width.trim_end_matches("mm").trim().parse::<f32>();
+        // The widest line Hangul offers is 5 mm.
+        let width = width.unwrap_or(0.1).clamp(0.1, 5.) * 7200. / 25.4;
+        Ok(Some(Border {
+            width: width.round() as u32,
+            color: line
+                .attr(xml, "color")?
+                .and_then(|c| color(&c))
+                .unwrap_or(0),
+        }))
+    };
+    let borders = CellBorders {
+        top: side("topBorder")?,
+        right: side("rightBorder")?,
+        bottom: side("bottomBorder")?,
+        left: side("leftBorder")?,
+    };
+    let fill = find(e, "winBrush").map(|b| b.attr(xml, "faceColor"));
+    let fill = fill.transpose()?.flatten();
+    Ok((borders, fill.and_then(|c| color(&c))))
 }
 
 // shortcut: character width, letter spacing and superscripts are not read, add them to `CharFormat` when it is laid out
@@ -105,8 +149,7 @@ fn char_format(
         let id = value("fontRef", attr)?;
         Ok(id.and_then(|id| fonts.get(&(lang.to_owned(), id)).cloned()))
     };
-    let color = e.attr(xml, "textColor")?;
-    let color = color.and_then(|c| u32::from_str_radix(c.strip_prefix('#')?, 16).ok());
+    let color = e.attr(xml, "textColor")?.and_then(|c| color(&c));
     let height = e.attr(xml, "height")?.and_then(|h| h.parse::<u32>().ok());
     let strike = value("strikeout", "shape")?;
     Ok(CharFormat {
@@ -115,7 +158,7 @@ fn char_format(
         underline: Some(value("underline", "type")?.as_deref() == Some("BOTTOM")),
         // Hangul writes `3D` for text without a line through it.
         strike: Some(strike.is_some_and(|s| s != "NONE" && s != "3D")),
-        color: color.filter(|c| *c <= 0xFF_FFFF),
+        color,
         // At most the 4096 pt Hangul allows.
         half_points: height.map(|h| (h / 50).clamp(1, 8192)),
         latin_font: font("latin", "LATIN")?,
@@ -560,5 +603,28 @@ pub fn opening(xml: &str, e: &Element) -> String {
     match tag.strip_suffix("/>") {
         Some(tag) => format!("{tag}>"),
         None => tag.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_cell_borders_and_fills() {
+        let xml = r##"<h:borderFill id="1"><h:leftBorder type="NONE" width="0.1 mm" color="#000000"/>
+            <h:topBorder type="SOLID" width="0.4 mm" color="#315F97"/>
+            <c:fillBrush><c:winBrush faceColor="#DFE6F7"/></c:fillBrush></h:borderFill>"##;
+        let e = xml::parse(xml).unwrap();
+        let (borders, fill) = border_fill(xml, &e).unwrap();
+        let top = Border {
+            width: 113,
+            color: 0x315F97,
+        };
+        assert_eq!((borders.left, borders.top), (None, Some(top)));
+        assert_eq!(fill, Some(0xDFE6F7));
+        let plain = xml.replace("#DFE6F7", "none");
+        let e = xml::parse(&plain).unwrap();
+        assert_eq!(border_fill(&plain, &e).unwrap().1, None);
     }
 }

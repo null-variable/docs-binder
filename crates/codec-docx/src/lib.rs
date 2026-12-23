@@ -9,11 +9,11 @@ use codec_opc::{
     xml::{self, Element, XmlError},
 };
 use model::{
-    Block, Cell, CharFormat, Document, Inline, NodeId, OpaqueKind, Paragraph, ParagraphFormat, Row,
-    RunFormat, Table,
+    Block, Cell, CellAlign, CharFormat, Document, Inline, NodeId, OpaqueKind, Paragraph,
+    ParagraphFormat, Row, RunFormat, Table,
 };
 use quick_xml::escape::partial_escape;
-use styles::{StyleSheet, Theme};
+use styles::{StyleSheet, TableFormat, Theme};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DocxError {
@@ -147,6 +147,7 @@ fn read(xml: &str, sheet: StyleSheet) -> Result<Document, DocxError> {
         xml,
         w: prefix,
         next_id: 0,
+        table_layout: None,
         sheet,
     };
     let body = root
@@ -168,6 +169,8 @@ struct BlockReader<'a> {
     w: &'a str,
     next_id: u64,
     sheet: StyleSheet,
+    /// What the style of the table around says about paragraphs.
+    table_layout: Option<ParagraphFormat>,
 }
 
 impl<'a> BlockReader<'a> {
@@ -218,11 +221,21 @@ impl<'a> BlockReader<'a> {
         let mut rows = Vec::new();
         let mut found = Vec::new();
         self.find(element, &["tr"], &mut found);
-        for (_, row) in found {
+        let format = match element.child(&format!("{}tblPr", self.w)) {
+            Some(properties) => self.sheet.table(self.xml, self.w, properties)?,
+            None => TableFormat::default(),
+        };
+        let around = self.table_layout.replace(format.layout);
+        let count = found.len();
+        for (r, (_, row)) in found.into_iter().enumerate() {
+            let mut places = Vec::new();
+            self.find(row, &["tc"], &mut places);
+            let last = places.len();
             let mut cells = Vec::new();
-            self.find(row, &["tc"], &mut cells);
-            let cells = cells.into_iter().map(|(_, cell)| self.cell(cell));
-            let cells = cells.collect::<Result<_, _>>()?;
+            for (c, (_, cell)) in places.into_iter().enumerate() {
+                let outer = [r == 0, c + 1 == last, r + 1 == count, c == 0];
+                cells.push(self.cell(cell, &format, outer)?);
+            }
             let properties = row.child(&format!("{}trPr", self.w));
             let is_on = |name: &str| -> Result<bool, DocxError> {
                 let Some(e) = properties.and_then(|p| p.child(&format!("{}{name}", self.w))) else {
@@ -231,14 +244,31 @@ impl<'a> BlockReader<'a> {
                 let value = e.attr(self.xml, &format!("{}val", self.w))?;
                 Ok(styles::is_on(value.as_deref().unwrap_or("1")))
             };
+            // shortcut: rows of an exact height grow with their text, cut the text off when a document shows it
+            let height = properties.and_then(|p| p.child(&format!("{}trHeight", self.w)));
+            let value = |name: &str| -> Result<Option<String>, DocxError> {
+                let value = height.map(|e| e.attr(self.xml, &format!("{}{name}", self.w)));
+                Ok(value.transpose()?.flatten())
+            };
+            let is_exact = value("hRule")?.as_deref() == Some("exact");
+            let height = value("val")?.and_then(|v| v.parse::<u32>().ok());
+            // The file leaves out the margins and half of the borders, as LibreOffice reads it.
+            let around = |c: &Cell| {
+                let width = |b: Option<model::Border>| b.map_or(0, |b| b.width);
+                let borders = (width(c.borders.top) + width(c.borders.bottom)) / 10;
+                let margins = c.margins.top + c.margins.bottom;
+                borders + if is_exact { 0 } else { margins }
+            };
+            let more = cells.iter().map(around).max().unwrap_or(0);
+            let height = height.filter(|h| *h > 0).map_or(0, |h| h.min(31680) + more);
             rows.push(Row {
                 cells,
                 is_header: is_on("tblHeader")?,
                 keep_whole: is_on("cantSplit")?,
-                // shortcut: row heights, cell margins and vertical alignment are not read, read them with table styles
-                height: 0,
+                height,
             });
         }
+        self.table_layout = around;
         let mut columns = Vec::new();
         if let Some(grid) = element.child(&format!("{}tblGrid", self.w)) {
             for column in &grid.children {
@@ -252,7 +282,12 @@ impl<'a> BlockReader<'a> {
         Ok(Table { id, columns, rows })
     }
 
-    fn cell(&mut self, element: &Element) -> Result<Cell, DocxError> {
+    fn cell(
+        &mut self,
+        element: &Element,
+        table: &TableFormat,
+        outer: [bool; 4],
+    ) -> Result<Cell, DocxError> {
         let properties = element.child(&format!("{}tcPr", self.w));
         let value = |name: &str| -> Result<Option<Option<String>>, DocxError> {
             let e = properties.and_then(|p| p.child(&format!("{}{name}", self.w)));
@@ -261,13 +296,25 @@ impl<'a> BlockReader<'a> {
         };
         let span = value("gridSpan")?.flatten().and_then(|v| v.parse().ok());
         let merge = value("vMerge")?;
+        let align = match value("vAlign")?.flatten().as_deref() {
+            Some("center") => CellAlign::Center,
+            Some("bottom") => CellAlign::Bottom,
+            _ => CellAlign::Top,
+        };
+        let own = match properties {
+            Some(properties) => TableFormat::read(self.xml, self.w, properties)?,
+            None => TableFormat::default(),
+        };
+        let (borders, margins, fill) = table.cell(&own, outer);
         Ok(Cell {
             // Word allows at most 63 columns.
             span: span.unwrap_or(1).clamp(1, 63),
             continues: merge.is_some_and(|v| v.as_deref() != Some("restart")),
             blocks: self.blocks(element)?,
-            align: Default::default(),
-            margins: Default::default(),
+            align,
+            margins,
+            borders,
+            fill,
         })
     }
 
@@ -279,17 +326,27 @@ impl<'a> BlockReader<'a> {
             .map(|s| s.attr(self.xml, &format!("{}val", self.w)))
             .transpose()?
             .flatten();
-        if let Some(properties) = properties {
-            let layout = styles::paragraph_format(self.xml, self.w, properties)?;
-            if layout != ParagraphFormat::default() {
-                let own = &mut self.sheet.styles.own_layouts;
-                own.insert(element.span.start, layout);
-            }
-            if let Some(section) = properties.child(&format!("{}sectPr", self.w)) {
-                let section = styles::section(self.xml, self.w, section)?;
-                let sections = &mut self.sheet.styles.sections;
-                sections.insert(element.span.start, section);
-            }
+        let mut layout = match properties {
+            Some(properties) => styles::paragraph_format(self.xml, self.w, properties)?,
+            None => ParagraphFormat::default(),
+        };
+        // A table style wins over the document defaults, but not over the paragraph style.
+        if let Some(table) = self
+            .table_layout
+            .filter(|t| *t != ParagraphFormat::default())
+        {
+            let style = self.sheet.own_layouts.get(style.as_deref().unwrap_or(""));
+            layout = table.with(style.copied().unwrap_or_default()).with(layout);
+        }
+        if layout != ParagraphFormat::default() {
+            let own = &mut self.sheet.styles.own_layouts;
+            own.insert(element.span.start, layout);
+        }
+        let section = properties.and_then(|p| p.child(&format!("{}sectPr", self.w)));
+        if let Some(section) = section {
+            let section = styles::section(self.xml, self.w, section)?;
+            let sections = &mut self.sheet.styles.sections;
+            sections.insert(element.span.start, section);
         }
         let mut inlines = Vec::new();
         self.inlines(element, &mut inlines)?;
@@ -299,8 +356,7 @@ impl<'a> BlockReader<'a> {
             inlines,
             source: element.span.clone(),
             parent,
-            ends_section: properties
-                .is_some_and(|p| p.child(&format!("{}sectPr", self.w)).is_some()),
+            ends_section: section.is_some(),
             format: ParagraphFormat::default(),
         })
     }
@@ -1090,5 +1146,51 @@ mod tests {
             file.save(&document),
             Err(DocxError::InvalidCharacter(1))
         ));
+    }
+
+    #[test]
+    fn cells_take_the_format_of_their_table() {
+        let styles = r#"<w:styles xmlns:w="w">
+            <w:docDefaults><w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="259"/></w:pPr></w:pPrDefault></w:docDefaults>
+            <w:style w:type="paragraph" w:default="1" w:styleId="N"/>
+            <w:style w:type="paragraph" w:styleId="P"><w:pPr><w:spacing w:after="40"/></w:pPr></w:style>
+            <w:style w:type="table" w:default="1" w:styleId="T"><w:tblPr><w:tblCellMar><w:left w:w="50"/></w:tblCellMar></w:tblPr></w:style>
+            <w:style w:type="table" w:styleId="G"><w:basedOn w:val="T"/><w:pPr><w:spacing w:after="0"/></w:pPr>
+            <w:tblPr><w:tblBorders><w:top w:val="single" w:sz="8" w:color="FF0000"/><w:insideV w:val="single" w:sz="4" w:color="auto"/></w:tblBorders></w:tblPr></w:style>
+            </w:styles>"#;
+        let sheet = StyleSheet::read(styles, Theme::default()).unwrap();
+        let xml = r#"<w:document><w:body><w:tbl><w:tblPr><w:tblStyle w:val="G"/></w:tblPr><w:tr><w:trPr><w:trHeight w:val="600"/></w:trPr>
+            <w:tc><w:tcPr><w:tcBorders><w:top w:val="nil"/></w:tcBorders><w:shd w:val="clear" w:fill="D9E2F3"/><w:vAlign w:val="center"/></w:tcPr><w:p/></w:tc>
+            <w:tc><w:p><w:pPr><w:pStyle w:val="P"/></w:pPr></w:p></w:tc></w:tr></w:tbl><w:p/></w:body></w:document>"#;
+        let d = read(xml, sheet).unwrap();
+        let Block::Table(table) = &*d.blocks[0] else {
+            unreachable!();
+        };
+        // The top border of the second cell is 1 pt wide, half of it counts.
+        assert_eq!(table.rows[0].height, 610);
+        let border = |width, color| Some(model::Border { width, color });
+        let [a, b] = &table.rows[0].cells[..] else {
+            unreachable!();
+        };
+        assert_eq!((a.borders.top, a.borders.left), (None, None));
+        assert_eq!(
+            (a.borders.right, b.borders.left),
+            (border(50, 0), border(50, 0))
+        );
+        assert_eq!(
+            (b.borders.top, b.borders.right),
+            (border(100, 0xFF0000), None)
+        );
+        assert_eq!(
+            (a.fill, a.align, b.fill),
+            (Some(0xD9E2F3), CellAlign::Center, None)
+        );
+        assert_eq!((a.margins.left, a.margins.right), (50, 108));
+        // The table style wins over the defaults only.
+        let after = d
+            .paragraphs()
+            .into_iter()
+            .map(|p| d.styles.layout(p).space_after);
+        assert!(after.eq([Some(0), Some(40), Some(160)]));
     }
 }

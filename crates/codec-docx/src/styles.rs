@@ -5,7 +5,9 @@ use std::{
     sync::Arc,
 };
 
-use model::{Align, CharFormat, LineSpacing, ParagraphFormat, Styles};
+use model::{
+    Align, Border, CellBorders, CellMargins, CharFormat, LineSpacing, ParagraphFormat, Styles,
+};
 use quick_xml::escape::escape;
 
 use codec_opc::xml::{self, Element};
@@ -17,7 +19,124 @@ use crate::{DocxError, split};
 pub struct StyleSheet {
     pub styles: Styles,
     pub characters: BTreeMap<String, CharFormat>,
+    /// What paragraph styles set, without the document defaults.
+    pub own_layouts: BTreeMap<String, ParagraphFormat>,
+    pub tables: BTreeMap<String, TableFormat>,
+    /// For tables without a known style.
+    pub default_table: TableFormat,
     pub theme: Theme,
+}
+
+/// Formatting of a table or a cell. `None` leaves the value of the level below.
+// shortcut: formats of first rows, bands and so on (`tblStylePr`) and text formats of table styles are not read, resolve them when documents show such designs
+#[derive(Clone, Copy, Default)]
+pub struct TableFormat {
+    /// Top, right, bottom and left, then between rows and between columns.
+    borders: [Option<Option<Border>>; 6],
+    /// Top, right, bottom and left.
+    margins: [Option<u32>; 4],
+    fill: Option<Option<u32>>,
+    pub layout: ParagraphFormat,
+}
+
+impl TableFormat {
+    /// Reads `tblPr` or `tcPr`.
+    // shortcut: every line is drawn solid, draw double and dashed ones when a document needs it
+    pub fn read(xml: &str, w: &str, properties: &Element) -> Result<Self, DocxError> {
+        let find = |lists: [&str; 2], names: &[&str]| {
+            let mut lists = lists.iter();
+            let list = lists.find_map(|l| properties.child(&format!("{w}{l}")))?;
+            names.iter().find_map(|n| list.child(&format!("{w}{n}")))
+        };
+        let border = |names: &[&str]| -> Result<Option<Option<Border>>, DocxError> {
+            let Some(e) = find(["tblBorders", "tcBorders"], names) else {
+                return Ok(None);
+            };
+            let value = |name: &str| e.attr(xml, &format!("{w}{name}"));
+            if matches!(value("val")?.as_deref(), None | Some("nil" | "none")) {
+                return Ok(Some(None));
+            }
+            // In 1/8 pt, and Word draws 1/4 to 12 pt.
+            let eighths = value("sz")?.and_then(|v| v.parse::<u32>().ok());
+            Ok(Some(Some(Border {
+                width: eighths.unwrap_or(4).clamp(2, 96) * 25 / 2,
+                color: value("color")?.and_then(|c| hex(&c)).unwrap_or(0),
+            })))
+        };
+        let margin = |names: &[&str]| -> Result<Option<u32>, DocxError> {
+            let Some(e) = find(["tblCellMar", "tcMar"], names) else {
+                return Ok(None);
+            };
+            let width = e.attr(xml, &format!("{w}w"))?;
+            Ok(width
+                .and_then(|v| v.parse::<u32>().ok())
+                .map(|v| v.min(31680)))
+        };
+        let fill = match properties.child(&format!("{w}shd")) {
+            Some(e) => Some(e.attr(xml, &format!("{w}fill"))?.and_then(|c| hex(&c))),
+            None => None,
+        };
+        Ok(Self {
+            borders: [
+                border(&["top"])?,
+                border(&["right", "end"])?,
+                border(&["bottom"])?,
+                border(&["left", "start"])?,
+                border(&["insideH"])?,
+                border(&["insideV"])?,
+            ],
+            margins: [
+                margin(&["top"])?,
+                margin(&["right", "end"])?,
+                margin(&["bottom"])?,
+                margin(&["left", "start"])?,
+            ],
+            fill,
+            layout: ParagraphFormat::default(),
+        })
+    }
+
+    pub fn with(self, over: Self) -> Self {
+        Self {
+            borders: std::array::from_fn(|i| over.borders[i].or(self.borders[i])),
+            margins: std::array::from_fn(|i| over.margins[i].or(self.margins[i])),
+            fill: over.fill.or(self.fill),
+            layout: self.layout.with(over.layout),
+        }
+    }
+
+    /// What a cell shows. `outer` tells which of its sides are sides of the table, from the top
+    /// clockwise.
+    pub fn cell(&self, own: &Self, outer: [bool; 4]) -> (CellBorders, CellMargins, Option<u32>) {
+        let border = |side: usize| {
+            let inner = 4 + side % 2;
+            let table = self.borders[if outer[side] { side } else { inner }];
+            own.borders[side].or(table).flatten()
+        };
+        let margin = |side: usize| own.margins[side].or(self.margins[side]);
+        let usual = CellMargins::default();
+        (
+            CellBorders {
+                top: border(0),
+                right: border(1),
+                bottom: border(2),
+                left: border(3),
+            },
+            CellMargins {
+                top: margin(0).unwrap_or(usual.top),
+                right: margin(1).unwrap_or(usual.right),
+                bottom: margin(2).unwrap_or(usual.bottom),
+                left: margin(3).unwrap_or(usual.left),
+            },
+            own.fill.or(self.fill).flatten(),
+        )
+    }
+}
+
+/// A color as `RRGGBB`, not `auto`.
+fn hex(value: &str) -> Option<u32> {
+    let is_hex = value.len() == 6 && value.bytes().all(|b| b.is_ascii_hexdigit());
+    u32::from_str_radix(value, 16).ok().filter(|_| is_hex)
 }
 
 /// The fonts that `rFonts` can name through the theme.
@@ -84,9 +203,26 @@ struct Style {
     based_on: Option<String>,
     format: CharFormat,
     layout: ParagraphFormat,
+    table: TableFormat,
 }
 
 impl StyleSheet {
+    /// The format of a table: its style and what it sets itself.
+    pub fn table(
+        &self,
+        xml: &str,
+        w: &str,
+        properties: &Element,
+    ) -> Result<TableFormat, DocxError> {
+        let style = match properties.child(&format!("{w}tblStyle")) {
+            Some(e) => e.attr(xml, &format!("{w}val"))?,
+            None => None,
+        };
+        let style = style.and_then(|id| self.tables.get(&id));
+        let style = style.copied().unwrap_or(self.default_table);
+        Ok(style.with(TableFormat::read(xml, w, properties)?))
+    }
+
     pub fn read(xml: &str, theme: Theme) -> Result<Self, DocxError> {
         let root = xml::parse(xml)?;
         let w = split(root.name).0;
@@ -108,25 +244,29 @@ impl StyleSheet {
 
         let mut paragraphs = BTreeMap::new();
         let mut characters = BTreeMap::new();
+        let mut tables = BTreeMap::new();
         let mut default_id = None;
+        let mut default_table = None;
         for element in root.children.iter().filter(|e| e.name == name("style")) {
             let Some(id) = element.attr(xml, &name("styleId"))? else {
                 continue;
             };
+            let is_default = element.attr(xml, &name("default"))?;
+            let is_default = is_on(is_default.as_deref().unwrap_or("0"));
             let styles = match element.attr(xml, &name("type"))?.as_deref() {
                 Some("character") => &mut characters,
                 None | Some("paragraph") => {
-                    if is_on(
-                        element
-                            .attr(xml, &name("default"))?
-                            .as_deref()
-                            .unwrap_or("0"),
-                    ) {
+                    if is_default {
                         default_id = Some(id.clone());
                     }
                     &mut paragraphs
                 }
-                // shortcut: table styles are not read, resolve them when tables show their design
+                Some("table") => {
+                    if is_default {
+                        default_table = Some(id.clone());
+                    }
+                    &mut tables
+                }
                 _ => continue,
             };
             let based_on = match element.child(&name("basedOn")) {
@@ -141,20 +281,41 @@ impl StyleSheet {
                 Some(e) => paragraph_format(xml, w, e)?,
                 None => ParagraphFormat::default(),
             };
+            let mut table = TableFormat::default();
+            for part in ["tblPr", "tcPr"] {
+                if let Some(e) = element.child(&name(part)) {
+                    table = table.with(TableFormat::read(xml, w, e)?);
+                }
+            }
+            table.layout = layout;
             let style = Style {
                 based_on,
                 format,
                 layout,
+                table,
             };
             styles.insert(id, style);
         }
-        let layouts: BTreeMap<_, _> = paragraphs
+        let layouts = |base: ParagraphFormat| -> BTreeMap<_, _> {
+            let layouts = paragraphs.keys().map(|id| {
+                let chain = chain(&paragraphs, id).into_iter().map(|s| s.layout);
+                (id.clone(), chain.fold(base, ParagraphFormat::with))
+            });
+            layouts.collect()
+        };
+        let mut own_layouts = layouts(ParagraphFormat::default());
+        let layouts = layouts(default_layout);
+        // Paragraphs that name no style have the default one.
+        if let Some(own) = default_id.as_ref().and_then(|id| own_layouts.get(id)) {
+            own_layouts.insert(String::new(), *own);
+        }
+        let tables: BTreeMap<_, _> = tables
             .keys()
             .map(|id| {
-                let chain = chain(&paragraphs, id).into_iter().map(|s| s.layout);
+                let chain = chain(&tables, id).into_iter().map(|s| s.table);
                 (
                     id.clone(),
-                    chain.fold(default_layout, ParagraphFormat::with),
+                    chain.fold(TableFormat::default(), TableFormat::with),
                 )
             })
             .collect();
@@ -180,6 +341,11 @@ impl StyleSheet {
                 ..Styles::default()
             },
             characters: resolved(&characters, CharFormat::default()),
+            own_layouts,
+            default_table: default_table
+                .and_then(|id| tables.get(&id).copied())
+                .unwrap_or_default(),
+            tables,
             theme,
         })
     }

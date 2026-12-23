@@ -87,6 +87,9 @@ STYLES = f"""<w:styles xmlns:w="{W}"><w:docDefaults><w:rPrDefault><w:rPr>
 <w:pPr><w:spacing w:before="160"/></w:pPr><w:rPr><w:color w:val="0F4761"/><w:sz w:val="32"/></w:rPr></w:style>
 <w:style w:type="paragraph" w:styleId="Quote"><w:name w:val="Quote"/><w:basedOn w:val="Normal"/>
 <w:pPr><w:ind w:left="720" w:right="720"/><w:jc w:val="center"/></w:pPr><w:rPr><w:i/></w:rPr></w:style>
+<w:style w:type="table" w:styleId="Lines"><w:name w:val="Lines"/><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>
+<w:tblPr><w:tblBorders><w:top w:val="single" w:sz="12" w:space="0" w:color="315F97"/><w:bottom w:val="single" w:sz="12" w:space="0" w:color="315F97"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="A6A6A6"/></w:tblBorders>
+<w:tblCellMar><w:top w:w="60" w:type="dxa"/><w:left w:w="140" w:type="dxa"/><w:bottom w:w="60" w:type="dxa"/><w:right w:w="140" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style>
 </w:styles>"""
 
 
@@ -151,6 +154,11 @@ FILES = {
             row([cell("", 3000, "<w:vMerge/>"), cell("b", 3000), cell("c", 3000)]),
         ],
     )
+    + p("After"),
+    "table-styled": '<w:tbl><w:tblPr><w:tblStyle w:val="Lines"/><w:tblW w:w="9000" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="6000"/></w:tblGrid>'
+    + row([cell("Item", 3000, '<w:shd w:val="clear" w:color="auto" w:fill="D9E2F3"/><w:vAlign w:val="center"/>'), cell("내용", 6000, '<w:shd w:val="clear" w:color="auto" w:fill="D9E2F3"/><w:vAlign w:val="bottom"/>')], '<w:trHeight w:val="800"/>')
+    + "".join(row([cell(str(i), 3000, '<w:vAlign w:val="center"/>'), cell(MIXED, 6000)]) for i in range(1, 5))
+    + "</w:tbl>"
     + p("After"),
     "table-aligned": table((4500, 4500), [row([cell(p("center", jc("center")), 4500), cell(p("오른쪽", jc("right")), 4500)])] * 5) + p("After"),
     "official-letter": p(r("협조 요청", "<w:b/>" + size(20)), jc("center")) + p("수신: 각 부서장") + p("제목: 2026년 예산 자료 제출 협조 요청") + paragraphs(KOREAN, 3, jc("both")) + simple_table((2000, 7000), [("제출 기한", "2026. 12. 31."), ("제출 방법", "전자 문서")]) + p("끝.", jc("right")),

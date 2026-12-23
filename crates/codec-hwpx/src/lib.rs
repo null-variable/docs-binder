@@ -518,6 +518,9 @@ impl Reader<'_> {
                     Some("BOTTOM") => CellAlign::Bottom,
                     _ => CellAlign::Top,
                 };
+                let look = cell.attr(xml, "borderFillIDRef")?;
+                let look = look.and_then(|id| self.header.fills.get(&id).copied());
+                let (borders, fill) = look.unwrap_or_default();
                 headers[r] &= cell.attr(xml, "header")?.as_deref() == Some("1");
                 let mut blocks = Vec::new();
                 for list in cell.children.iter().filter(|c| local(c) == "subList") {
@@ -531,6 +534,8 @@ impl Reader<'_> {
                     continues: true,
                     align,
                     margins,
+                    borders,
+                    fill,
                 };
                 for row in grid.iter_mut().skip(r + 1).take(height - 1) {
                     row.entry(at).or_insert_with(|| below.clone());
@@ -541,6 +546,8 @@ impl Reader<'_> {
                     continues: false,
                     align,
                     margins,
+                    borders,
+                    fill,
                 };
                 if grid[r].insert(at, cell).is_some_and(|c| !c.continues) {
                     return Err(HwpxError::Malformed("two table cells are in one place"));
@@ -561,6 +568,8 @@ impl Reader<'_> {
                         continues: false,
                         align: CellAlign::Top,
                         margins: inner,
+                        borders: Default::default(),
+                        fill: None,
                     });
                 }
                 end = end.max(at) + cell.span;
