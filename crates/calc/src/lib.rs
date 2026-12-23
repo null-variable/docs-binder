@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use model::grid::{Area, At, Cell, MAX_COLUMNS, MAX_ROWS, Place, Value, Workbook};
 
-pub use edit::{Editor, InputError, editable};
+pub use edit::{Editor, InputError, Step, editable};
 pub use evaluate::{FUNCTIONS, evaluate};
 pub use format::{Shown, show};
 pub use parse::{Expr, Operator, ParseError, parse};

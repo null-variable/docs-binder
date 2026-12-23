@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use model::grid::{Cell, CellError, Formula, Place, Value, Workbook};
+use model::grid::{Cell, CellError, Formula, MAX_COLUMNS, MAX_ROWS, Place, Value, Workbook};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     Expr, FUNCTIONS, Graph, evaluate,
@@ -29,6 +30,16 @@ pub enum InputError {
     Circular,
     #[error("This is too long for a cell.")]
     TooLong,
+    #[error("This cell does not exist.")]
+    Missing,
+}
+
+/// A change by the user. The same steps on the same workbook always lead to the same state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Step {
+    Enter(Vec<(Place, String)>),
+    Undo,
+    Redo,
 }
 
 /// A workbook with the states to go back to. States share the cells that are the same.
@@ -54,12 +65,31 @@ impl Editor {
         &self.book
     }
 
+    /// Returns whether anything has changed.
+    pub fn run(&mut self, step: &Step) -> Result<bool, InputError> {
+        let before = self.book.clone();
+        match step {
+            Step::Enter(edits) => self.enter(edits)?,
+            Step::Undo => {
+                self.undo();
+            }
+            Step::Redo => {
+                self.redo();
+            }
+        }
+        Ok(!Arc::ptr_eq(&before, &self.book))
+    }
+
     /// Puts typed text into cells as one step. Changes all of them or none.
     pub fn enter(&mut self, edits: &[(Place, String)]) -> Result<(), InputError> {
         let mut book = Workbook::clone(&self.book);
         let mut changed = Vec::new();
         let mut has_new_formulas = false;
         for (place, text) in edits {
+            let is_on_sheet = place.at.row < MAX_ROWS && place.at.column < MAX_COLUMNS;
+            if !is_on_sheet || place.sheet >= book.sheets.len() {
+                return Err(InputError::Missing);
+            }
             if *text == editable(&book, *place) {
                 continue;
             }
@@ -435,5 +465,11 @@ mod tests {
         assert_eq!(editor.enter(&edits), Err(InputError::Locked));
         assert_eq!(editor.book.sheets[0].value(place(0, 0).at), Value::Empty);
         assert!(editor.enter(&edits[..1]).is_ok());
+        let mut elsewhere = place(0, 0);
+        elsewhere.sheet = 1;
+        for at in [elsewhere, place(MAX_ROWS, 0), place(0, MAX_COLUMNS)] {
+            let step = Step::Enter(vec![(at, "1".into())]);
+            assert_eq!(editor.run(&step), Err(InputError::Missing));
+        }
     }
 }

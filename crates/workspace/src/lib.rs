@@ -15,7 +15,6 @@ use std::{
 };
 
 use codec_pdf::Pdf;
-use codec_xlsx::Xlsx;
 use commands::{OpenDocument, Session};
 use document_view::DocumentView;
 use engine::Origin;
@@ -25,7 +24,7 @@ use gpui::{
     Menu, MenuItem, PathPromptOptions, PromptLevel, Render, TitlebarOptions, Window, WindowBounds,
     WindowOptions, actions, px, size,
 };
-use grid_view::GridView;
+use grid_view::{GridView, WorkbookFile};
 use pdf_view::PdfView;
 
 // shortcut: UI text is English only, move it to Fluent messages when the Korean UI is added
@@ -420,7 +419,7 @@ enum Opened {
     /// With something to tell the user about it.
     Document(Box<OpenDocument>, Option<String>),
     Pdf(Box<Pdf>),
-    Workbook(Box<Xlsx>, PathBuf),
+    Workbook(Box<WorkbookFile>),
 }
 
 /// Goes by the content of the file, not by its extension.
@@ -435,21 +434,18 @@ fn read_file(path: PathBuf) -> Result<Opened, String> {
         let pdf = Pdf::open(bytes).map_err(|e| e.to_string())?;
         return Ok(Opened::Pdf(Box::new(pdf)));
     }
+    let journals = dirs::data_local_dir().map(|data| data.join("docs-binder/journals"));
     let bytes = fs::read(&path).map_err(|e| e.to_string())?;
     if codec_xlsx::is_workbook(bytes.clone()) {
-        let file = Xlsx::open(bytes).map_err(|e| e.to_string())?;
-        if file.book().sheets.is_empty() {
-            return Err("the workbook has no sheets".into());
-        }
-        return Ok(Opened::Workbook(Box::new(file), path));
+        let file = WorkbookFile::read(path, bytes, journals.as_deref())?;
+        return Ok(Opened::Workbook(Box::new(file)));
     }
     drop(bytes);
-    let Some(data) = dirs::data_local_dir() else {
+    let Some(journals) = journals else {
         let document = OpenDocument::read(path).map_err(|e| e.to_string())?;
         let notice = document_view::not_recorded("no user data directory");
         return Ok(Opened::Document(Box::new(document), Some(notice)));
     };
-    let journals = data.join("docs-binder/journals");
     let (document, recovered) =
         OpenDocument::recover(path, &journals).map_err(|e| e.to_string())?;
     let notice = match recovered {
@@ -514,9 +510,9 @@ async fn open_all(files: Vec<PathBuf>, session: SharedSession, cx: &mut AsyncApp
                 })
                 .await
             }
-            Ok(Opened::Workbook(file, path)) => {
+            Ok(Opened::Workbook(file)) => {
                 show(cx, move |window, cx| {
-                    cx.new(|cx| GridView::open(*file, path, window, cx))
+                    cx.new(|cx| GridView::open(*file, window, cx))
                 })
                 .await
             }
@@ -568,6 +564,12 @@ fn quit(session: SharedSession, cx: &mut App) {
         let leave = move |cx: &mut App| {
             for document in lock(&session).documents.values_mut() {
                 document.store.discard_journal();
+            }
+            for window in cx.windows() {
+                if let Some(window) = window.downcast::<GridView>() {
+                    // Fails only for a window that is closing.
+                    let _ = window.update(cx, |view, _, _| view.discard_journal());
+                }
             }
             cx.quit();
         };

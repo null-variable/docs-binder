@@ -418,7 +418,7 @@ mod tests {
     /// Lets go of the lock like a crash, without the cleanup of a normal end.
     fn crash(mut s: Store) {
         if let Some(journal) = &mut s.journal {
-            journal.append(Journal::line(&[]));
+            journal.append(Journal::line::<Op>(&[]));
         }
     }
 

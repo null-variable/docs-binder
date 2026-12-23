@@ -2,13 +2,15 @@
 
 use std::{
     collections::BTreeSet,
+    fs,
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
 
-use calc::editable;
+use calc::{Editor, Step, editable};
 use codec_xlsx::Xlsx;
+use engine::Journal;
 use gpui::{
     Bounds, Context, EntityInputHandler, IntoElement, MouseButton, Pixels, Point, PromptLevel,
     UTF16Selection, Window, div, prelude::*, px, rgb,
@@ -20,10 +22,57 @@ use super::{Axis, COLUMN_HEADER, GridView, ROW_HEADER, bounds};
 use crate::document_view::{
     ACCENT, SURFACE, TEXT,
     editing::{from_utf16, to_utf16},
+    not_recorded,
 };
 
 /// Edits are calculated at once, so a larger one would hold up the window.
 const MAX_EDITED: usize = 100_000;
+
+/// A workbook that was read, with the changes that were not saved the last time.
+pub struct WorkbookFile {
+    file: Xlsx,
+    path: PathBuf,
+    editor: Editor,
+    /// Or why changes are not recorded.
+    journal: Result<Journal, String>,
+    is_recovered: bool,
+}
+
+impl WorkbookFile {
+    /// Calculates recovered changes again, so keep it off the main thread.
+    pub fn read(path: PathBuf, bytes: Vec<u8>, journals: Option<&Path>) -> Result<Self, String> {
+        let journal = match journals {
+            Some(dir) => fs::canonicalize(&path)
+                .and_then(|full| Journal::open::<Step>(dir, &full, &bytes))
+                .map_err(|e| e.to_string()),
+            None => Err("no user data directory".into()),
+        };
+        let file = Xlsx::open(bytes).map_err(|e| e.to_string())?;
+        if file.book().sheets.is_empty() {
+            return Err("the workbook has no sheets".into());
+        }
+        let book = file.book().clone();
+        let replayed = journal.and_then(|(journal, steps)| {
+            let mut editor = Editor::new(book.clone());
+            for step in &steps {
+                // Dropping the journal keeps its file, as it holds unsaved changes.
+                editor.run(step).map_err(|e| e.to_string())?;
+            }
+            Ok((journal, editor))
+        });
+        let (journal, editor) = match replayed {
+            Ok((journal, editor)) => (Ok(journal), editor),
+            Err(e) => (Err(e), Editor::new(book.clone())),
+        };
+        Ok(Self {
+            is_recovered: !Arc::ptr_eq(editor.book(), &book),
+            file,
+            path,
+            editor,
+            journal,
+        })
+    }
+}
 
 /// The file that copies are made from.
 pub(super) struct Original {
@@ -98,9 +147,19 @@ fn pasted(text: &str) -> Vec<Vec<String>> {
 }
 
 impl GridView {
-    pub fn open(file: Xlsx, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn open(opened: WorkbookFile, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let WorkbookFile { file, path, .. } = opened;
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let mut this = Self::new(file.book().clone(), &name, window, cx);
+        this.editor = opened.editor;
+        match opened.journal {
+            Ok(journal) => this.journal = Some(journal),
+            Err(e) => this.unrecorded = Some(not_recorded(e).into()),
+        }
+        if opened.is_recovered {
+            let message = "Recovered changes that were not saved. Undo removes them one by one.";
+            this.message = Some(message.into());
+        }
         this.original = Some(Original {
             file: Arc::new(Mutex::new(file)),
             path,
@@ -172,7 +231,7 @@ impl GridView {
         input.marked = None;
         let text = input.text.clone();
         let place = self.cell_place(self.active());
-        let is_entered = self.enter(&[(place, text)], cx);
+        let is_entered = self.enter(vec![(place, text)], cx);
         if is_entered {
             self.input = None;
         }
@@ -190,18 +249,43 @@ impl GridView {
     }
 
     // shortcut: calculates on the main thread, move it to the background when workbooks with very many formulas get slow to edit
-    fn enter(&mut self, edits: &[(Place, String)], cx: &mut Context<Self>) -> bool {
-        let before = self.editor.book().clone();
-        if let Err(e) = self.editor.enter(edits) {
-            self.tell(e.to_string(), cx);
-            return false;
-        }
+    fn enter(&mut self, edits: Vec<(Place, String)>, cx: &mut Context<Self>) -> bool {
+        let step = Step::Enter(edits);
+        let has_changed = match self.editor.run(&step) {
+            Ok(has_changed) => has_changed,
+            Err(e) => {
+                self.tell(e.to_string(), cx);
+                return false;
+            }
+        };
         self.message = None;
-        if !Arc::ptr_eq(&before, self.editor.book()) {
+        if has_changed {
             self.version += 1;
+            self.record(&step);
         }
         cx.notify();
         true
+    }
+
+    fn record(&mut self, step: &Step) {
+        if let Some(journal) = &mut self.journal {
+            journal.append(Journal::line(std::slice::from_ref(step)));
+        }
+        self.check_journal();
+    }
+
+    fn check_journal(&mut self) {
+        let error = self.journal.as_mut().and_then(Journal::take_error);
+        if let Some(e) = error {
+            self.unrecorded = Some(not_recorded(e).into());
+        }
+    }
+
+    /// Gives up unsaved changes, so that they are not recovered later.
+    pub(crate) fn discard_journal(&mut self) {
+        if let Some(journal) = self.journal.take() {
+            journal.discard();
+        }
     }
 
     pub(super) fn undo(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -209,14 +293,11 @@ impl GridView {
             return self.cancel(cx);
         }
         let before = self.editor.book().clone();
-        let has_changed = if forward {
-            self.editor.redo()
-        } else {
-            self.editor.undo()
-        };
-        if !has_changed {
+        let step = if forward { Step::Redo } else { Step::Undo };
+        if self.editor.run(&step) != Ok(true) {
             return;
         }
+        self.record(&step);
         self.version += 1;
         self.message = None;
         // The change may be on a sheet that is not shown.
@@ -305,7 +386,7 @@ impl GridView {
         let edits: Vec<_> = edits
             .map(|at| (self.cell_place(at), String::new()))
             .collect();
-        self.enter(&edits, cx);
+        self.enter(edits, cx);
     }
 
     // shortcut: cells are pasted as the text they show, add a format of our own when formulas and styles are to be copied
@@ -336,7 +417,7 @@ impl GridView {
                 }
             }
         }
-        self.enter(&edits, cx);
+        self.enter(edits, cx);
     }
 
     pub(crate) fn is_modified(&self) -> bool {
@@ -382,7 +463,14 @@ impl GridView {
                     original.is_saving = false;
                     if let Ok(path) = result {
                         original.copy = Some(path);
+                        // Changes made while saving are not in the copy.
+                        if Arc::ptr_eq(&book, this.editor.book())
+                            && let Some(journal) = &mut this.journal
+                        {
+                            journal.mark_saved();
+                        }
                         this.saved = book;
+                        this.check_journal();
                     }
                 }
                 this.tell(message, cx);
@@ -394,8 +482,10 @@ impl GridView {
     pub(super) fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.finish(cx);
         if !self.is_modified() {
+            self.discard_journal();
             return true;
         }
+        let view = cx.weak_entity();
         let answer = window.prompt(
             PromptLevel::Warning,
             "Close without saving?",
@@ -407,7 +497,10 @@ impl GridView {
             .spawn(cx, async move |cx| {
                 if answer.await == Ok(0) {
                     // Fails only when the window is already gone.
-                    let _ = cx.update(|window, _| window.remove_window());
+                    let _ = cx.update(|window, cx| {
+                        let _ = view.update(cx, |this, _| this.discard_journal());
+                        window.remove_window();
+                    });
                 }
             })
             .detach();
@@ -581,10 +674,7 @@ mod tests {
     use super::*;
     use crate::{SaveCopy, bind_keys};
     use gpui::{ClipboardItem, TestAppContext, VisualTestContext};
-    use std::{
-        fs,
-        io::{Cursor, Write},
-    };
+    use std::io::{Cursor, Write};
     use zip::{ZipWriter, write::SimpleFileOptions};
 
     #[test]
@@ -630,9 +720,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.xlsx");
         fs::write(&path, file()).unwrap();
-        let xlsx = Xlsx::open(file()).unwrap();
-        let (view, cx) =
-            cx.add_window_view(|window, cx| GridView::open(xlsx, path.clone(), window, cx));
+        let opened = WorkbookFile::read(path.clone(), file(), None).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| GridView::open(opened, window, cx));
         cx.run_until_parked();
         let value = |cx: &mut VisualTestContext, row, column| {
             view.read_with(cx, |v, _| v.sheet().value(At { row, column }))
@@ -702,5 +791,58 @@ mod tests {
         assert_eq!(sheet.value(At { row: 0, column: 1 }), Value::Number(30.));
         assert_eq!(sheet.value(At { row: 1, column: 0 }), text("한"));
         assert_eq!(sheet.formulas[&At { row: 2, column: 1 }].written(), "A1+1");
+    }
+
+    #[gpui::test]
+    fn only_unsaved_changes_are_recovered(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.xlsx");
+        fs::write(&path, file()).unwrap();
+        let journals = dir.path().join("journals");
+        let read = || WorkbookFile::read(path.clone(), file(), Some(&journals)).unwrap();
+        let count = || fs::read_dir(&journals).unwrap().count();
+        // A crash leaves the file of the journal as it is.
+        let crash = |view: &gpui::Entity<GridView>, cx: &mut VisualTestContext| {
+            view.update(cx, |v, _| drop(v.journal.take()));
+        };
+        let value = |view: &gpui::Entity<GridView>, cx: &mut VisualTestContext, row, column| {
+            view.read_with(cx, |v, _| v.sheet().value(At { row, column }))
+        };
+
+        let opened = read();
+        assert!(!opened.is_recovered);
+        let (view, cx) = cx.add_window_view(|window, cx| GridView::open(opened, window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("5 enter 7 enter secondary-z");
+        crash(&view, cx);
+
+        let opened = read();
+        assert!(opened.is_recovered);
+        let (view, cx) = cx.add_window_view(|window, cx| GridView::open(opened, window, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(v.is_modified() && v.message.is_some() && v.unrecorded.is_none());
+        });
+        assert_eq!(value(&view, cx, 0, 1), Value::Number(10.));
+        assert_eq!(value(&view, cx, 1, 0), Value::Empty);
+        cx.simulate_keystrokes("secondary-shift-z");
+        assert_eq!(value(&view, cx, 1, 0), Value::Number(7.));
+        cx.dispatch_action(SaveCopy);
+        cx.run_until_parked();
+        crash(&view, cx);
+        assert_eq!(count(), 0);
+
+        let opened = read();
+        assert!(!opened.is_recovered);
+        let (view, cx) = cx.add_window_view(|window, cx| GridView::open(opened, window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("9 enter");
+        assert_eq!(value(&view, cx, 0, 1), Value::Number(18.));
+        assert!(!cx.simulate_close());
+        assert_eq!(count(), 1);
+        cx.simulate_prompt_answer("Close Without Saving");
+        cx.run_until_parked();
+        assert_eq!(count(), 0);
     }
 }

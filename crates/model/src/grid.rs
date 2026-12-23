@@ -7,6 +7,8 @@ use std::{
     sync::Arc,
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::{Align, CharFormat};
 
 pub const MAX_ROWS: u32 = 1_048_576;
@@ -16,7 +18,7 @@ const BLOCK: u32 = 1024;
 
 /// Position of a cell, counted from 0.
 // shortcut: rows and columns have no ids of their own, add them with inserting and deleting rows
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct At {
     pub row: u32,
     pub column: u32,
@@ -40,7 +42,7 @@ pub fn column_name(mut column: u32) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Place {
     pub sheet: usize,
     pub at: At,

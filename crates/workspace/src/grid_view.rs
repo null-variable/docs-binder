@@ -3,9 +3,12 @@
 
 mod input;
 
+pub use input::WorkbookFile;
+
 use std::{collections::HashSet, sync::Arc};
 
 use calc::Editor;
+use engine::Journal;
 use gpui::{
     BorderStyle, Bounds, ClickEvent, ClipboardItem, ContentMask, Context, Corners,
     ElementInputHandler, FocusHandle, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -147,6 +150,9 @@ pub struct GridView {
     saved: Arc<Workbook>,
     original: Option<input::Original>,
     input: Option<input::Input>,
+    journal: Option<Journal>,
+    /// Why changes cannot be recovered after a crash. Stays in view, unlike `message`.
+    unrecorded: Option<SharedString>,
     /// Counts the states of the workbook, as each has its own tiles.
     // shortcut: an edit draws all visible tiles again, give blocks their own version when that gets slow
     version: u64,
@@ -234,6 +240,8 @@ impl GridView {
             saved: book,
             original: None,
             input: None,
+            journal: None,
+            unrecorded: None,
             version: 0,
             drawn: 0,
             id: next_id(),
@@ -752,6 +760,15 @@ impl Render for GridView {
                     .truncate()
                     .child(self.message.clone().unwrap_or(content.clone())),
             )
+            .when_some(self.unrecorded.clone(), |bar, text| {
+                bar.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(MUTED))
+                        .child(text),
+                )
+            })
             .when(outdated > 0, |bar| {
                 let text = format!("Results that could not be updated: {outdated}");
                 bar.child(div().flex_none().text_color(rgb(MUTED)).child(text))

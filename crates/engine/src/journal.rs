@@ -1,4 +1,5 @@
-//! Keeps committed ops on disk, so that a crash does not lose what was not saved.
+//! Keeps changes on disk, so that a crash does not lose what was not saved. They are ops for
+//! documents and steps for workbooks.
 
 use std::{
     fs::{self, DirBuilder, File, OpenOptions, TryLockError},
@@ -6,11 +7,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use model::{EditError, Op};
-use serde::{Deserialize, Serialize};
+use model::EditError;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
-/// Raise it when `Op` or the way codecs number paragraphs changes, so that old journals are not replayed.
+/// Raise it when `Op`, the way codecs number paragraphs or what typing into cells does changes, so
+/// that old journals are not replayed.
 const FORMAT: u32 = 1;
 
 /// How many windows can keep a journal of the same file.
@@ -26,8 +28,8 @@ pub enum JournalError {
 
 /// One line of the file.
 #[derive(Serialize, Deserialize)]
-enum Record {
-    Ops(Vec<Op>),
+enum Record<T> {
+    Ops(Vec<T>),
     /// All changes so far are in a saved file. They stay, because later ops build on them.
     Saved,
 }
@@ -45,7 +47,11 @@ pub struct Journal {
 
 impl Journal {
     /// The journal for a file with this content, and the ops that were not saved the last time.
-    pub fn open(dir: &Path, file: &Path, content: &[u8]) -> io::Result<(Self, Vec<Op>)> {
+    pub fn open<T: DeserializeOwned>(
+        dir: &Path,
+        file: &Path,
+        content: &[u8],
+    ) -> io::Result<(Self, Vec<T>)> {
         let mut hash = Sha256::new();
         hash.update(FORMAT.to_le_bytes());
         hash.update(Sha256::digest(file.as_os_str().as_encoded_bytes()));
@@ -104,7 +110,7 @@ impl Journal {
     }
 
     /// All ops if some of them are unsaved. Leaves the file ready for more.
-    fn load(&mut self) -> io::Result<Vec<Op>> {
+    fn load<T: DeserializeOwned>(&mut self) -> io::Result<Vec<T>> {
         // Until it is read, it may hold changes that must not be removed.
         self.unsaved = true;
         let mut bytes = Vec::new();
@@ -133,23 +139,23 @@ impl Journal {
     }
 
     /// The line to append once the ops are applied.
-    pub(crate) fn line(ops: &[Op]) -> io::Result<Vec<u8>> {
+    pub fn line<T: Serialize>(ops: &[T]) -> io::Result<Vec<u8>> {
         // Same bytes as `Record::Ops`, without copying the ops.
         #[derive(Serialize)]
-        enum Line<'a> {
-            Ops(&'a [Op]),
+        enum Line<'a, T> {
+            Ops(&'a [T]),
         }
         Ok(serde_json::to_vec(&Line::Ops(ops))?)
     }
 
     // shortcut: not synced to the disk, so a power failure can lose the last seconds; sync in the background when that matters
-    pub(crate) fn append(&mut self, line: io::Result<Vec<u8>>) {
+    pub fn append(&mut self, line: io::Result<Vec<u8>>) {
         self.unsaved = true;
         self.write(line);
     }
 
-    pub(crate) fn mark_saved(&mut self) {
-        self.write(serde_json::to_vec(&Record::Saved).map_err(Into::into));
+    pub fn mark_saved(&mut self) {
+        self.write(serde_json::to_vec(&Record::<()>::Saved).map_err(Into::into));
         // Also after a failed write: what the file holds is saved.
         self.unsaved = false;
     }
@@ -169,12 +175,13 @@ impl Journal {
         }
     }
 
-    pub(crate) fn take_error(&mut self) -> Option<io::Error> {
+    /// Why changes are no longer recorded. Told once.
+    pub fn take_error(&mut self) -> Option<io::Error> {
         self.error.take()
     }
 
     /// Removes the file even if it holds unsaved changes.
-    pub(crate) fn discard(mut self) {
+    pub fn discard(mut self) {
         self.unsaved = false;
     }
 }

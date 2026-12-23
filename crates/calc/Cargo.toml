@@ -11,4 +11,5 @@ workspace = true
 
 [dependencies]
 model = { path = "../model" }
+serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
