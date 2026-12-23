@@ -83,6 +83,15 @@ jobs:
           cargo run -q -p codec-xlsx --example check --locked -- target/fidelity/sheets/saved/*.xlsx | tee target/sheets.txt
           # Every formula has to be known, too.
           ! grep 'not known$' target/sheets.txt
+      - name: Compare edited workbooks with LibreOffice
+        if: runner.os == 'Linux'
+        run: |
+          sheets=target/fidelity/sheets
+          cargo run -q -p codec-xlsx --example edit --locked -- $sheets/saved $sheets/edited
+          python3 tests/fidelity/uncalculated.py $sheets/edited $sheets/uncalculated
+          docker run --rm -v "$PWD/$sheets:/work" office \
+            sh -c 'soffice --headless --convert-to xlsx --outdir again uncalculated/*.xlsx'
+          cargo run -q -p codec-xlsx --example edit --locked -- same $sheets/edited $sheets/again
       - name: Type Korean through real input methods
         if: runner.os == 'Linux'
         run: |
