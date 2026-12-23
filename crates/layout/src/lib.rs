@@ -11,8 +11,8 @@ use std::ops::Range;
 use fonts::{FaceId, Fonts};
 use icu_segmenter::LineSegmenter;
 use model::{
-    Align, CharFormat, Inline, LineSpacing, OpaqueKind, Paragraph, ParagraphFormat, RunFormat,
-    Styles,
+    Align, CharFormat, Inline, LineSpacing, OpaqueKind, Paragraph, ParagraphFormat, Profile,
+    RunFormat, Styles,
 };
 
 /// A twip in layout units.
@@ -132,7 +132,10 @@ pub fn paragraph(p: &Paragraph, styles: &Styles, width: i32, fonts: &mut Fonts) 
         }
     };
     let text = p.text();
-    let mut shaped = Shaped::default();
+    let mut shaped = Shaped {
+        profile: styles.profile,
+        ..Shaped::default()
+    };
     let mut at = 0;
     let mut last = None;
     for inline in &p.inlines {
@@ -165,7 +168,7 @@ pub fn paragraph(p: &Paragraph, styles: &Styles, width: i32, fonts: &mut Fonts) 
     let empty = last.unwrap_or_else(|| resolve(&RunFormat::default()));
     let face = find(fonts, &empty, false);
     let empty = shaped.run(&empty, face.map(|id| (id, &mut *fonts)));
-    if let (true, Some(id)) = (text.is_empty(), face) {
+    if let (Profile::Word, true, Some(id)) = (styles.profile, text.is_empty(), face) {
         let run = &mut shaped.runs[empty];
         (run.ascent, run.descent) = fonts.face(id).plain_extents(run.size);
     }
@@ -192,6 +195,7 @@ fn find(fonts: &mut Fonts, format: &CharFormat, east_asian: bool) -> Option<Face
 
 #[derive(Default)]
 struct Shaped {
+    profile: Profile,
     runs: Vec<Run>,
     atoms: Vec<Atom>,
 }
@@ -200,9 +204,11 @@ impl Shaped {
     fn run(&mut self, format: &CharFormat, face: Option<(FaceId, &mut Fonts)>) -> usize {
         // 10 pt is what the format means when none is given.
         let size = format.half_points.unwrap_or(20) as i32 * HALF_POINT;
-        let (ascent, descent) = match &face {
-            Some((id, fonts)) => fonts.face(*id).extents(size),
-            None => (size, size * 3 / 10),
+        let (ascent, descent) = match (self.profile, &face) {
+            // Hangul makes lines as high as the text size, whatever the font.
+            (Profile::Hwp, _) => (size * 85 / 100, size - size * 85 / 100),
+            (Profile::Word, Some((id, fonts))) => fonts.face(*id).extents(size),
+            (Profile::Word, None) => (size, size * 3 / 10),
         };
         let (is_bold, is_italic) = face.as_ref().map_or((false, false), |(id, fonts)| {
             let face = fonts.face(*id);

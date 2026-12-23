@@ -9,6 +9,7 @@ use std::{
 };
 
 use codec_docx::{Docx, DocxError};
+use codec_hwpx::{Hwpx, HwpxError};
 use engine::{CommitError, Journal, JournalError, Origin, Store, Transaction};
 use model::{
     Align, CharFormat, Document, Inline, LineSpacing, NodeId, OBJECT, Op, Paragraph,
@@ -27,6 +28,8 @@ pub enum CommandError {
     File { path: PathBuf, source: io::Error },
     #[error(transparent)]
     Docx(#[from] DocxError),
+    #[error(transparent)]
+    Hwpx(#[from] HwpxError),
     #[error(transparent)]
     Commit(#[from] CommitError),
     #[error("no open document {0}")]
@@ -65,9 +68,45 @@ pub enum CommandError {
     Font(String),
 }
 
+enum File {
+    Docx(Box<Docx>),
+    Hwpx(Box<Hwpx>),
+}
+
+impl File {
+    /// Goes by the content, not by the name.
+    fn open(bytes: Vec<u8>) -> Result<Self, CommandError> {
+        Ok(match codec_hwpx::is_hwpx(bytes.clone()) {
+            true => Self::Hwpx(Box::new(Hwpx::open(bytes)?)),
+            false => Self::Docx(Box::new(Docx::open(bytes)?)),
+        })
+    }
+
+    fn document(&self) -> &Document {
+        match self {
+            Self::Docx(file) => file.document(),
+            Self::Hwpx(file) => file.document(),
+        }
+    }
+
+    fn save(&self, document: &Document) -> Result<Vec<u8>, CommandError> {
+        Ok(match self {
+            Self::Docx(file) => file.save(document)?,
+            Self::Hwpx(file) => file.save(document)?,
+        })
+    }
+
+    fn extension(&self) -> &'static str {
+        match self {
+            Self::Docx(_) => "docx",
+            Self::Hwpx(_) => "hwpx",
+        }
+    }
+}
+
 pub struct OpenDocument {
     pub path: PathBuf,
-    file: Docx,
+    file: File,
     pub store: Store,
     /// Where this session saved the document before.
     saved_to: Option<PathBuf>,
@@ -97,7 +136,7 @@ impl OpenDocument {
     }
 
     fn parse(path: PathBuf, bytes: Vec<u8>) -> Result<Self, CommandError> {
-        let file = Docx::open(bytes)?;
+        let file = File::open(bytes)?;
         let store = Store::new(file.document().clone());
         let saved = store.snapshot();
         Ok(Self {
@@ -152,13 +191,12 @@ impl Session {
     pub fn save(&mut self, id: u64) -> Result<PathBuf, CommandError> {
         let doc = self.document(id)?;
         let bytes = doc.file.save(&doc.store.snapshot())?;
-        let path =
-            write_copy(&doc.path, doc.saved_to.as_deref(), "docx", &bytes).map_err(|source| {
-                CommandError::File {
-                    path: doc.path.clone(),
-                    source,
-                }
-            })?;
+        let extension = doc.file.extension();
+        let path = write_copy(&doc.path, doc.saved_to.as_deref(), extension, &bytes);
+        let path = path.map_err(|source| CommandError::File {
+            path: doc.path.clone(),
+            source,
+        })?;
         doc.saved_to = Some(path.clone());
         doc.saved = doc.store.snapshot();
         doc.store.mark_saved();
@@ -267,7 +305,7 @@ fn file_commands() -> Vec<Command> {
     vec![
         command(
             "open",
-            "Open a DOCX file. Returns the doc_id and version that the other tools need.",
+            "Open a DOCX or HWPX file. Returns the doc_id and version that the other tools need.",
             true,
             open,
         ),

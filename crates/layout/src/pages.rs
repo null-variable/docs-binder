@@ -2,13 +2,11 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use model::{Block, Document, NodeId, Section, Styles, Table};
+use model::{Block, CellAlign, Document, NodeId, Section, Styles, Table};
 
 use crate::{Line, TWIP, fonts::Fonts, paragraph};
 
-/// Room between the sides of a cell and its text, which Word uses when the file says nothing.
-// shortcut: cell margins, row heights and borders of the document are not read, use them when table styles are
-const CELL_MARGIN: i32 = 108 * TWIP;
+// shortcut: every cell gets this border, use those of the document when table styles are read
 const BORDER: i32 = 50;
 /// Cells meet in the middle of the border between them, as in LibreOffice.
 const HALF: i32 = BORDER / 2;
@@ -76,6 +74,11 @@ struct Piece {
 struct CellBox {
     x: i32,
     width: i32,
+    /// Room to the left of the text.
+    margin: i32,
+    align: CellAlign,
+    /// Height of the rows below that a merged cell goes on to.
+    below: i32,
     pieces: Vec<Piece>,
     /// Whether the cell is closed above and below.
     top: bool,
@@ -84,6 +87,7 @@ struct CellBox {
 
 struct RowBox {
     cells: Vec<CellBox>,
+    least: i32,
     is_header: bool,
     keep_whole: bool,
 }
@@ -149,6 +153,7 @@ pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<P
     cache.start(styles);
     let mut flow = Flow::new(styles.last_section);
     let mut is_first = true;
+    let mut last = None;
     let ends_section = |b: &Arc<Block>| matches!(&**b, Block::Paragraph(p) if p.ends_section);
     for blocks in document.blocks.split_inclusive(ends_section) {
         let section = match blocks.last().map(|b| &**b) {
@@ -165,7 +170,12 @@ pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<P
         let width = flow.text_width();
         for block in blocks {
             match &**block {
-                Block::Paragraph(_) => {
+                Block::Paragraph(p) => {
+                    // The second half of a split paragraph has the same source.
+                    let is_new = last.replace(p.source.start) != Some(p.source.start);
+                    if is_new && styles.breaks_before.contains(&p.source.start) && !flow.at_top() {
+                        flow.is_ended = true;
+                    }
                     let block = std::slice::from_ref(block);
                     flow.place(pieces(block, styles, width, fonts, cache));
                 }
@@ -193,8 +203,10 @@ fn pieces(
                 // shortcut: rows of a table inside a cell are not split, split them when a document shows it
                 let rows = rows(t, styles, width, fonts, cache);
                 let count = rows.len();
-                for (i, row) in rows.into_iter().enumerate() {
-                    let (items, height, _) = fill(row.cells, i32::MAX, true);
+                for (i, mut row) in rows.into_iter().enumerate() {
+                    // The rows may end up on different pages, so no text may reach into the next.
+                    row.cells.iter_mut().for_each(|c| c.below = 0);
+                    let (items, height, _) = fill(row.cells, row.least, i32::MAX, true);
                     out.push(Piece {
                         before: if i == 0 { HALF } else { 0 },
                         height,
@@ -277,30 +289,36 @@ fn rows(
         }
         out
     };
+    let continued: Vec<_> = (0..=t.rows.len()).map(continued).collect();
     let mut out = Vec::new();
     for (i, row) in t.rows.iter().enumerate() {
-        let below = continued(i + 1);
+        let below = &continued[i + 1];
         let mut at = 0;
         let mut cells = Vec::new();
         for cell in &row.cells {
             let width = sum(&columns[at..at + cell.span]);
-            // Text of a merged cell is in its first row, which grows to hold it.
-            // shortcut: Word spreads that height over the merged rows, do so when a document shows it
             let blocks = if cell.continues {
                 &[]
             } else {
                 &cell.blocks[..]
             };
+            let side = |twips: u32| twips.min(31680) as i32 * TWIP;
+            let margins = &cell.margins;
+            let room = width - side(margins.left) - side(margins.right);
+            let mut pieces = pieces(blocks, styles, room.max(0), fonts, cache);
+            if let Some(first) = pieces.first_mut() {
+                first.before = first.before.saturating_add(side(margins.top));
+            }
+            if let Some(last) = pieces.last_mut() {
+                last.after = last.after.saturating_add(side(margins.bottom));
+            }
             cells.push(CellBox {
                 x: sum(&columns[..at]),
                 width,
-                pieces: pieces(
-                    blocks,
-                    styles,
-                    (width - 2 * CELL_MARGIN).max(0),
-                    fonts,
-                    cache,
-                ),
+                margin: side(margins.left),
+                align: cell.align,
+                below: 0,
+                pieces,
                 top: !cell.continues || i == 0,
                 bottom: !below.contains(&at),
             });
@@ -308,11 +326,40 @@ fn rows(
         }
         out.push(RowBox {
             cells,
+            least: row.height.min(31680) as i32 * TWIP,
             is_header: row.is_header,
             keep_whole: row.keep_whole,
         });
     }
+    // From the last row up, as a merged cell needs the heights of the rows below.
+    let mut heights = vec![0; out.len()];
+    for i in (0..out.len()).rev() {
+        let mut at = 0;
+        for (cell, placed) in t.rows[i].cells.iter().zip(&mut out[i].cells) {
+            if !cell.continues {
+                let rows = (i + 1..heights.len()).take_while(|row| continued[*row].contains(&at));
+                placed.below = rows.fold(0i32, |a, row| a.saturating_add(heights[row]));
+            }
+            at += cell.span;
+        }
+        let row = &out[i];
+        let fits = row.cells.iter().map(|c| fitting(&c.pieces, i32::MAX, true));
+        heights[i] = row_height(&row.cells, &fits.collect::<Vec<_>>(), row.least, i32::MAX).0;
+    }
     out
+}
+
+/// The height of a row, and whether its merged cells may use the rows below.
+/// They may when all of those fit into `room` too. If not, the row grows to hold their text.
+fn row_height(cells: &[CellBox], fits: &[(usize, i32)], least: i32, room: i32) -> (i32, bool) {
+    let all = || cells.iter().zip(fits);
+    let single = all().filter(|(c, _)| c.below == 0).map(|(_, f)| f.1).max();
+    let height = single.unwrap_or(0).max(least.min(room));
+    let is_open = all().all(|(c, f)| {
+        f.0 == c.pieces.len() && (c.below == 0 || height.saturating_add(c.below) <= room)
+    });
+    let needed = |(c, f): (&CellBox, &(usize, i32))| f.1 - if is_open { c.below } else { 0 };
+    (all().map(needed).fold(height, i32::max), is_open)
 }
 
 /// How many pieces of a cell fit into `room`, and the height they take with half of its top border.
@@ -336,22 +383,36 @@ fn fitting(pieces: &[Piece], room: i32, force: bool) -> (usize, i32) {
 
 /// Draws as much of a row as fits. Returns the items, their height and what is left of the cells.
 /// With `force`, every cell gets at least one piece.
-fn fill(cells: Vec<CellBox>, room: i32, force: bool) -> (Vec<Item>, i32, Option<Vec<CellBox>>) {
+fn fill(
+    cells: Vec<CellBox>,
+    least: i32,
+    room: i32,
+    force: bool,
+) -> (Vec<Item>, i32, Option<Vec<CellBox>>) {
     let fits: Vec<_> = cells
         .iter()
         .map(|c| fitting(&c.pieces, room, force))
         .collect();
-    let height = fits.iter().map(|(_, height)| *height).max().unwrap_or(0);
+    let (height, is_open) = row_height(&cells, &fits, least, room);
     let is_split = cells.iter().zip(&fits).any(|(c, f)| f.0 < c.pieces.len());
     let mut items = Vec::new();
     let mut left = Vec::new();
-    for (mut cell, (count, _)) in cells.into_iter().zip(fits) {
+    for (mut cell, (count, used)) in cells.into_iter().zip(fits) {
         let rest = cell.pieces.split_off(count);
-        let mut y = HALF;
+        let free = match is_split {
+            true => 0,
+            false => height + if is_open { cell.below } else { 0 } - used,
+        };
+        let mut y = HALF
+            + match cell.align {
+                CellAlign::Top => 0,
+                CellAlign::Center => free / 2,
+                CellAlign::Bottom => free,
+            };
         for piece in cell.pieces {
             y = y.saturating_add(piece.before);
             let moved = piece.items.into_iter();
-            items.extend(moved.map(|item| item.moved(cell.x + CELL_MARGIN, y)));
+            items.extend(moved.map(|item| item.moved(cell.x + cell.margin, y)));
             y = y.saturating_add(piece.height).saturating_add(piece.after);
         }
         let mut rule = |x, y, width, height| {
@@ -501,7 +562,7 @@ impl Flow {
         let mut header = Vec::new();
         let mut header_height = 0i32;
         for row in &rows[..count] {
-            let (items, height, _) = fill(row.cells.clone(), i32::MAX, true);
+            let (items, height, _) = fill(row.cells.clone(), row.least, i32::MAX, true);
             header.extend(items.into_iter().map(|i| i.moved(0, header_height)));
             header_height = header_height.saturating_add(height);
         }
@@ -513,11 +574,12 @@ impl Flow {
         for (i, row) in rows.into_iter().enumerate() {
             let header = if i < count { &[][..] } else { &header };
             let mut cells = row.cells;
+            let mut least = row.least;
             loop {
                 let room = self.bottom() - self.y;
                 let fits = |c: &CellBox| fitting(&c.pieces, room, false).0;
                 let is_whole = |c: &CellBox| fitting(&c.pieces, i32::MAX, false).1 <= room;
-                let is_whole = cells.iter().all(is_whole);
+                let is_whole = least <= room && cells.iter().all(is_whole);
                 // Nothing may stay, or nothing would go on.
                 let is_stuck = cells.iter().any(|c| !c.pieces.is_empty() && fits(c) == 0)
                     || cells.iter().all(|c| fits(c) == c.pieces.len());
@@ -525,11 +587,11 @@ impl Flow {
                     self.next_table_page(header, header_height);
                     continue;
                 }
-                let (items, height, left) = fill(cells, room, self.at_top());
+                let (items, height, left) = fill(cells, least, room, self.at_top());
                 self.draw(items);
                 self.y = self.y.saturating_add(height);
                 match left {
-                    Some(left) => cells = left,
+                    Some(left) => (cells, least) = (left, 0),
                     None => break,
                 }
                 self.next_table_page(header, header_height);
@@ -738,6 +800,8 @@ mod tests {
                     blocks: vec![Arc::new(Block::Paragraph(text(*id, s)))],
                     span: 1,
                     continues: false,
+                    align: CellAlign::Top,
+                    margins: Default::default(),
                 })
                 .collect(),
             ..Row::default()
@@ -803,5 +867,56 @@ mod tests {
         }];
         let pages = lines(vec![Block::Table(table)], Styles::default());
         assert_eq!(nodes(&pages), [vec![1; 4], vec![1]]);
+    }
+
+    #[test]
+    fn cells_have_heights_margins_and_vertical_alignment() {
+        let cell = |id, align, continues| Cell {
+            blocks: vec![Arc::new(Block::Paragraph(text(id, "a")))],
+            span: 1,
+            continues,
+            align,
+            margins: model::CellMargins {
+                top: 20,
+                ..Default::default()
+            },
+        };
+        let row = |cells, height| Row {
+            cells,
+            height,
+            ..Row::default()
+        };
+        let (top, center, bottom) = (CellAlign::Top, CellAlign::Center, CellAlign::Bottom);
+        let rows = vec![
+            row(vec![cell(1, center, false), cell(2, bottom, false)], 400),
+            row(vec![cell(3, top, true), cell(4, top, false)], 400),
+        ];
+        let table = |rows| {
+            let columns = vec![1000, 1000];
+            Block::Table(Table {
+                id: NodeId(9),
+                columns,
+                rows,
+            })
+        };
+        // The page starts at 500 and each row is 2000 high. A line is 1300 high with 100 above it.
+        let first = 500 + 2 * HALF;
+        let used = HALF + 100 + 1300;
+        let expected = [
+            (1, first + (4000 - used) / 2 + 100),
+            (2, first + 2000 - used + 100),
+            (4, first + 2000 + 100),
+        ];
+        assert_eq!(
+            lines(vec![table(rows.clone())], Styles::default()),
+            [expected]
+        );
+
+        // When the second row goes on the next page, the merged cell keeps its text in the first.
+        let before = Block::Paragraph(text(5, "b\nb"));
+        let pages = lines(vec![before, table(rows)], Styles::default());
+        assert_eq!(nodes(&pages), [vec![5, 5, 1, 2], vec![4]]);
+        let start = first + 2600;
+        assert_eq!(pages[0][2].1, start + (2000 - used) / 2 + 100);
     }
 }

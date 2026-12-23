@@ -1433,6 +1433,8 @@ mod tests {
             blocks: vec![block],
             span: 1,
             continues: false,
+            align: Default::default(),
+            margins: Default::default(),
         };
         let table = Arc::new(Block::Table(Table {
             id: NodeId(2),

@@ -1,0 +1,19 @@
+[package]
+name = "codec-hwpx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+codec-opc = { version = "0.1.0", path = "../codec-opc" }
+model = { version = "0.1.0", path = "../model" }
+quick-xml = "0.43.0"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+zip = { version = "9.10.0", default-features = false, features = ["deflate"] }

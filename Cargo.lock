@@ -961,6 +961,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "codec-hwpx"
+version = "0.1.0"
+dependencies = [
+ "codec-opc",
+ "model",
+ "quick-xml 0.43.0",
+ "thiserror 2.0.21",
+ "zip",
+]
+
+[[package]]
 name = "codec-opc"
 version = "0.1.0"
 dependencies = [
@@ -1017,6 +1028,7 @@ name = "commands"
 version = "0.1.0"
 dependencies = [
  "codec-docx",
+ "codec-hwpx",
  "engine",
  "model",
  "schemars",
@@ -4690,6 +4702,7 @@ name = "raster"
 version = "0.1.0"
 dependencies = [
  "codec-docx",
+ "codec-hwpx",
  "codec-xlsx",
  "fontdb 0.24.0",
  "layout",

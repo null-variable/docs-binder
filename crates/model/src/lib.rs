@@ -144,9 +144,18 @@ pub struct RunFormat {
     pub changes: CharFormat,
 }
 
+/// Whose rules lay out the document.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Profile {
+    #[default]
+    Word,
+    Hwp,
+}
+
 /// Formatting of the opened file, for display only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Styles {
+    pub profile: Profile,
     /// For paragraphs without a known style.
     pub default: CharFormat,
     pub paragraphs: BTreeMap<String, CharFormat>,
@@ -163,6 +172,8 @@ pub struct Styles {
     pub last_section: Section,
     /// Objects that are page breaks, by the start of their source.
     pub page_breaks: BTreeSet<usize>,
+    /// Paragraphs that start a new page, by the start of `Paragraph::source`.
+    pub breaks_before: BTreeSet<usize>,
 }
 
 impl Styles {
@@ -222,6 +233,37 @@ pub struct Row {
     pub is_header: bool,
     /// Moves to the next page as a whole instead of being split.
     pub keep_whole: bool,
+    /// The least height in twips.
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CellAlign {
+    #[default]
+    Top,
+    Center,
+    Bottom,
+}
+
+/// Room between the sides of a cell and its text, in twips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellMargins {
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub left: u32,
+}
+
+impl Default for CellMargins {
+    /// What Word uses when the file says nothing.
+    fn default() -> Self {
+        Self {
+            top: 0,
+            right: 108,
+            bottom: 0,
+            left: 108,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +273,8 @@ pub struct Cell {
     pub span: usize,
     /// Merged with the cell above it.
     pub continues: bool,
+    pub align: CellAlign,
+    pub margins: CellMargins,
 }
 
 impl Table {

@@ -1,0 +1,1035 @@
+//! HWPX reader and patch writer. Saving rewrites only the paragraphs that changed and adds the
+//! formats they need to the header.
+
+mod header;
+
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
+
+use codec_opc::{
+    OpcError, Package,
+    xml::{self, Element, XmlError},
+};
+use header::{Formats, Header, local, opening, with_attribute};
+use model::{
+    Block, Cell, CellAlign, CellMargins, CharFormat, Document, Inline, NodeId, OBJECT, OpaqueKind,
+    Paragraph, ParagraphFormat, Profile, Row, RunFormat, Section, Styles, Table,
+};
+use quick_xml::escape::partial_escape;
+
+const PREVIEW: &str = "Preview/PrvText.txt";
+/// HWP units (1/100 pt) in a twip.
+const TWIP: u32 = 5;
+const MAX_COLUMNS: usize = 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum HwpxError {
+    #[error(transparent)]
+    Package(#[from] OpcError),
+    #[error(transparent)]
+    Xml(#[from] XmlError),
+    #[error("invalid document: {0}")]
+    Malformed(&'static str),
+    #[error("the document is protected with a password")]
+    Encrypted,
+    #[error("text contains the character U+{0:04X}, which XML cannot store")]
+    InvalidCharacter(u32),
+}
+
+/// Whether the content is a HWPX file, whatever its name says.
+pub fn is_hwpx(bytes: Vec<u8>) -> bool {
+    let kind = Package::open(bytes).and_then(|mut p| p.part("mimetype"));
+    kind.is_ok_and(|kind| kind.trim() == "application/hwp+zip")
+}
+
+/// An opened file: the original package plus what is needed to patch it.
+pub struct Hwpx {
+    package: Package,
+    header_part: String,
+    header: Header,
+    /// All sections after each other, so that a position is unique in the document.
+    xml: String,
+    sections: Vec<SectionPart>,
+    sources: Sources,
+    original: Document,
+}
+
+struct SectionPart {
+    name: String,
+    range: Range<usize>,
+    /// Page setup in the first paragraph, which has to stay in the first paragraph.
+    setup: Option<Range<usize>>,
+}
+
+/// What the model does not keep about the source.
+#[derive(Default)]
+struct Sources {
+    /// Character format ids by the start of the run.
+    chars: BTreeMap<usize, String>,
+    /// Tabs by the start of their run.
+    tabs: BTreeMap<usize, Vec<Range<usize>>>,
+    /// The run around uninterpreted content by its start, and whether it was inside of `t`.
+    owners: BTreeMap<usize, (usize, bool)>,
+}
+
+/// Splits `hp:p` into prefix (with colon) and local name.
+fn split(name: &str) -> (&str, &str) {
+    name.split_at(name.find(':').map_or(0, |i| i + 1))
+}
+
+fn shift(e: &mut Element, by: usize) {
+    for range in [&mut e.span, &mut e.content] {
+        *range = range.start + by..range.end + by;
+    }
+    e.children.iter_mut().for_each(|c| shift(c, by));
+}
+
+fn child<'e, 'x>(e: &'e Element<'x>, name: &str) -> Option<&'e Element<'x>> {
+    e.children.iter().find(|c| local(c) == name)
+}
+
+fn number(xml: &str, e: Option<&Element>, name: &str) -> Result<Option<u32>, HwpxError> {
+    let value = e.map(|e| e.attr(xml, name)).transpose()?.flatten();
+    Ok(value.and_then(|v| v.parse().ok()))
+}
+
+/// Names of the header and of the sections in reading order.
+fn parts(package: &mut Package) -> Result<(String, Vec<String>), HwpxError> {
+    if let Ok(manifest) = package.part("META-INF/manifest.xml")
+        && manifest.contains("encryption-data")
+    {
+        return Err(HwpxError::Encrypted);
+    }
+    let container = package.part("META-INF/container.xml")?;
+    let root = xml::parse(&container)?;
+    let mut index = None;
+    for file in child(&root, "rootfiles").map_or(&[][..], |f| &f.children) {
+        if file.attr(&container, "media-type")?.as_deref() == Some("application/hwpml-package+xml")
+        {
+            index = file.attr(&container, "full-path")?;
+        }
+    }
+    let index = index.unwrap_or_else(|| "Contents/content.hpf".into());
+    let xml = package.part(&index)?;
+    let root = xml::parse(&xml)?;
+    let mut items = BTreeMap::new();
+    for item in child(&root, "manifest").map_or(&[][..], |m| &m.children) {
+        if let (Some(id), Some(href)) = (item.attr(&xml, "id")?, item.attr(&xml, "href")?) {
+            items.insert(id, href);
+        }
+    }
+    let file = |href: &str| href.rsplit('/').next().unwrap_or_default().to_owned();
+    let mut sections = Vec::new();
+    for item in child(&root, "spine").map_or(&[][..], |s| &s.children) {
+        let href = item.attr(&xml, "idref")?.and_then(|id| items.get(&id));
+        sections.extend(href.filter(|h| file(h).starts_with("section")).cloned());
+    }
+    let header = items.into_values().find(|h| file(h) == "header.xml");
+    let header = header.ok_or(HwpxError::Malformed("the document has no header"))?;
+    if sections.is_empty() {
+        return Err(HwpxError::Malformed("the document has no sections"));
+    }
+    Ok((header, sections))
+}
+
+impl Hwpx {
+    pub fn open(bytes: Vec<u8>) -> Result<Self, HwpxError> {
+        let mut package = Package::open(bytes)?;
+        let (header_part, names) = parts(&mut package)?;
+        let header = Header::read(package.part(&header_part)?)?;
+        let mut xml = String::new();
+        let mut sections = Vec::new();
+        for name in names {
+            let start = xml.len();
+            xml.push_str(&package.part(&name)?);
+            sections.push(SectionPart {
+                name,
+                range: start..xml.len(),
+                setup: None,
+            });
+        }
+
+        let mut reader = Reader {
+            xml: &xml,
+            header: &header,
+            next_id: 0,
+            styles: Styles {
+                profile: Profile::Hwp,
+                ..Styles::default()
+            },
+            sources: Sources::default(),
+            page: Section::default(),
+            setup: None,
+        };
+        for (id, char) in &header.styles {
+            if let Some(format) = header.chars.get(char) {
+                reader.styles.paragraphs.insert(id.clone(), format.clone());
+            }
+        }
+        let mut blocks = Vec::new();
+        let count = sections.len();
+        for (i, section) in sections.iter_mut().enumerate() {
+            let mut root = xml::parse(&xml[section.range.clone()])?;
+            if local(&root) != "sec" {
+                return Err(HwpxError::Malformed("a section has other content"));
+            }
+            shift(&mut root, section.range.start);
+            section.setup = reader.section(&root, i + 1 == count, &mut blocks)?;
+        }
+        let original = Document {
+            version: 0,
+            blocks,
+            styles: Arc::new(reader.styles),
+        };
+        let sources = reader.sources;
+        Ok(Self {
+            package,
+            header_part,
+            header,
+            xml,
+            sections,
+            sources,
+            original,
+        })
+    }
+
+    pub fn document(&self) -> &Document {
+        &self.original
+    }
+
+    /// Returns the file with the edits of `document` applied.
+    // shortcut: `PrvImage.png` keeps showing the first page as it was, draw it again when saving can use the rasterizer
+    pub fn save(&self, document: &Document) -> Result<Vec<u8>, HwpxError> {
+        let mut current: BTreeMap<usize, Vec<&Paragraph>> = BTreeMap::new();
+        for p in document.paragraphs() {
+            current.entry(p.source.start).or_default().push(p);
+        }
+        let original = self.original.paragraphs().into_iter();
+        let mut writer = Writer {
+            file: self,
+            original: original.map(|p| (p.source.start, p)).collect(),
+            current,
+            formats: Formats::new(&self.header)?,
+            tabs: BTreeMap::new(),
+        };
+        let mut parts = BTreeMap::new();
+        for section in &self.sections {
+            let mut out = String::with_capacity(section.range.len());
+            writer.copy(section.range.clone(), section.setup.clone(), &mut out)?;
+            if out != self.xml[section.range.clone()] {
+                parts.insert(section.name.clone(), Some(out));
+            }
+        }
+        if parts.is_empty() {
+            return Ok(self.package.patched(&parts)?);
+        }
+        if let Some(header) = writer.formats.finish()? {
+            parts.insert(self.header_part.clone(), Some(header));
+        }
+        let mut preview = String::new();
+        for p in document.paragraphs() {
+            if preview.len() > 2000 {
+                break;
+            }
+            preview.extend(p.text().chars().filter(|c| *c != OBJECT).take(1000));
+            preview.push_str("\r\n");
+        }
+        parts.insert(PREVIEW.into(), Some(preview));
+        Ok(self.package.patched(&parts)?)
+    }
+}
+
+struct Reader<'a> {
+    xml: &'a str,
+    header: &'a Header,
+    next_id: u64,
+    styles: Styles,
+    sources: Sources,
+    /// Page setup that was read last.
+    page: Section,
+    setup: Option<Range<usize>>,
+}
+
+impl Reader<'_> {
+    fn id(&mut self) -> NodeId {
+        self.next_id += 1;
+        NodeId(self.next_id)
+    }
+
+    /// Adds the blocks of a section and returns where its page setup is.
+    fn section(
+        &mut self,
+        root: &Element,
+        is_last: bool,
+        blocks: &mut Vec<Arc<Block>>,
+    ) -> Result<Option<Range<usize>>, HwpxError> {
+        let paragraphs = root.children.iter().filter(|c| local(c) == "p");
+        let paragraphs: Vec<_> = paragraphs.collect();
+        let mut setup = None;
+        for (i, p) in paragraphs.iter().enumerate() {
+            let ends_section = !is_last && i + 1 == paragraphs.len();
+            self.setup = None;
+            let new = self.paragraph(p, root.content.start, ends_section)?;
+            let start = p.span.start;
+            let is_kept =
+                |b: &Arc<Block>| matches!(&**b, Block::Paragraph(p) if p.source.start == start);
+            if i == 0 && new.iter().any(is_kept) {
+                setup = self.setup.take();
+            }
+            if ends_section {
+                self.styles.sections.insert(start, self.page);
+            }
+            blocks.extend(new);
+        }
+        if is_last {
+            self.styles.last_section = self.page;
+        }
+        Ok(setup)
+    }
+
+    /// A paragraph and the tables in it. One that holds nothing but tables is left out.
+    // shortcut: tables stand below the text of their paragraph, place them in the line when a document shows it
+    fn paragraph(
+        &mut self,
+        e: &Element,
+        parent: usize,
+        ends_section: bool,
+    ) -> Result<Vec<Arc<Block>>, HwpxError> {
+        let id = self.id();
+        let mut inlines = Vec::new();
+        let mut blocks = Vec::new();
+        for child in &e.children {
+            match local(child) {
+                "run" => self.run(child, &mut inlines, &mut blocks)?,
+                // Hangul lays out lines again when their positions are missing.
+                "linesegarray" => {}
+                _ => inlines.push(Inline::Opaque {
+                    source: child.span.clone(),
+                    kind: OpaqueKind::Hidden,
+                }),
+            }
+        }
+        let breaks = e.attr(self.xml, "pageBreak")?.as_deref() == Some("1");
+        let is_empty = inlines.iter().all(|i| i.len() == 0);
+        if is_empty && !blocks.is_empty() && !breaks && !ends_section {
+            return Ok(blocks);
+        }
+        let start = e.span.start;
+        if breaks {
+            self.styles.breaks_before.insert(start);
+        }
+        let format = e.attr(self.xml, "paraPrIDRef")?;
+        if let Some(format) = format.and_then(|id| self.header.paragraphs.get(&id)) {
+            self.styles.own_layouts.insert(start, *format);
+        }
+        let paragraph = Arc::new(Block::Paragraph(Paragraph {
+            id,
+            style: e.attr(self.xml, "styleIDRef")?,
+            inlines,
+            source: e.span.clone(),
+            parent,
+            ends_section,
+            format: ParagraphFormat::default(),
+        }));
+        // Blocks after the one that ends a section would belong to the next section.
+        let at = if ends_section { blocks.len() } else { 0 };
+        blocks.insert(at, paragraph);
+        Ok(blocks)
+    }
+
+    fn run(
+        &mut self,
+        run: &Element,
+        out: &mut Vec<Inline>,
+        tables: &mut Vec<Arc<Block>>,
+    ) -> Result<(), HwpxError> {
+        let start = run.span.start;
+        let id = run.attr(self.xml, "charPrIDRef")?;
+        let id = id.unwrap_or_else(|| "0".into());
+        if let Some(format) = self.header.chars.get(&id) {
+            self.styles.runs.insert(start, format.clone());
+        }
+        self.sources.chars.insert(start, id);
+        let format = RunFormat {
+            source: Some(start..run.content.start),
+            changes: CharFormat::default(),
+        };
+        let before = out.len();
+        let mut children = run.children.iter().peekable();
+        while let Some(child) = children.next() {
+            let mut source = child.span.clone();
+            let kind = match local(child) {
+                "t" => {
+                    self.text(child, start, &format, out)?;
+                    continue;
+                }
+                "secPr" => {
+                    self.page = page(self.xml, child)?;
+                    // The columns belong to the page setup.
+                    let columns = children.next_if(|next| {
+                        local(next) == "ctrl"
+                            && next.children.first().is_some_and(|c| local(c) == "colPr")
+                    });
+                    source.end = columns.map_or(source.end, |c| c.span.end);
+                    self.setup = Some(source.clone());
+                    OpaqueKind::Hidden
+                }
+                "tbl" => {
+                    tables.push(Arc::new(Block::Table(self.table(child)?)));
+                    OpaqueKind::Hidden
+                }
+                "ctrl" => match child.children.first().map_or("", local) {
+                    "fieldBegin" => OpaqueKind::Open,
+                    "fieldEnd" => OpaqueKind::Close,
+                    "autoNum" | "footNote" | "endNote" => OpaqueKind::Object,
+                    _ => OpaqueKind::Hidden,
+                },
+                // shortcut: text in shapes is not read, read it when objects are drawn
+                _ => OpaqueKind::Object,
+            };
+            self.sources.owners.insert(source.start, (start, false));
+            out.push(Inline::Opaque { source, kind });
+        }
+        // Remembers the format for text that is typed there.
+        if !out[before..]
+            .iter()
+            .any(|i| matches!(i, Inline::Text { .. }))
+        {
+            out.push(Inline::Text {
+                text: String::new(),
+                format,
+            });
+        }
+        Ok(())
+    }
+
+    fn text(
+        &mut self,
+        t: &Element,
+        run: usize,
+        format: &RunFormat,
+        out: &mut Vec<Inline>,
+    ) -> Result<(), HwpxError> {
+        let xml = self.xml;
+        let plain = |range: Range<usize>| -> Result<String, HwpxError> {
+            let piece = Element {
+                name: t.name,
+                span: range.clone(),
+                content: range,
+                children: Vec::new(),
+            };
+            // Tabs and line breaks are elements; as characters they are only white space.
+            Ok(piece.text(xml)?.replace(['\t', '\n', '\r'], " "))
+        };
+        let mut text = String::new();
+        let mut at = t.content.start;
+        for (i, child) in t.children.iter().enumerate() {
+            // Inside of deleted text.
+            if child.span.start < at {
+                continue;
+            }
+            text.push_str(&plain(at..child.span.start)?);
+            at = child.span.end;
+            match local(child) {
+                "tab" => {
+                    let tabs = self.sources.tabs.entry(run).or_default();
+                    tabs.push(child.span.clone());
+                    text.push('\t');
+                }
+                "lineBreak" => text.push('\n'),
+                "nbSpace" => text.push('\u{A0}'),
+                "fwSpace" => text.push('\u{2002}'),
+                "hyphen" => text.push('\u{2011}'),
+                name => {
+                    // shortcut: deleted text that goes on in another run is shown, hide it when tracked changes are read
+                    if name == "deleteBegin" {
+                        let end = t.children[i..].iter().find(|c| local(c) == "deleteEnd");
+                        at = end.map_or(at, |e| e.span.end);
+                    }
+                    if !text.is_empty() {
+                        out.push(Inline::Text {
+                            text: std::mem::take(&mut text),
+                            format: format.clone(),
+                        });
+                    }
+                    let source = child.span.start..at;
+                    self.sources.owners.insert(source.start, (run, true));
+                    out.push(Inline::Opaque {
+                        source,
+                        kind: OpaqueKind::Hidden,
+                    });
+                }
+            }
+        }
+        text.push_str(&plain(at..t.content.end)?);
+        if !text.is_empty() {
+            out.push(Inline::Text {
+                text,
+                format: format.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn table(&mut self, e: &Element) -> Result<Table, HwpxError> {
+        let id = self.id();
+        let xml = self.xml;
+        let rows: Vec<_> = e.children.iter().filter(|c| local(c) == "tr").collect();
+        let repeats = e.attr(xml, "repeatHeader")?.as_deref() == Some("1");
+        let splits = e.attr(xml, "pageBreak")?.as_deref() == Some("CELL");
+        // Cells by row and column, also where a merged cell goes on.
+        let mut grid: Vec<BTreeMap<usize, Cell>> = vec![BTreeMap::new(); rows.len()];
+        let mut headers = vec![repeats; rows.len()];
+        let margins = |e| -> Result<CellMargins, HwpxError> {
+            // Sides that are not set hold the largest number.
+            let side = |name| -> Result<u32, HwpxError> {
+                let twips = number(xml, e, name)?.unwrap_or(0) / TWIP;
+                Ok(if twips > 31680 { 0 } else { twips })
+            };
+            Ok(CellMargins {
+                top: side("top")?,
+                right: side("right")?,
+                bottom: side("bottom")?,
+                left: side("left")?,
+            })
+        };
+        let inner = margins(child(e, "inMargin"))?;
+        let mut widths = Vec::new();
+        let mut heights = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            for cell in row.children.iter().filter(|c| local(c) == "tc") {
+                let next = grid[r].last_key_value().map_or(0, |(at, c)| at + c.span);
+                let at = number(xml, child(cell, "cellAddr"), "colAddr")?;
+                let at = at.map_or(next, |c| c as usize).min(MAX_COLUMNS);
+                let spans = child(cell, "cellSpan");
+                let span = number(xml, spans, "colSpan")?.unwrap_or(1) as usize;
+                let span = span.clamp(1, MAX_COLUMNS);
+                let height = number(xml, spans, "rowSpan")?.unwrap_or(1) as usize;
+                let height = height.clamp(1, rows.len() - r);
+                let size = child(cell, "cellSz");
+                widths.push((at, span, number(xml, size, "width")?.unwrap_or(0)));
+                heights.push((r, height, number(xml, size, "height")?.unwrap_or(0)));
+                let margins = match cell.attr(xml, "hasMargin")?.as_deref() {
+                    Some("1") => margins(child(cell, "cellMargin"))?,
+                    _ => inner,
+                };
+                let align = child(cell, "subList").map(|l| l.attr(xml, "vertAlign"));
+                let align = match align.transpose()?.flatten().as_deref() {
+                    Some("CENTER") => CellAlign::Center,
+                    Some("BOTTOM") => CellAlign::Bottom,
+                    _ => CellAlign::Top,
+                };
+                headers[r] &= cell.attr(xml, "header")?.as_deref() == Some("1");
+                let mut blocks = Vec::new();
+                for list in cell.children.iter().filter(|c| local(c) == "subList") {
+                    for p in list.children.iter().filter(|c| local(c) == "p") {
+                        blocks.extend(self.paragraph(p, list.content.start, false)?);
+                    }
+                }
+                let below = Cell {
+                    blocks: Vec::new(),
+                    span,
+                    continues: true,
+                    align,
+                    margins,
+                };
+                for row in grid.iter_mut().skip(r + 1).take(height - 1) {
+                    row.entry(at).or_insert_with(|| below.clone());
+                }
+                let cell = Cell {
+                    blocks,
+                    span,
+                    continues: false,
+                    align,
+                    margins,
+                };
+                if grid[r].insert(at, cell).is_some_and(|c| !c.continues) {
+                    return Err(HwpxError::Malformed("two table cells are in one place"));
+                }
+            }
+        }
+        let mut heights = tracks(heights);
+        heights.resize(grid.len(), 0);
+        let rows = grid.into_iter().zip(headers).zip(heights);
+        let rows = rows.map(|((row, is_header), height)| {
+            let mut cells = Vec::new();
+            let mut end = 0;
+            for (at, cell) in row {
+                if at > end {
+                    cells.push(Cell {
+                        blocks: Vec::new(),
+                        span: at - end,
+                        continues: false,
+                        align: CellAlign::Top,
+                        margins: inner,
+                    });
+                }
+                end = end.max(at) + cell.span;
+                cells.push(cell);
+            }
+            Row {
+                is_header: is_header && !cells.is_empty(),
+                keep_whole: !splits,
+                height,
+                cells,
+            }
+        });
+        Ok(Table {
+            id,
+            columns: tracks(widths),
+            rows: rows.collect(),
+        })
+    }
+}
+
+/// Sizes of rows or columns in twips from the place, span and size of each cell, 0 when unknown.
+fn tracks(mut cells: Vec<(usize, usize, u32)>) -> Vec<u32> {
+    let count = cells.iter().map(|(at, span, _)| at + span).max();
+    let mut out = vec![0u32; count.unwrap_or(0)];
+    cells.sort_by_key(|(_, span, _)| *span);
+    for (at, span, size) in cells {
+        let covered = &mut out[at..at + span];
+        if span == 1 {
+            covered[0] = covered[0].max(size);
+            continue;
+        }
+        // Merged cells tell only what the others leave open.
+        let known = covered.iter().fold(0u32, |a, v| a.saturating_add(*v));
+        let open = covered.iter().filter(|v| **v == 0).count() as u32;
+        for v in covered.iter_mut().filter(|v| **v == 0) {
+            *v = size.saturating_sub(known) / open;
+        }
+    }
+    out.into_iter().map(|v| (v / TWIP).min(31680)).collect()
+}
+
+fn page(xml: &str, e: &Element) -> Result<Section, HwpxError> {
+    let Some(page) = child(e, "pagePr") else {
+        return Ok(Section::default());
+    };
+    let margin = child(page, "margin");
+    let twips = |e, name| -> Result<u32, HwpxError> {
+        Ok((number(xml, e, name)?.unwrap_or(0) / TWIP).min(31680))
+    };
+    let mut width = twips(Some(page), "width")?;
+    let mut height = twips(Some(page), "height")?;
+    if width == 0 || height == 0 {
+        return Err(HwpxError::Malformed("a page has no size"));
+    }
+    // The size is that of the paper before it is turned.
+    if page.attr(xml, "landscape")?.as_deref() == Some("NARROWLY") {
+        std::mem::swap(&mut width, &mut height);
+    }
+    Ok(Section {
+        width,
+        height,
+        // Text starts below the header, which has its own room.
+        top: twips(margin, "top")? + twips(margin, "header")?,
+        right: twips(margin, "right")?,
+        bottom: twips(margin, "bottom")? + twips(margin, "footer")?,
+        left: twips(margin, "left")? + twips(margin, "gutter")?,
+        continuous: false,
+    })
+}
+
+struct Writer<'a> {
+    file: &'a Hwpx,
+    /// Paragraphs by the start of their source.
+    original: BTreeMap<usize, &'a Paragraph>,
+    current: BTreeMap<usize, Vec<&'a Paragraph>>,
+    formats: Formats<'a>,
+    /// How many tabs of a run were written.
+    tabs: BTreeMap<usize, usize>,
+}
+
+impl Writer<'_> {
+    /// Copies a part of the source with the changed paragraphs in it, also those in tables. The
+    /// first paragraph gets the page `setup`.
+    fn copy(
+        &mut self,
+        range: Range<usize>,
+        mut setup: Option<Range<usize>>,
+        out: &mut String,
+    ) -> Result<(), HwpxError> {
+        let xml = &self.file.xml;
+        let inside: Vec<_> = self
+            .original
+            .range(range.clone())
+            .map(|(_, p)| *p)
+            .collect();
+        let mut copied = range.start;
+        for original in inside {
+            // Was written with the paragraph around it.
+            if original.source.start < copied {
+                continue;
+            }
+            // None are left when it was merged, several when it was split.
+            let now = self.current.remove(&original.source.start);
+            let now = now.unwrap_or_default();
+            if now == [original] {
+                setup = None;
+                continue;
+            }
+            out.push_str(&xml[copied..original.source.start]);
+            for (i, p) in now.into_iter().enumerate() {
+                self.paragraph(p, i > 0, setup.take(), out)?;
+            }
+            copied = original.source.end;
+        }
+        out.push_str(&xml[copied..range.end]);
+        Ok(())
+    }
+
+    fn paragraph(
+        &mut self,
+        p: &Paragraph,
+        is_copy: bool,
+        setup: Option<Range<usize>>,
+        out: &mut String,
+    ) -> Result<(), HwpxError> {
+        let file = self.file;
+        let source = &file.xml[p.source.clone()];
+        // The fragment was well formed when the document was read.
+        let element = xml::parse(source)?;
+        let hp = split(element.name).0;
+        let mut tag = opening(source, &element);
+        if p.format != ParagraphFormat::default() {
+            let from = element.attr(source, "paraPrIDRef")?.unwrap_or_default();
+            let id = self.formats.paragraph(&from, p.format)?;
+            tag = with_attribute(&tag, "paraPrIDRef", &id);
+        }
+        if is_copy {
+            for name in ["pageBreak", "columnBreak"] {
+                tag = with_attribute(&tag, name, "0");
+            }
+        }
+        out.push_str(&tag);
+
+        let style = p.style.as_ref().and_then(|s| file.header.styles.get(s));
+        let style = style.map_or("0", |id| id);
+        let char = |run: usize| file.sources.chars.get(&run).map_or("0", |id| id);
+        let mut has_run = false;
+        if let Some(setup) = setup {
+            let (run, _) = file.sources.owners[&setup.start];
+            let content = &file.xml[setup];
+            let id = char(run);
+            out.push_str(&format!(
+                r#"<{hp}run charPrIDRef="{id}">{content}</{hp}run>"#
+            ));
+            has_run = true;
+        }
+        let mut empty = None;
+        for inline in &p.inlines {
+            match inline {
+                Inline::Text { text, format } => {
+                    let run = format.source.as_ref().map(|s| s.start);
+                    let mut id = run.map_or(style, char).to_owned();
+                    if format.changes != CharFormat::default() {
+                        id = self.formats.char(&id, &format.changes)?;
+                    }
+                    if text.is_empty() {
+                        empty.get_or_insert(id);
+                        continue;
+                    }
+                    out.push_str(&format!(r#"<{hp}run charPrIDRef="{id}"><{hp}t>"#));
+                    self.text(hp, run, text, out)?;
+                    out.push_str(&format!("</{hp}t></{hp}run>"));
+                    has_run = true;
+                }
+                Inline::Opaque { source, .. } => {
+                    if file
+                        .sections
+                        .iter()
+                        .any(|s| s.setup.as_ref() == Some(source))
+                    {
+                        continue;
+                    }
+                    let Some((run, in_text)) = file.sources.owners.get(&source.start) else {
+                        out.push_str(&file.xml[source.clone()]);
+                        continue;
+                    };
+                    let (open, close) = match in_text {
+                        true => (format!("<{hp}t>"), format!("</{hp}t>")),
+                        false => Default::default(),
+                    };
+                    out.push_str(&format!(r#"<{hp}run charPrIDRef="{}">{open}"#, char(*run)));
+                    self.copy(source.clone(), None, out)?;
+                    out.push_str(&format!("{close}</{hp}run>"));
+                    has_run = true;
+                }
+            }
+        }
+        if !has_run {
+            let id = empty.as_deref().unwrap_or(style);
+            out.push_str(&format!(r#"<{hp}run charPrIDRef="{id}"/>"#));
+        }
+        out.push_str(&format!("</{}>", element.name));
+        Ok(())
+    }
+
+    fn text(
+        &mut self,
+        hp: &str,
+        run: Option<usize>,
+        text: &str,
+        out: &mut String,
+    ) -> Result<(), HwpxError> {
+        const SPECIAL: [char; 5] = ['\t', '\n', '\u{A0}', '\u{2002}', '\u{2011}'];
+        for piece in text.split_inclusive(SPECIAL) {
+            let plain = piece.strip_suffix(SPECIAL).unwrap_or(piece);
+            let invalid = |c: &char| matches!(c, '\0'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}');
+            if let Some(c) = plain.chars().find(invalid) {
+                return Err(HwpxError::InvalidCharacter(c as u32));
+            }
+            out.push_str(&partial_escape(plain));
+            let name = match piece[plain.len()..].chars().next() {
+                Some('\t') => {
+                    // Keeps the width and leader of tabs.
+                    // shortcut: they move to the next tab of the run when one is deleted, keep them in the model when tabs can be edited
+                    let used = run.map(|run| self.tabs.entry(run).or_default());
+                    let tabs = run.and_then(|run| self.file.sources.tabs.get(&run));
+                    if let (Some(used), Some(tabs)) = (used, tabs)
+                        && let Some(tab) = tabs.get(*used)
+                    {
+                        *used += 1;
+                        out.push_str(&self.file.xml[tab.clone()]);
+                        continue;
+                    }
+                    "tab"
+                }
+                Some('\n') => "lineBreak",
+                Some('\u{A0}') => "nbSpace",
+                Some('\u{2002}') => "fwSpace",
+                Some(_) => "hyphen",
+                None => continue,
+            };
+            out.push_str(&format!("<{hp}{name}/>"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::{Align, LineSpacing, Op};
+    use std::io::{Cursor, Write};
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    const HEADER: &str = r##"<hh:head xmlns:hh="h" xmlns:hc="c" xmlns:hp="p"><hh:refList><hh:fontfaces itemCnt="4"><hh:fontface lang="HANGUL" fontCnt="1"><hh:font id="0" face="바탕" type="TTF" isEmbedded="0"/></hh:fontface><hh:fontface lang="LATIN" fontCnt="1"><hh:font id="0" face="Arial" type="TTF" isEmbedded="0"/></hh:fontface><hh:fontface lang="HANJA" fontCnt="1"><hh:font id="0" face="바탕" type="TTF" isEmbedded="0"/></hh:fontface><hh:fontface lang="JAPANESE" fontCnt="1"><hh:font id="0" face="바탕" type="TTF" isEmbedded="0"/></hh:fontface></hh:fontfaces><hh:charProperties itemCnt="1"><hh:charPr id="0" height="1000" textColor="#000000"><hh:fontRef hangul="0" latin="0"/><hh:underline type="NONE" shape="SOLID" color="#000000"/><hh:strikeout shape="3D" color="#000000"/></hh:charPr></hh:charProperties><hh:paraProperties itemCnt="1"><hh:paraPr id="0"><hh:align horizontal="JUSTIFY" vertical="BASELINE"/><hp:switch><hp:case hp:required-namespace="x"><hh:margin><hc:intent value="-1000" unit="HWPUNIT"/><hc:left value="500" unit="HWPUNIT"/><hc:right value="0" unit="HWPUNIT"/><hc:prev value="0" unit="HWPUNIT"/><hc:next value="0" unit="HWPUNIT"/></hh:margin><hh:lineSpacing type="PERCENT" value="160" unit="HWPUNIT"/></hp:case><hp:default><hh:margin><hc:intent value="-2000" unit="HWPUNIT"/><hc:left value="1000" unit="HWPUNIT"/><hc:right value="0" unit="HWPUNIT"/><hc:prev value="0" unit="HWPUNIT"/><hc:next value="0" unit="HWPUNIT"/></hh:margin><hh:lineSpacing type="PERCENT" value="160" unit="HWPUNIT"/></hp:default></hp:switch></hh:paraPr></hh:paraProperties><hh:styles itemCnt="1"><hh:style id="0" charPrIDRef="0" paraPrIDRef="0"/></hh:styles></hh:refList></hh:head>"##;
+    const SETUP: &str = r#"<hp:secPr><hp:pagePr landscape="WIDELY" width="59528" height="84188"><hp:margin header="1000" footer="1000" gutter="0" left="8504" right="8504" top="5668" bottom="4252"/></hp:pagePr></hp:secPr><hp:ctrl><hp:colPr/></hp:ctrl>"#;
+
+    fn file(sections: &[&str], manifest: &str) -> Vec<u8> {
+        let mut items = String::new();
+        let mut spine = String::new();
+        let mut parts = vec![
+            ("mimetype".to_owned(), "application/hwp+zip".to_owned()),
+            ("META-INF/manifest.xml".into(), manifest.into()),
+            ("META-INF/container.xml".into(), r#"<c><rootfiles><rootfile full-path="Contents/content.hpf" media-type="application/hwpml-package+xml"/></rootfiles></c>"#.into()),
+            ("Contents/header.xml".into(), HEADER.into()),
+            (PREVIEW.into(), "old".into()),
+        ];
+        for (i, body) in sections.iter().enumerate() {
+            let name = format!("Contents/section{i}.xml");
+            items.push_str(&format!(r#"<i id="s{i}" href="{name}"/>"#));
+            spine.push_str(&format!(r#"<r idref="s{i}"/>"#));
+            parts.push((
+                name,
+                format!(r#"<hs:sec xmlns:hs="s" xmlns:hp="p">{body}</hs:sec>"#),
+            ));
+        }
+        parts.push(("Contents/content.hpf".into(), format!(
+            r#"<p><manifest><i id="h" href="Contents/header.xml"/>{items}</manifest><spine>{spine}</spine></p>"#
+        )));
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, content) in parts {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn p(content: &str) -> String {
+        format!(
+            r#"<hp:p id="1" paraPrIDRef="0" styleIDRef="0" pageBreak="0"><hp:run charPrIDRef="0">{content}</hp:run></hp:p>"#
+        )
+    }
+
+    fn texts(d: &Document) -> Vec<String> {
+        d.paragraphs().iter().map(|p| p.text()).collect()
+    }
+
+    #[test]
+    fn edits_keep_everything_else() {
+        let tab = r#"<hp:tab width="4000" leader="3" type="1"/>"#;
+        let first = p(&format!("{SETUP}<hp:t>a{tab}b &amp; c</hp:t>"));
+        let last = p("<hp:t>끝</hp:t>");
+        let bytes = file(&[&format!("{first}{last}")], "");
+        assert!(is_hwpx(bytes.clone()));
+        let file = Hwpx::open(bytes.clone()).unwrap();
+        assert_eq!(file.save(file.document()).unwrap(), bytes);
+        assert_eq!(texts(file.document()), ["a\tb & c", "끝"]);
+
+        let mut d = file.document().clone();
+        let node = d.paragraphs()[0].id;
+        let text = "<가>".into();
+        d.apply(Op::ReplaceText {
+            node,
+            range: 0..1,
+            text,
+        })
+        .unwrap();
+        d.apply(Op::SplitParagraph {
+            node,
+            at: 3,
+            new_node: NodeId(99),
+        })
+        .unwrap();
+        let mut saved = Hwpx::open(file.save(&d).unwrap()).unwrap();
+        assert_eq!(texts(saved.document()), texts(&d));
+        assert_eq!(saved.xml.matches(SETUP).count(), 1);
+        assert!(
+            saved.xml.contains(tab) && saved.xml.contains(&last),
+            "{}",
+            saved.xml
+        );
+        assert_eq!(saved.document().styles.last_section, d.styles.last_section);
+        assert_eq!(
+            saved.package.part(PREVIEW).unwrap(),
+            "<가>\r\n\tb & c\r\n끝\r\n"
+        );
+        assert_eq!(saved.header_part, "Contents/header.xml");
+    }
+
+    #[test]
+    fn changed_formats_are_added_to_the_header() {
+        let file = Hwpx::open(file(&[&p("<hp:t>가나</hp:t>")], "")).unwrap();
+        let mut d = file.document().clone();
+        let before = d.styles.layout(d.paragraphs()[0]);
+        assert_eq!(before.indent_left, Some(300));
+        assert_eq!(before.first_line, Some(-200));
+        assert_eq!(before.line_spacing, Some(LineSpacing::Multiple(384)));
+        let node = d.paragraphs()[0].id;
+        let changes = CharFormat {
+            bold: Some(true),
+            strike: Some(true),
+            color: Some(0xC0_0000),
+            half_points: Some(30),
+            east_asian_font: Some("A & \"B\"".into()),
+            ..CharFormat::default()
+        };
+        d.apply(Op::Format {
+            node,
+            range: 0..1,
+            changes,
+        })
+        .unwrap();
+        let format = ParagraphFormat {
+            align: Some(Align::Center),
+            indent_left: Some(720),
+            space_after: Some(240),
+            line_spacing: Some(LineSpacing::Exactly(400)),
+            ..ParagraphFormat::default()
+        };
+        d.apply(Op::FormatParagraph { node, format }).unwrap();
+        let saved = Hwpx::open(file.save(&d).unwrap()).unwrap();
+        let look = |d: &Document| {
+            let p = d.paragraphs()[0].clone();
+            let runs = p.inlines.iter().filter_map(|i| match i {
+                Inline::Text { text, format } => {
+                    Some((text.clone(), d.styles.resolve(p.style.as_deref(), format)))
+                }
+                Inline::Opaque { .. } => None,
+            });
+            (d.styles.layout(&p), runs.collect::<Vec<_>>())
+        };
+        assert_eq!(look(saved.document()), look(&d));
+        assert_eq!(saved.header.chars.len(), 2);
+
+        // Less indent than the first line hangs out takes the first line along.
+        let format = ParagraphFormat {
+            indent_left: Some(100),
+            ..ParagraphFormat::default()
+        };
+        d.apply(Op::FormatParagraph { node, format }).unwrap();
+        let hung = Hwpx::open(file.save(&d).unwrap()).unwrap();
+        let hung = look(hung.document()).0;
+        assert_eq!((hung.indent_left, hung.first_line), (Some(100), Some(-100)));
+        assert_eq!(saved.header.chars["0"], file.header.chars["0"]);
+    }
+
+    #[test]
+    fn reads_tables_and_sections_and_edits_cells() {
+        let cell = |row: usize, col: usize, rows: usize, text: &str| {
+            let text = p(&format!("<hp:t>{text}</hp:t>"));
+            format!(
+                r#"<hp:tc header="0"><hp:subList>{text}</hp:subList><hp:cellAddr colAddr="{col}" rowAddr="{row}"/><hp:cellSpan colSpan="1" rowSpan="{rows}"/><hp:cellSz width="5000" height="1"/></hp:tc>"#
+            )
+        };
+        let (a, b, c) = (cell(0, 0, 2, "a"), cell(0, 1, 1, "b"), cell(1, 1, 1, "c"));
+        let table = format!(
+            r#"<hp:tbl pageBreak="CELL" repeatHeader="1"><hp:tr>{a}{b}</hp:tr><hp:tr>{c}</hp:tr></hp:tbl>"#
+        );
+        let first = format!("{}{}", p(&format!("{SETUP}<hp:t>x</hp:t>")), p(&table));
+        let second = p(&format!("{SETUP}<hp:t>y</hp:t>"));
+        let file = Hwpx::open(file(&[&first, &second], "")).unwrap();
+        let mut d = file.document().clone();
+        let section = d.styles.last_section;
+        assert_eq!((section.width, section.top), (11905, 1333));
+        assert_eq!(d.styles.sections.len(), 1);
+        let table = d.blocks.iter().find_map(|b| match &**b {
+            Block::Table(t) => Some(t),
+            Block::Paragraph(_) => None,
+        });
+        let table = table.unwrap();
+        assert_eq!(table.columns, [1000, 1000]);
+        assert!(
+            table
+                .cells()
+                .map(|c| c.continues)
+                .eq([false, false, true, false])
+        );
+
+        let find =
+            |d: &Document, text: &str| d.paragraphs().iter().find(|p| p.text() == text).unwrap().id;
+        for (old, new) in [("c", "셀"), ("y", "둘째")] {
+            let node = find(&d, old);
+            d.apply(Op::ReplaceText {
+                node,
+                range: 0..1,
+                text: new.into(),
+            })
+            .unwrap();
+        }
+        let saved = Hwpx::open(file.save(&d).unwrap()).unwrap();
+        assert_eq!(texts(saved.document()), texts(&d));
+        assert!(saved.xml.contains(&a) && saved.xml.contains(&b));
+    }
+
+    #[test]
+    fn merged_cells_give_the_sizes_others_leave_open() {
+        let cells = vec![(0, 2, 12685), (2, 1, 6341), (0, 1, 6344), (1, 2, 12685)];
+        assert_eq!(tracks(cells), [1268, 1268, 1268]);
+        assert_eq!(tracks(vec![(0, 2, 1000), (3, 1, 50)]), [100, 100, 0, 10]);
+        assert_eq!(tracks(vec![(0, 1, 500), (0, 2, 100)]), [100, 0]);
+    }
+
+    #[test]
+    fn rejects_what_it_cannot_store_or_read() {
+        let body = p("<hp:t>a</hp:t>");
+        let locked = Hwpx::open(file(&[&body], "<m><encryption-data/></m>"));
+        assert!(matches!(locked, Err(HwpxError::Encrypted)));
+        assert!(Hwpx::open(file(&["<hp:p>"], "")).is_err());
+        assert!(Hwpx::open(file(&[], "")).is_err());
+
+        let file = Hwpx::open(file(&[&body], "")).unwrap();
+        let mut d = file.document().clone();
+        let node = d.paragraphs()[0].id;
+        d.apply(Op::ReplaceText {
+            node,
+            range: 0..0,
+            text: "\u{1}".into(),
+        })
+        .unwrap();
+        assert!(matches!(file.save(&d), Err(HwpxError::InvalidCharacter(1))));
+    }
+}

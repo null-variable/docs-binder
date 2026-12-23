@@ -173,15 +173,11 @@ impl StyleSheet {
                     .and_then(|id| layouts.get(id).copied())
                     .unwrap_or(default_layout),
                 layouts,
-                own_layouts: BTreeMap::new(),
-                sections: BTreeMap::new(),
-                last_section: model::Section::default(),
-                page_breaks: Default::default(),
                 default: default_id
                     .and_then(|id| paragraphs.get(&id).cloned())
                     .unwrap_or(defaults),
                 paragraphs,
-                runs: BTreeMap::new(),
+                ..Styles::default()
             },
             characters: resolved(&characters, CharFormat::default()),
             theme,

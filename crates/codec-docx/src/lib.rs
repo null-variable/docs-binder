@@ -235,6 +235,8 @@ impl<'a> BlockReader<'a> {
                 cells,
                 is_header: is_on("tblHeader")?,
                 keep_whole: is_on("cantSplit")?,
+                // shortcut: row heights, cell margins and vertical alignment are not read, read them with table styles
+                height: 0,
             });
         }
         let mut columns = Vec::new();
@@ -264,6 +266,8 @@ impl<'a> BlockReader<'a> {
             span: span.unwrap_or(1).clamp(1, 63),
             continues: merge.is_some_and(|v| v.as_deref() != Some("restart")),
             blocks: self.blocks(element)?,
+            align: Default::default(),
+            margins: Default::default(),
         })
     }
 
