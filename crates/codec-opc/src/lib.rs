@@ -129,9 +129,9 @@ impl Package {
         }
     }
 
-    /// Writes the package with some parts replaced. Other parts keep their compressed bytes;
-    /// without replacements the result is the original file.
-    pub fn patched(&self, parts: &BTreeMap<String, String>) -> Result<Vec<u8>, OpcError> {
+    /// Writes the package with some parts replaced, or left out for `None`. Other parts keep their
+    /// compressed bytes; without replacements the result is the original file.
+    pub fn patched(&self, parts: &BTreeMap<String, Option<String>>) -> Result<Vec<u8>, OpcError> {
         if parts.is_empty() {
             return Ok(self.bytes.to_vec());
         }
@@ -141,7 +141,8 @@ impl Package {
             let file = archive.by_index_raw(i)?;
             let name = file.name()?.into_owned();
             match parts.get(&name) {
-                Some(content) => {
+                Some(None) => {}
+                Some(Some(content)) => {
                     let options = file.options();
                     out.start_file(name, options)?;
                     out.write_all(content.as_bytes())?;
@@ -209,10 +210,14 @@ mod tests {
         let package = Package::open(bytes.clone()).unwrap();
         assert_eq!(package.patched(&BTreeMap::new()).unwrap(), bytes);
         let patched = package
-            .patched(&BTreeMap::from([("a".into(), "changed".into())]))
+            .patched(&BTreeMap::from([("a".into(), Some("changed".into()))]))
             .unwrap();
         let mut reopened = Package::open(patched).unwrap();
         assert_eq!(reopened.part("a").unwrap(), "changed");
+        assert_eq!(reopened.part("b").unwrap(), "two");
+        let without = package.patched(&BTreeMap::from([("a".into(), None)]));
+        let mut reopened = Package::open(without.unwrap()).unwrap();
+        assert!(reopened.part("a").is_err());
         assert_eq!(reopened.part("b").unwrap(), "two");
     }
 }

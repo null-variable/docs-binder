@@ -94,7 +94,7 @@ impl Docx {
         out.push_str(&self.xml[copied..]);
         Ok(self
             .package
-            .patched(&BTreeMap::from([(self.part.clone(), out)]))?)
+            .patched(&BTreeMap::from([(self.part.clone(), Some(out))]))?)
     }
 }
 

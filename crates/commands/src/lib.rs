@@ -152,12 +152,13 @@ impl Session {
     pub fn save(&mut self, id: u64) -> Result<PathBuf, CommandError> {
         let doc = self.document(id)?;
         let bytes = doc.file.save(&doc.store.snapshot())?;
-        let path = write_copy(&doc.path, doc.saved_to.as_deref(), &bytes).map_err(|source| {
-            CommandError::File {
-                path: doc.path.clone(),
-                source,
-            }
-        })?;
+        let path =
+            write_copy(&doc.path, doc.saved_to.as_deref(), "docx", &bytes).map_err(|source| {
+                CommandError::File {
+                    path: doc.path.clone(),
+                    source,
+                }
+            })?;
         doc.saved_to = Some(path.clone());
         doc.saved = doc.store.snapshot();
         doc.store.mark_saved();
@@ -886,8 +887,14 @@ fn save(session: &mut Session, args: SaveArgs) -> Result<Value, CommandError> {
     Ok(json!({ "path": session.save(args.doc_id)? }))
 }
 
-/// Atomically writes `name.edited.docx`, replacing a file only if this session created it.
-fn write_copy(original: &Path, own: Option<&Path>, bytes: &[u8]) -> io::Result<PathBuf> {
+/// Atomically writes `name.edited.` with `extension` beside the original. Replaces only `own`, the
+/// copy written before.
+pub fn write_copy(
+    original: &Path,
+    own: Option<&Path>,
+    extension: &str,
+    bytes: &[u8],
+) -> io::Result<PathBuf> {
     let dir = match original.parent() {
         Some(dir) if dir != Path::new("") => dir,
         _ => Path::new("."),
@@ -908,7 +915,7 @@ fn write_copy(original: &Path, own: Option<&Path>, bytes: &[u8]) -> io::Result<P
         } else {
             format!("-{n}")
         };
-        let path = dir.join(format!("{stem}.edited{suffix}.docx"));
+        let path = dir.join(format!("{stem}.edited{suffix}.{extension}"));
         match temp.persist_noclobber(&path) {
             Ok(_) => return Ok(path),
             Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => temp = e.file,

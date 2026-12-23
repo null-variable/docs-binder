@@ -1,20 +1,25 @@
 //! Window content for a workbook: the visible cells as tiles, with headers, frozen panes and
 //! the selection drawn over them.
 
+mod input;
+
 use std::{collections::HashSet, sync::Arc};
 
+use calc::Editor;
 use gpui::{
-    BorderStyle, Bounds, ClickEvent, ClipboardItem, ContentMask, Context, Corners, FocusHandle,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
-    RenderImage, Role, ScrollEvent, SharedString, TextAlign, TextRun, Window, canvas, div, fill,
-    outline, point, prelude::*, px, rgb, rgba, size,
+    BorderStyle, Bounds, ClickEvent, ClipboardItem, ContentMask, Context, Corners,
+    ElementInputHandler, FocusHandle, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Render, RenderImage, Role, ScrollEvent, SharedString, TextAlign,
+    TextRun, Window, canvas, div, fill, outline, point, prelude::*, px, rgb, rgba, size,
 };
 use model::grid::{At, MAX_COLUMNS, MAX_ROWS, Sheet, Sizes, Workbook, column_name};
 use raster::{TILE, cache::TileKey};
 
 use crate::{
-    CopyText, Down, FocusNext, FocusPrevious, Left, LineEnd, LineStart, PageDown, PageUp, Right,
-    SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp, SheetBottom, SheetTop, Up,
+    Backspace, CancelEdit, CellAbove, CellBelow, CopyText, Cut, Delete, Down, EditCell, FocusNext,
+    FocusPrevious, Left, LineEnd, LineStart, NextCell, PageDown, PageUp, Paste, PreviousCell, Redo,
+    Right, SaveCopy, SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp, SheetBottom,
+    SheetTop, Undo, Up,
     document_view::{
         ACCENT, CANVAS, LINE, MUTED, SURFACE, TEXT, button,
         editing::SELECTION,
@@ -136,9 +141,17 @@ struct Frame {
     edges: Vec<Bounds<Pixels>>,
 }
 
-// shortcut: workbooks are only shown, add editing with the grid operations
 pub struct GridView {
-    book: Arc<Workbook>,
+    editor: Editor,
+    /// The state that is in a file.
+    saved: Arc<Workbook>,
+    original: Option<input::Original>,
+    input: Option<input::Input>,
+    /// Counts the states of the workbook, as each has its own tiles.
+    // shortcut: an edit draws all visible tiles again, give blocks their own version when that gets slow
+    version: u64,
+    /// The last state with all tiles on screen, shown until those of a new one are drawn.
+    drawn: u64,
     id: u64,
     engine: Engine,
     sheet: usize,
@@ -193,8 +206,19 @@ fn copied(book: &Workbook, sheet: &Sheet, from: At, to: At) -> String {
 
 impl GridView {
     /// `book` needs at least one sheet.
-    pub fn new(book: Workbook, name: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        book: impl Into<Arc<Workbook>>,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let book = book.into();
         window.set_window_title(name);
+        let view = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            view.update(cx, |this, cx| this.may_close(window, cx))
+                .unwrap_or(true)
+        });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let first = At { row: 0, column: 0 };
@@ -206,7 +230,12 @@ impl GridView {
         Self {
             sheet: book.sheets.iter().position(|s| !s.is_hidden).unwrap_or(0),
             places: vec![place; book.sheets.len()],
-            book: Arc::new(book),
+            editor: Editor::new(book.clone()),
+            saved: book,
+            original: None,
+            input: None,
+            version: 0,
+            drawn: 0,
             id: next_id(),
             engine: cx.default_global::<Engine>().clone(),
             cells: Bounds::default(),
@@ -219,7 +248,7 @@ impl GridView {
     }
 
     fn sheet(&self) -> &Sheet {
-        &self.book.sheets[self.sheet]
+        &self.editor.book().sheets[self.sheet]
     }
 
     fn place(&mut self) -> &mut Place {
@@ -345,6 +374,9 @@ impl GridView {
     }
 
     fn page(&mut self, down: bool, cx: &mut Context<Self>) {
+        if !self.finish(cx) {
+            return;
+        }
         let (_, rows) = self.axes();
         let height = (rows.extent - rows.frozen).max(0.);
         let row = self.places[self.sheet].head.row;
@@ -357,6 +389,9 @@ impl GridView {
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        if !self.leave(window, cx) {
+            return;
+        }
         let hit = self.hit(event.position);
         let on_columns = event.position.y < self.cells.top();
         let on_rows = event.position.x < self.cells.left();
@@ -375,13 +410,20 @@ impl GridView {
             cx.notify();
             return;
         }
-        self.selecting = true;
         let extend = event.modifiers.shift;
         let hit = if extend { hit } else { self.whole_cell(hit).0 };
         self.select(hit, extend, cx);
+        if event.click_count == 2 {
+            self.edit_cell(cx);
+        } else {
+            self.selecting = true;
+        }
     }
 
     fn select_all(&mut self, cx: &mut Context<Self>) {
+        if !self.finish(cx) {
+            return;
+        }
         let place = self.place();
         place.head = At { row: 0, column: 0 };
         place.anchor = At {
@@ -391,7 +433,14 @@ impl GridView {
         cx.notify();
     }
 
-    fn copy(&mut self, cx: &mut Context<Self>) {
+    fn copy(&mut self, cut: bool, cx: &mut Context<Self>) {
+        if let Some(input) = &self.input {
+            // Nothing is selected within the text, so there is nothing to cut.
+            if !cut {
+                cx.write_to_clipboard(ClipboardItem::new_string(input.text.clone()));
+            }
+            return;
+        }
         let (from, to) = self.selected();
         let (rows, columns) = self.sheet().size();
         let to = At {
@@ -404,13 +453,16 @@ impl GridView {
             cx.notify();
             return;
         }
-        let (book, sheet) = (self.book.clone(), self.sheet);
+        let (book, sheet) = (self.editor.book().clone(), self.sheet);
         let job = cx.background_spawn(async move { copied(&book, &book.sheets[sheet], from, to) });
         cx.spawn(async move |_, cx| {
             let text = job.await;
             cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
         })
         .detach();
+        if cut {
+            self.clear(cx);
+        }
     }
 
     /// The tiles of each pane with the pane and their place on screen, and up to `screens`
@@ -434,7 +486,7 @@ impl GridView {
                         let key = TileKey {
                             document: self.id,
                             page: self.sheet,
-                            content: 0,
+                            content: self.version,
                             dpi: (96. * self.scale).to_bits(),
                             column,
                             row,
@@ -453,6 +505,10 @@ impl GridView {
         if self.drawing {
             return;
         }
+        let on_screen = self.tiles(0.).into_iter().map(|(.., key)| key).collect();
+        if self.engine.missing(on_screen).is_empty() {
+            self.drawn = self.version;
+        }
         let mut seen = HashSet::new();
         let around = [0., 1.].into_iter().flat_map(|screens| self.tiles(screens));
         let mut keys: Vec<_> = around.map(|(_, _, key)| key).collect();
@@ -465,7 +521,7 @@ impl GridView {
             return;
         }
         self.drawing = true;
-        let (book, engine) = (self.book.clone(), self.engine.clone());
+        let (book, engine) = (self.editor.book().clone(), self.engine.clone());
         let job = cx.background_spawn(async move { engine.draw_cells(&book, &missing) });
         cx.spawn(async move |this, cx| {
             let drawn = job.await;
@@ -487,10 +543,15 @@ impl GridView {
         let mut frame = Frame::default();
         let origin = self.cells.origin;
         let tiles = self.tiles(0.);
-        let keys: Vec<_> = tiles.iter().map(|(_, _, key)| *key).collect();
-        let images = self.engine.images(&keys);
+        let before = |key: TileKey| TileKey {
+            content: self.drawn,
+            ..key
+        };
+        let keys = tiles.iter().flat_map(|(.., key)| [*key, before(*key)]);
+        let images = self.engine.images(&keys.collect::<Vec<_>>());
         for (pane, area, key) in tiles {
-            if let Some((_, image)) = images.iter().find(|(k, _)| *k == key) {
+            let image = |key| images.iter().find(|(k, _)| *k == key);
+            if let Some((_, image)) = image(key).or_else(|| image(before(key))) {
                 frame.tiles.push((pane, area, image.clone()));
             }
         }
@@ -629,6 +690,9 @@ impl GridView {
                     }
                 });
 
+                let focus = painted.read(cx).focus.clone();
+                let handler = ElementInputHandler::new(bounds, painted.clone());
+                window.handle_input(&focus, handler, cx);
                 window.on_mouse_event({
                     let view = painted.clone();
                     move |event: &MouseMoveEvent, phase, _, cx| {
@@ -659,11 +723,10 @@ impl GridView {
     /// Name and content of the active cell.
     fn content(&self) -> String {
         let at = self.whole_cell(self.places[self.sheet].head).0;
-        let sheet = self.sheet();
-        let content = match sheet.formulas.get(&at) {
-            // shortcut: shared formulas are written for another cell, show them when formulas can be written out
-            Some(formula) if formula.offset == (0, 0) => format!("={}", formula.text),
-            _ => shown(&self.book, sheet, at),
+        let sheet = self.sheet;
+        let content = match &self.input {
+            Some(input) => input.text.clone(),
+            None => calc::editable(self.editor.book(), model::grid::Place { sheet, at }),
         };
         format!("{at}  {content}").replace(['\r', '\n'], " ")
     }
@@ -672,6 +735,7 @@ impl GridView {
 impl Render for GridView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content: SharedString = self.content().into();
+        let outdated = self.editor.book().outdated.len();
         let bar = div()
             .h(px(44.))
             .flex_none()
@@ -687,7 +751,11 @@ impl Render for GridView {
                     .min_w_0()
                     .truncate()
                     .child(self.message.clone().unwrap_or(content.clone())),
-            );
+            )
+            .when(outdated > 0, |bar| {
+                let text = format!("Results that could not be updated: {outdated}");
+                bar.child(div().flex_none().text_color(rgb(MUTED)).child(text))
+            });
         let stop = |this: &mut Self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
             this.selecting = false;
             cx.notify();
@@ -699,6 +767,7 @@ impl Render for GridView {
             .key_context("Grid")
             .track_focus(&self.focus)
             .tab_index(0)
+            .relative()
             .flex_1()
             .min_h_0()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
@@ -713,41 +782,46 @@ impl Render for GridView {
                 let by = (f64::from(f32::from(by.x)), f64::from(f32::from(by.y)));
                 this.scroll_to((x - by.0, y - by.1), cx);
             }))
-            .on_action(cx.listener(|this, _: &Left, _, cx| this.step(0, -1, false, cx)))
-            .on_action(cx.listener(|this, _: &Right, _, cx| this.step(0, 1, false, cx)))
-            .on_action(cx.listener(|this, _: &Up, _, cx| this.step(-1, 0, false, cx)))
-            .on_action(cx.listener(|this, _: &Down, _, cx| this.step(1, 0, false, cx)))
-            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| this.step(0, -1, true, cx)))
-            .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.step(0, 1, true, cx)))
-            .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.step(-1, 0, true, cx)))
-            .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.step(1, 0, true, cx)))
+            .on_action(cx.listener(|this, _: &Left, _, cx| this.go(0, -1, false, cx)))
+            .on_action(cx.listener(|this, _: &Right, _, cx| this.go(0, 1, false, cx)))
+            .on_action(cx.listener(|this, _: &Up, _, cx| this.go(-1, 0, false, cx)))
+            .on_action(cx.listener(|this, _: &Down, _, cx| this.go(1, 0, false, cx)))
+            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| this.go(0, -1, true, cx)))
+            .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.go(0, 1, true, cx)))
+            .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.go(-1, 0, true, cx)))
+            .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.go(1, 0, true, cx)))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| this.page(false, cx)))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| this.page(true, cx)))
-            .on_action(cx.listener(|this, _: &LineStart, _, cx| {
-                let head = this.places[this.sheet].head;
-                this.select(At { column: 0, ..head }, false, cx);
-            }))
-            .on_action(cx.listener(|this, _: &LineEnd, _, cx| {
-                let head = this.places[this.sheet].head;
-                let column = this.sheet().size().1.saturating_sub(1);
-                this.select(At { column, ..head }, false, cx);
-            }))
+            .on_action(cx.listener(|this, _: &LineStart, _, cx| this.line_edge(false, cx)))
+            .on_action(cx.listener(|this, _: &LineEnd, _, cx| this.line_edge(true, cx)))
             .on_action(cx.listener(|this, _: &SheetTop, _, cx| {
-                let head = this.places[this.sheet].head;
-                this.select(At { row: 0, ..head }, false, cx);
+                this.jump(|head| At { row: 0, ..head }, cx);
             }))
             .on_action(cx.listener(|this, _: &SheetBottom, _, cx| {
-                let head = this.places[this.sheet].head;
                 let row = this.sheet().size().0.saturating_sub(1);
-                this.select(At { row, ..head }, false, cx);
+                this.jump(|head| At { row, ..head }, cx);
             }))
+            .on_action(cx.listener(|this, _: &CellBelow, _, cx| this.next(1, 0, cx)))
+            .on_action(cx.listener(|this, _: &CellAbove, _, cx| this.next(-1, 0, cx)))
+            .on_action(cx.listener(|this, _: &NextCell, _, cx| this.next(0, 1, cx)))
+            .on_action(cx.listener(|this, _: &PreviousCell, _, cx| this.next(0, -1, cx)))
+            .on_action(cx.listener(|this, _: &EditCell, _, cx| this.edit_cell(cx)))
+            .on_action(cx.listener(|this, _: &CancelEdit, _, cx| this.cancel(cx)))
+            .on_action(cx.listener(|this, _: &Backspace, _, cx| this.delete(false, cx)))
+            .on_action(cx.listener(|this, _: &Delete, _, cx| this.delete(true, cx)))
+            .on_action(cx.listener(|this, _: &Cut, _, cx| this.copy(true, cx)))
+            .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
-            .on_action(cx.listener(|this, _: &CopyText, _, cx| this.copy(cx)))
-            .child(self.surface(cx).size_full());
-        let sheets = self.book.sheets.iter().enumerate();
+            .on_action(cx.listener(|this, _: &CopyText, _, cx| this.copy(false, cx)))
+            .child(self.surface(cx).size_full())
+            .children(self.field());
+        let sheets = self.editor.book().sheets.iter().enumerate();
         let tabs = sheets.filter(|(_, s)| !s.is_hidden).map(|(i, sheet)| {
             button(("sheet", i), sheet.name.clone(), i == self.sheet).on_click(cx.listener(
                 move |this, _: &ClickEvent, window, cx| {
+                    if !this.leave(window, cx) {
+                        return;
+                    }
                     this.sheet = i;
                     this.selecting = false;
                     this.message = None;
@@ -779,6 +853,9 @@ impl Render for GridView {
             .text_size(px(13.))
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
+            .on_action(cx.listener(|this, _: &Undo, _, cx| this.undo(false, cx)))
+            .on_action(cx.listener(|this, _: &Redo, _, cx| this.undo(true, cx)))
+            .on_action(cx.listener(|this, _: &SaveCopy, _, cx| this.save_copy(cx)))
             .child(bar)
             .child(cells)
             .child(tabs)

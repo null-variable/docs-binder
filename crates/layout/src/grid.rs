@@ -326,7 +326,7 @@ mod tests {
         Workbook {
             sheets: vec![sheet],
             styles: vec![CellStyle::default(), wrapped, centered],
-            from_1904: false,
+            ..Workbook::default()
         }
     }
 

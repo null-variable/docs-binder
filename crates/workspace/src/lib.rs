@@ -15,6 +15,7 @@ use std::{
 };
 
 use codec_pdf::Pdf;
+use codec_xlsx::Xlsx;
 use commands::{OpenDocument, Session};
 use document_view::DocumentView;
 use engine::Origin;
@@ -25,7 +26,6 @@ use gpui::{
     WindowOptions, actions, px, size,
 };
 use grid_view::GridView;
-use model::grid::Workbook;
 use pdf_view::PdfView;
 
 // shortcut: UI text is English only, move it to Fluent messages when the Korean UI is added
@@ -85,6 +85,12 @@ actions!(
         PageDown,
         SheetTop,
         SheetBottom,
+        EditCell,
+        CancelEdit,
+        CellBelow,
+        CellAbove,
+        NextCell,
+        PreviousCell,
     ]
 );
 
@@ -215,7 +221,7 @@ fn bind_keys(cx: &mut App) {
         ("secondary-shift-g", Box::new(FindPrevious)),
         ("tab", Box::new(FocusNext)),
         ("shift-tab", Box::new(FocusPrevious)),
-        // Tab types a tab in the document, so F6 is the way out of it.
+        // Tab types a tab in the document and goes to the next cell, so F6 is the way out of them.
         ("f6", Box::new(FocusNext)),
         ("shift-f6", Box::new(FocusPrevious)),
     ];
@@ -291,7 +297,18 @@ fn bind_keys(cx: &mut App) {
         ("secondary-up", Box::new(SheetTop)),
         ("secondary-down", Box::new(SheetBottom)),
         ("secondary-a", Box::new(SelectAll)),
+        ("secondary-x", Box::new(Cut)),
         ("secondary-c", Box::new(CopyText)),
+        ("secondary-v", Box::new(Paste)),
+        ("backspace", Box::new(Backspace)),
+        ("shift-backspace", Box::new(Backspace)),
+        ("delete", Box::new(Delete)),
+        ("f2", Box::new(EditCell)),
+        ("escape", Box::new(CancelEdit)),
+        ("enter", Box::new(CellBelow)),
+        ("shift-enter", Box::new(CellAbove)),
+        ("tab", Box::new(NextCell)),
+        ("shift-tab", Box::new(PreviousCell)),
     ];
     let find: Vec<(&str, Box<dyn Action>)> = vec![
         ("backspace", Box::new(Backspace)),
@@ -403,7 +420,7 @@ enum Opened {
     /// With something to tell the user about it.
     Document(Box<OpenDocument>, Option<String>),
     Pdf(Box<Pdf>),
-    Workbook(Box<Workbook>),
+    Workbook(Box<Xlsx>, PathBuf),
 }
 
 /// Goes by the content of the file, not by its extension.
@@ -420,11 +437,11 @@ fn read_file(path: PathBuf) -> Result<Opened, String> {
     }
     let bytes = fs::read(&path).map_err(|e| e.to_string())?;
     if codec_xlsx::is_workbook(bytes.clone()) {
-        let book = codec_xlsx::read(bytes).map_err(|e| e.to_string())?;
-        if book.sheets.is_empty() {
+        let file = Xlsx::open(bytes).map_err(|e| e.to_string())?;
+        if file.book().sheets.is_empty() {
             return Err("the workbook has no sheets".into());
         }
-        return Ok(Opened::Workbook(Box::new(book)));
+        return Ok(Opened::Workbook(Box::new(file), path));
     }
     drop(bytes);
     let Some(data) = dirs::data_local_dir() else {
@@ -497,9 +514,9 @@ async fn open_all(files: Vec<PathBuf>, session: SharedSession, cx: &mut AsyncApp
                 })
                 .await
             }
-            Ok(Opened::Workbook(book)) => {
+            Ok(Opened::Workbook(file, path)) => {
                 show(cx, move |window, cx| {
-                    cx.new(|cx| GridView::new(*book, &title, window, cx))
+                    cx.new(|cx| GridView::open(*file, path, window, cx))
                 })
                 .await
             }
@@ -534,13 +551,19 @@ fn report(message: String, cx: &mut App) {
 fn quit(session: SharedSession, cx: &mut App) {
     // The window that dispatched the action is busy until this returns.
     cx.defer(move |cx| {
+        let mut modified = false;
         for window in cx.windows() {
+            // Updates fail only for a window that is closing.
             if let Some(window) = window.downcast::<DocumentView>() {
-                // Fails only for a window that is closing.
                 let _ = window.update(cx, |view, _, cx| view.finish_composition(cx));
+            } else if let Some(window) = window.downcast::<GridView>() {
+                let _ = window.update(cx, |view, _, cx| {
+                    view.finish(cx);
+                    modified |= view.is_modified();
+                });
             }
         }
-        let modified = lock(&session).documents.values().any(|d| d.is_modified());
+        modified |= lock(&session).documents.values().any(|d| d.is_modified());
         let front = cx.active_window().or_else(|| cx.windows().first().copied());
         let leave = move |cx: &mut App| {
             for document in lock(&session).documents.values_mut() {

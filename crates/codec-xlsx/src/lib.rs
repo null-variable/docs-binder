@@ -1,5 +1,6 @@
-//! Reads XLSX workbooks: values as the original app saved them, and formulas.
+//! Reads XLSX workbooks: values as the original app saved them, and formulas. Saves changed cells.
 
+mod save;
 mod styles;
 
 use std::{collections::HashMap, sync::Arc};
@@ -40,14 +41,47 @@ pub fn is_workbook(bytes: Vec<u8>) -> bool {
 }
 
 pub fn read(bytes: Vec<u8>) -> Result<Workbook> {
-    let mut package = Package::open(bytes)?;
-    let main = package.main_part()?;
+    let book = Xlsx::open(bytes)?.book;
+    Ok(Arc::unwrap_or_clone(book))
+}
+
+/// A workbook with the file it came from.
+pub struct Xlsx {
+    package: Package,
+    /// As it was read.
+    book: Arc<Workbook>,
+    /// Name of the part that lists the sheets.
+    main: String,
+    /// Names of the parts of the sheets.
+    parts: Vec<String>,
+}
+
+impl Xlsx {
+    pub fn open(bytes: Vec<u8>) -> Result<Self> {
+        let mut package = Package::open(bytes)?;
+        let main = package.main_part()?;
+        let (book, parts) = workbook(&mut package, &main)?;
+        Ok(Self {
+            package,
+            book: book.into(),
+            main,
+            parts,
+        })
+    }
+
+    pub fn book(&self) -> &Arc<Workbook> {
+        &self.book
+    }
+}
+
+/// Reads the workbook and the names of the parts of its sheets.
+fn workbook(package: &mut Package, main: &str) -> Result<(Workbook, Vec<String>)> {
     let mut list = SheetList::default();
-    walk(&package.part(&main)?, &mut list)?;
+    walk(&package.part(main)?, &mut list)?;
     if !list.is_workbook {
         return Err(XlsxError::Malformed("the main part is not a workbook"));
     }
-    let relations = package.relations(&main)?;
+    let relations = package.relations(main)?;
     let mut strings = Strings::default();
     if let Some(r) = relations.iter().find(|r| r.is("/sharedStrings")) {
         walk(&package.part(&r.target)?, &mut strings)?;
@@ -70,7 +104,9 @@ pub fn read(bytes: Vec<u8>) -> Result<Workbook> {
         sheets: Vec::new(),
         styles: looks.cells,
         from_1904: list.from_1904,
+        ..Workbook::default()
     };
+    let mut parts = Vec::new();
     for (name, id, is_hidden) in list.sheets {
         let relation = relations.iter().find(|r| r.id == id);
         let relation = relation.ok_or(XlsxError::Malformed("a sheet has no part"))?;
@@ -78,11 +114,62 @@ pub fn read(bytes: Vec<u8>) -> Result<Workbook> {
         // Sheets that are a single chart have no cells.
         if relation.is("/worksheet") {
             walk(&package.part(&relation.target)?, &mut sheet)?;
+            match locked(package, &relation.target) {
+                Ok(areas) => sheet.sheet.locked = areas,
+                // Editing what cannot be read would break the file.
+                Err(_) => sheet.sheet.is_protected = true,
+            }
+        } else {
+            sheet.sheet.is_protected = true;
         }
         sheet.sheet.is_hidden = is_hidden;
         book.sheets.push(sheet.sheet);
+        parts.push(relation.target.clone());
     }
-    Ok(book)
+    Ok((book, parts))
+}
+
+/// Areas of a sheet whose content is also stored with a table or pivot table.
+fn locked(package: &mut Package, sheet: &str) -> Result<Vec<(At, At)>> {
+    let mut areas = Areas::default();
+    for relation in package.relations(sheet)? {
+        if relation.is("/table") || relation.is("/pivotTable") {
+            walk(&package.part(&relation.target)?, &mut areas)?;
+        }
+    }
+    Ok(areas.0)
+}
+
+#[derive(Default)]
+struct Areas(Vec<(At, At)>);
+
+impl Visitor for Areas {
+    fn start(&mut self, name: &str, element: &BytesStart) -> Result<()> {
+        if !matches!(name, "table" | "location") {
+            return Ok(());
+        }
+        let (mut place, mut headers, mut totals) = (None, 1, 0);
+        attributes(element, |name, value| match name {
+            "ref" => place = area(value),
+            "headerRowCount" => headers = value.parse().unwrap_or(1),
+            "totalsRowCount" => totals = value.parse().unwrap_or(0),
+            _ => {}
+        })?;
+        let (first, last) = place.ok_or(XlsxError::Malformed("a table has no area"))?;
+        if name == "location" {
+            self.0.push((first, last));
+            return Ok(());
+        }
+        if headers > 0 {
+            let row = first.row.saturating_add(headers - 1).min(last.row);
+            self.0.push((first, At { row, ..last }));
+        }
+        if totals > 0 {
+            let row = last.row.saturating_sub(totals - 1).max(first.row);
+            self.0.push((At { row, ..first }, last));
+        }
+        Ok(())
+    }
 }
 
 /// Takes in a part from start to end. Names are without prefix.
@@ -409,15 +496,16 @@ impl SheetReader<'_> {
                 Ok(())
             }
             "mergeCell" => attributes(element, |name, value| {
-                let corners = value.split_once(':');
-                if let ("ref", Some((a, b))) = (name, corners)
-                    && let (Some(a), Some(b)) = (position(a), position(b))
-                    && a.row <= b.row
-                    && a.column <= b.column
-                    && b.row < MAX_ROWS
-                    && b.column < MAX_COLUMNS
+                if name == "ref"
+                    && let Some((a, b)) = area(value)
+                    && a != b
                 {
                     sheet.merged.push((a, b));
+                }
+            }),
+            "sheetProtection" => attributes(element, |name, value| {
+                if name == "sheet" {
+                    sheet.is_protected = is_on(value);
                 }
             }),
             _ => Ok(()),
@@ -473,11 +561,20 @@ impl Visitor for SheetReader<'_> {
             "v" | "t" if self.is_in_cell => self.reads = Some(Part::Value),
             "f" if self.is_in_cell => {
                 let (mut is_shared, mut group) = (false, None);
+                let (mut is_array, mut filled) = (false, None);
                 attributes(element, |name, value| match name {
-                    "t" => is_shared = value == "shared",
+                    "t" => {
+                        is_shared = value == "shared";
+                        is_array = matches!(value, "array" | "dataTable");
+                    }
                     "si" => group = value.parse().ok(),
+                    "ref" => filled = area(value),
                     _ => {}
                 })?;
+                if is_array {
+                    let filled = filled.unwrap_or((self.next, self.next));
+                    self.sheet.arrays.push(filled);
+                }
                 self.group = group.filter(|_| is_shared);
                 self.has_formula = true;
                 self.reads = Some(Part::Formula);
@@ -504,7 +601,7 @@ impl Visitor for SheetReader<'_> {
                 let (value, style) = (self.cell_value()?, self.style);
                 if self.has_formula {
                     let formula = self.cell_formula(at);
-                    self.sheet.formulas.insert(at, formula);
+                    Arc::make_mut(&mut self.sheet.formulas).insert(at, formula);
                 }
                 let is_plain = value == Value::Empty && style == 0 && !self.has_formula;
                 if !is_plain {
@@ -517,6 +614,15 @@ impl Visitor for SheetReader<'_> {
         }
         Ok(())
     }
+}
+
+/// Reads an area such as `A1:B2`, or `A1` for a single cell.
+fn area(name: &str) -> Option<(At, At)> {
+    let (a, b) = name.split_once(':').unwrap_or((name, name));
+    let (a, b) = (position(a)?, position(b)?);
+    let is_valid =
+        a.row <= b.row && a.column <= b.column && b.row < MAX_ROWS && b.column < MAX_COLUMNS;
+    is_valid.then_some((a, b))
 }
 
 /// Reads a position such as `AB12`.
@@ -541,12 +647,12 @@ mod tests {
     use std::io::{Cursor, Write};
     use zip::{ZipWriter, write::SimpleFileOptions};
 
-    fn workbook(cells: &str) -> Vec<u8> {
+    pub fn workbook(cells: &str) -> Vec<u8> {
         sheet(&format!("<sheetData>{cells}</sheetData>"))
     }
 
     /// A workbook whose first sheet has this content.
-    fn sheet(content: &str) -> Vec<u8> {
+    pub fn sheet(content: &str) -> Vec<u8> {
         let kind = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
         let relation = |id: &str, name: &str, target: &str| {
             format!(r#"<Relationship Id="{id}" Type="{kind}/{name}" Target="{target}"/>"#)
@@ -562,8 +668,25 @@ mod tests {
                 list(
                     relation("rId1", "worksheet", "worksheets/other.xml")
                         + &relation("rId2", "worksheet", "/xl/worksheets/first.xml")
-                        + &relation("rId3", "sharedStrings", "sharedStrings.xml"),
+                        + &relation("rId3", "sharedStrings", "sharedStrings.xml")
+                        + &relation("rId4", "calcChain", "calcChain.xml"),
                 ),
+            ),
+            (
+                "[Content_Types].xml",
+                r#"<Types><Override PartName="/xl/calcChain.xml" ContentType="c"/></Types>"#.into(),
+            ),
+            (
+                "xl/calcChain.xml",
+                r#"<calcChain><c r="B3" i="7"/></calcChain>"#.into(),
+            ),
+            (
+                "xl/worksheets/_rels/first.xml.rels",
+                list(relation("rId1", "table", "../tables/table1.xml")),
+            ),
+            (
+                "xl/tables/table1.xml",
+                r#"<table ref="H5:I9" totalsRowCount="1"/>"#.into(),
             ),
             (
                 "xl/workbook.xml",
@@ -646,6 +769,18 @@ mod tests {
         assert_eq!(heights, [330, 600, 330, 0, 330]);
         let at = |row, column| At { row, column };
         assert_eq!(first.merged, [(at(0, 0), at(1, 2))]);
+    }
+
+    #[test]
+    fn cells_stored_elsewhere_are_locked() {
+        let content = r#"<sheetData><row r="1"><c r="A1"><f t="array" ref="A1:A2">B1:B2</f><v>1</v></c></row></sheetData>"#;
+        let book = read(sheet(content)).unwrap();
+        let is_locked = |name| book.sheets[0].is_locked(position(name).unwrap());
+        let locked = ["A1", "A2", "H5", "I5", "I9"].map(is_locked);
+        assert_eq!(locked, [true; 5]);
+        assert_eq!(["A3", "H6", "I8", "H10"].map(is_locked), [false; 4]);
+        let book = read(sheet(r#"<sheetData/><sheetProtection sheet="1"/>"#)).unwrap();
+        assert!(book.sheets[0].is_locked(At { row: 50, column: 0 }));
     }
 
     #[test]

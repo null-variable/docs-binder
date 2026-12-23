@@ -1,13 +1,15 @@
 //! Calculates spreadsheets: reads formulas, follows what depends on what, and works out values.
 
+mod edit;
 mod evaluate;
 mod format;
 mod parse;
 
 use std::collections::{HashMap, HashSet};
 
-use model::grid::{Area, Cell, Place, Value, Workbook};
+use model::grid::{Area, At, Cell, MAX_COLUMNS, MAX_ROWS, Place, Value, Workbook};
 
+pub use edit::{Editor, InputError, editable};
 pub use evaluate::{FUNCTIONS, evaluate};
 pub use format::{Shown, show};
 pub use parse::{Expr, Operator, ParseError, parse};
@@ -15,8 +17,12 @@ pub use parse::{Expr, Operator, ParseError, parse};
 /// The formulas of a workbook and the cells they read.
 #[derive(Debug, Default)]
 pub struct Graph {
-    /// `None` for formulas that cannot be read.
+    /// `None` for formulas that cannot be read, or that fill several cells.
     formulas: HashMap<Place, Option<Expr>>,
+    /// Formulas that may read cells that are not known from their text.
+    unclear: Vec<Place>,
+    /// The cells that a single formula fills.
+    arrays: HashMap<Place, Area>,
     /// Formulas that read an area. Large areas are kept whole instead of cell by cell.
     // shortcut: every changed cell is compared with every area, add an index when workbooks with many different areas get slow
     areas: HashMap<Area, Vec<Place>>,
@@ -28,13 +34,20 @@ impl Graph {
         let names: Vec<_> = book.sheets.iter().map(|s| s.name.clone()).collect();
         let mut graph = Self::default();
         for (sheet, content) in book.sheets.iter().enumerate() {
-            for (at, formula) in &content.formulas {
+            for (at, formula) in content.formulas.iter() {
                 let place = Place { sheet, at: *at };
                 let expr = parse(formula, sheet, &names).ok();
-                if let Some(expr) = &expr {
-                    graph.connect(place, expr);
+                match &expr {
+                    Some(expr) => graph.connect(place, expr),
+                    None => graph.unclear.push(place),
                 }
                 graph.formulas.insert(place, expr);
+            }
+            for (first, last) in content.arrays.iter().filter(|(a, b)| a != b) {
+                let (first, last) = (*first, *last);
+                let place = Place { sheet, at: first };
+                graph.formulas.insert(place, None);
+                graph.arrays.insert(place, Area { sheet, first, last });
             }
         }
         graph
@@ -57,23 +70,72 @@ impl Graph {
                 self.connect(place, a);
                 self.connect(place, b);
             }
-            Expr::Call(_, args) => args.iter().for_each(|arg| self.connect(place, arg)),
+            Expr::Call(name, args) => {
+                if matches!(name.as_str(), "INDIRECT" | "OFFSET") {
+                    self.unclear.push(place);
+                }
+                args.iter().for_each(|arg| self.connect(place, arg));
+                // The cells to add up are as many as those to test, however many are named.
+                if let ("SUMIF" | "AVERAGEIF", [Expr::Area(tested), _, Expr::Area(added)]) =
+                    (name.as_str(), &args[..])
+                {
+                    let last = At {
+                        row: (added.first.row + tested.rows() - 1).min(MAX_ROWS - 1),
+                        column: (added.first.column + tested.columns() - 1).min(MAX_COLUMNS - 1),
+                    };
+                    let read = Area { last, ..*added };
+                    self.areas.entry(read).or_default().push(place);
+                }
+            }
             _ => {}
         }
     }
 
     /// Formulas that read `place`, once for each time they mention it.
-    fn readers(&self, place: Place) -> impl Iterator<Item = Place> {
-        let areas = self.areas.iter().filter(move |(a, _)| a.contains(place));
-        let cells = self.cells.get(&place).into_iter().flatten();
-        cells.chain(areas.flat_map(|(_, readers)| readers)).copied()
+    fn readers(&self, place: Place) -> Vec<Place> {
+        let array = self.arrays.get(&place);
+        let Place { sheet, at } = place;
+        let filled = array.copied().unwrap_or(Area {
+            sheet,
+            first: at,
+            last: at,
+        });
+        let areas = self.areas.iter().filter(|(a, _)| a.overlaps(&filled));
+        let areas = areas.flat_map(|(_, readers)| readers);
+        let cells: Vec<&Place> = match array {
+            Some(array) => {
+                let cells = self.cells.iter().filter(|(p, _)| array.contains(**p));
+                cells.flat_map(|(_, readers)| readers).collect()
+            }
+            None => self.cells.get(&place).into_iter().flatten().collect(),
+        };
+        cells.into_iter().chain(areas).copied().collect()
+    }
+
+    /// Whether the formula in `place` depends on its own result.
+    fn is_circular(&self, place: Place) -> bool {
+        let mut seen = HashSet::new();
+        let mut open = vec![place];
+        while let Some(next) = open.pop() {
+            for reader in self.readers(next) {
+                if reader == place {
+                    return true;
+                }
+                if seen.insert(reader) {
+                    open.push(reader);
+                }
+            }
+        }
+        false
     }
 
     /// Calculates the formulas in `changed` and all that depend on `changed`. Returns those whose
     /// value is not known, which keep their last one: they are part of a circle, use something
-    /// unsupported, or depend on such a cell.
+    /// unsupported, or depend on such a cell. The workbook lists them as outdated.
     pub fn recalculate(&self, book: &mut Workbook, changed: &[Place]) -> Vec<Place> {
-        let mut dirty: HashSet<Place> = changed.iter().copied().collect();
+        // What is outdated already may not be read as if it was known.
+        let unsure = self.unclear.iter().chain(&book.outdated);
+        let mut dirty: HashSet<Place> = changed.iter().chain(unsure).copied().collect();
         let mut open: Vec<Place> = dirty.iter().copied().collect();
         let mut waiting: HashMap<Place, usize> = HashMap::new();
         while let Some(place) = open.pop() {
@@ -98,6 +160,7 @@ impl Graph {
                         let sheet = &mut book.sheets[place.sheet];
                         let style = sheet.cell(place.at).map_or(0, |c| c.style);
                         sheet.set(place.at, Cell { value, style });
+                        book.outdated.remove(&place);
                     }
                     None => {
                         unknown.insert(place);
@@ -118,6 +181,7 @@ impl Graph {
         }
         // What is left waits for itself.
         unknown.extend(dirty);
+        book.outdated.extend(&unknown);
         let mut unknown: Vec<_> = unknown.into_iter().collect();
         unknown.sort_by_key(|p| (p.sheet, p.at));
         unknown
@@ -201,7 +265,7 @@ mod tests {
                 text: (*formula).into(),
                 offset: (0, 0),
             };
-            sheet.formulas.insert(at(name), formula);
+            std::sync::Arc::make_mut(&mut sheet.formulas).insert(at(name), formula);
         }
         Workbook {
             sheets: vec![sheet, Sheet::new("It's 2")],
@@ -342,6 +406,34 @@ mod tests {
         assert_eq!(value("D1"), number(99.));
         assert_eq!(unknown, ["E1", "F1", "E2", "F2"].map(place));
         assert_eq!(value("E2"), Value::Empty);
+    }
+
+    #[test]
+    fn what_may_have_changed_is_outdated() {
+        let mut book = book(
+            &[("A1", number(1.)), ("B2", number(5.)), ("D2", number(7.))],
+            &[
+                ("C1", "Total*2"),
+                ("C2", "C1+1"),
+                ("C3", "SUMIF(A1:A2,1,B1)"),
+                ("D1", "A1:A2*2"),
+                ("E1", "D2+1"),
+                ("F1", "A9+1"),
+            ],
+        );
+        book.sheets[0].arrays.push((at("D1"), at("D2")));
+        let graph = Graph::new(&book);
+        let value = number(1.);
+        book.sheets[0].set(at("A2"), Cell { value, style: 0 });
+        graph.recalculate(&mut book, &[place("A2")]);
+        let outdated: Vec<_> = book.outdated.iter().copied().collect();
+        assert_eq!(outdated, ["C1", "D1", "E1", "C2"].map(place));
+        assert_eq!(book.sheets[0].value(at("C3")), number(5.));
+        let value = number(6.);
+        book.sheets[0].set(at("B2"), Cell { value, style: 0 });
+        graph.recalculate(&mut book, &[place("B2")]);
+        assert_eq!(book.sheets[0].value(at("C3")), number(6.));
+        assert_eq!(book.outdated.len(), 4);
     }
 
     #[test]

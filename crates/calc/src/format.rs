@@ -174,6 +174,20 @@ fn sections(format: &str) -> Vec<Section> {
     all
 }
 
+fn starts_with_section(format: &str, wanted: impl Fn(&Token) -> bool) -> bool {
+    format.len() <= MAX_LENGTH && sections(format).first().is_some_and(|s| s.has(wanted))
+}
+
+pub(crate) fn is_percent(format: &str) -> bool {
+    starts_with_section(format, |t| *t == Token::Percent)
+}
+
+pub(crate) fn is_date(format: &str) -> bool {
+    starts_with_section(format, |t| {
+        matches!(t, Token::Date(..) | Token::Elapsed(..))
+    })
+}
+
 /// The text of a cell with this value. `format` is empty for `General`.
 pub fn show(value: &Value, format: &str, from_1904: bool) -> Shown {
     let plain = |text: String| Shown { text, color: None };

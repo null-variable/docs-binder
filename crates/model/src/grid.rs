@@ -1,7 +1,8 @@
 //! Spreadsheets: sparse cells in blocks of rows, stored column by column.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     sync::Arc,
 };
@@ -39,7 +40,7 @@ pub fn column_name(mut column: u32) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Place {
     pub sheet: usize,
     pub at: At,
@@ -60,6 +61,14 @@ impl Area {
 
     pub fn columns(&self) -> u32 {
         self.last.column - self.first.column + 1
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.sheet == other.sheet
+            && self.first.row <= other.last.row
+            && other.first.row <= self.last.row
+            && self.first.column <= other.last.column
+            && other.first.column <= self.last.column
     }
 
     pub fn contains(&self, place: Place) -> bool {
@@ -136,6 +145,110 @@ pub struct Formula {
     pub text: Arc<str>,
     /// Rows and columns by which relative references move, for cells that share one formula.
     pub offset: (i32, i32),
+}
+
+impl Formula {
+    /// The text as it reads in its own cell, with relative references moved.
+    pub fn written(&self) -> Cow<'_, str> {
+        if self.offset == (0, 0) {
+            return Cow::Borrowed(&self.text);
+        }
+        let is_part = |c: char| c.is_alphanumeric() || "_.$\\".contains(c);
+        let word_end = |text: &str| text.find(|c| !is_part(c)).unwrap_or(text.len());
+        let mut out = String::with_capacity(self.text.len() + 8);
+        let mut rest = &*self.text;
+        while let Some(c) = rest.chars().next() {
+            let length = match c {
+                // A doubled quote reads as the start of another quoted part.
+                '"' | '\'' => rest[1..].find(c).map_or(rest.len(), |i| i + 2),
+                '[' => bracketed(rest),
+                _ if is_part(c) => word_end(rest),
+                _ => c.len_utf8(),
+            };
+            let (token, after) = rest.split_at(length);
+            rest = after;
+            // Functions, sheets and tables may be named like a cell.
+            let is_name = after.starts_with(['(', '!', '['])
+                || after
+                    .strip_prefix(':')
+                    .is_some_and(|last| last[word_end(last)..].starts_with('!'));
+            let in_range = after.starts_with(':') || out.ends_with(':');
+            match moved_reference(token, in_range, self.offset) {
+                Some(moved) if is_part(c) && !is_name => out += &moved,
+                _ => out += token,
+            }
+        }
+        Cow::Owned(out)
+    }
+}
+
+/// Length of the part in brackets that `text` starts with.
+fn bracketed(text: &str) -> usize {
+    let mut depth = 0usize;
+    for (i, c) in text.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return i + 1;
+        }
+    }
+    text.len()
+}
+
+/// `word` moved by rows and columns, or `None` when it is not a reference. Whole rows and columns
+/// such as `A` only count within a range.
+fn moved_reference(word: &str, in_range: bool, by: (i32, i32)) -> Option<String> {
+    let (is_first_fixed, rest) = match word.strip_prefix('$') {
+        Some(rest) => (true, rest),
+        None => (false, word),
+    };
+    let end = rest.find(|c: char| !c.is_ascii_alphabetic());
+    let (letters, rest) = rest.split_at(end.unwrap_or(rest.len()));
+    let (is_second_fixed, digits) = match rest.strip_prefix('$') {
+        Some(rest) => (true, rest),
+        None => (false, rest),
+    };
+    let is_whole = letters.is_empty() || digits.is_empty();
+    let is_reference = letters.len() <= 3
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && !(is_whole && (is_second_fixed || !in_range))
+        && !(letters.is_empty() && digits.is_empty());
+    if !is_reference {
+        return None;
+    }
+    let is_row_fixed = is_second_fixed || (letters.is_empty() && is_first_fixed);
+    let outside = || Some("#REF!".into());
+    let mut out = String::new();
+    if !letters.is_empty() {
+        let digit = |b: u8| u32::from(b.to_ascii_uppercase() - b'A' + 1);
+        let column = letters.bytes().fold(0, |n, b| n * 26 + digit(b)) - 1;
+        if column >= MAX_COLUMNS {
+            return None;
+        }
+        let by = if is_first_fixed { 0 } else { by.1 };
+        let column = column.checked_add_signed(by);
+        let Some(column) = column.filter(|c| *c < MAX_COLUMNS) else {
+            return outside();
+        };
+        out += if is_first_fixed { "$" } else { "" };
+        out += &column_name(column);
+    }
+    if !digits.is_empty() {
+        let row = digits.parse::<u32>().ok()?.checked_sub(1)?;
+        if row >= MAX_ROWS {
+            return None;
+        }
+        let row = row.checked_add_signed(if is_row_fixed { 0 } else { by.0 });
+        let Some(row) = row.filter(|r| *r < MAX_ROWS) else {
+            return outside();
+        };
+        out += if is_row_fixed { "$" } else { "" };
+        out += &(row + 1).to_string();
+    }
+    Some(out)
 }
 
 /// Widths of columns or heights of rows in twips. Hidden ones are 0.
@@ -259,9 +372,16 @@ pub struct Sheet {
     pub frozen: (u32, u32),
     /// First and last cell of areas shown as one cell.
     pub merged: Vec<(At, At)>,
+    /// First and last cell of what a single formula fills.
+    pub arrays: Vec<(At, At)>,
+    /// First and last cell of areas whose content is also stored elsewhere: headers and totals of
+    /// tables, and pivot tables.
+    pub locked: Vec<(At, At)>,
+    // shortcut: protects all cells, read which ones are unlocked when protected forms have to be filled in
+    pub is_protected: bool,
     /// By column and block, so that whole columns are read in one go. Cells are sorted by row.
     blocks: BTreeMap<(u32, u32), Arc<Block>>,
-    pub formulas: HashMap<At, Formula>,
+    pub formulas: Arc<HashMap<At, Formula>>,
     size: (u32, u32),
 }
 
@@ -276,8 +396,11 @@ impl Sheet {
             rows: Sizes::new(300),
             frozen: (0, 0),
             merged: Vec::new(),
+            arrays: Vec::new(),
+            locked: Vec::new(),
+            is_protected: false,
             blocks: BTreeMap::new(),
-            formulas: HashMap::new(),
+            formulas: Arc::default(),
             size: (0, 0),
         }
     }
@@ -317,6 +440,55 @@ impl Sheet {
         self.size.1 = self.size.1.max(at.column + 1);
     }
 
+    pub fn is_locked(&self, at: At) -> bool {
+        let mut areas = self.arrays.iter().chain(&self.locked);
+        self.is_protected
+            || areas.any(|(first, last)| {
+                (first.row..=last.row).contains(&at.row)
+                    && (first.column..=last.column).contains(&at.column)
+            })
+    }
+
+    /// Cells whose content, style or formula is not the same in `old`, an earlier state of this
+    /// sheet. Skips what both states share.
+    pub fn changed_since(&self, old: &Self) -> BTreeSet<At> {
+        let mut changed = BTreeSet::new();
+        let empty = Arc::default();
+        let keys: BTreeSet<_> = self.blocks.keys().chain(old.blocks.keys()).collect();
+        for key in keys {
+            let block = |sheet: &Self| sheet.blocks.get(key).unwrap_or(&empty).clone();
+            let (new, old): (Arc<Block>, Arc<Block>) = (block(self), block(old));
+            if Arc::ptr_eq(&new, &old) {
+                continue;
+            }
+            let differing = |a: &Block, b: &Block| -> Vec<At> {
+                let find = |row| b.binary_search_by_key(row, |(row, _)| *row).ok();
+                a.iter()
+                    .filter(|(row, cell)| find(row).is_none_or(|i| b[i].1 != *cell))
+                    .map(|(row, _)| At {
+                        row: key.1 * BLOCK + u32::from(*row),
+                        column: key.0,
+                    })
+                    .collect()
+            };
+            changed.extend(differing(&new, &old));
+            changed.extend(differing(&old, &new));
+        }
+        changed.extend(self.formulas_changed_since(old));
+        changed
+    }
+
+    pub fn formulas_changed_since(&self, old: &Self) -> Vec<At> {
+        if Arc::ptr_eq(&self.formulas, &old.formulas) {
+            return Vec::new();
+        }
+        let new = self.formulas.iter();
+        let new = new.filter(|(at, formula)| old.formulas.get(at) != Some(formula));
+        let gone = old.formulas.keys();
+        let gone = gone.filter(|at| !self.formulas.contains_key(at));
+        new.map(|(at, _)| at).chain(gone).copied().collect()
+    }
+
     /// The cells that exist between two corners, column by column and from top to bottom.
     pub fn cells(&self, first: At, last: At) -> impl Iterator<Item = (At, &Cell)> {
         let columns = first.column..(last.column + 1).min(self.size.1);
@@ -344,6 +516,8 @@ pub struct Workbook {
     pub styles: Vec<CellStyle>,
     /// Days count from 1904 instead of 1900.
     pub from_1904: bool,
+    /// Formulas whose saved result is out of date because they cannot be calculated here.
+    pub outdated: BTreeSet<Place>,
 }
 
 #[cfg(test)]
@@ -369,6 +543,53 @@ mod tests {
         assert_eq!(rows(at(4, 1), at(1024, 9)), [1023, 1024]);
         let all = rows(at(0, 0), at(MAX_ROWS - 1, MAX_COLUMNS - 1));
         assert_eq!(all, [0, 3, 1023, 1024, 5000]);
+    }
+
+    #[test]
+    fn shared_formulas_are_written_for_their_own_cell() {
+        let written = |text: &str, offset| {
+            let text = text.into();
+            Formula { text, offset }.written().into_owned()
+        };
+        for (text, expected) in [
+            ("A1+$A1*A$1-$A$1", "B3+$A3*B$1-$A$1"),
+            ("SUM(A:B,1:$2)", "SUM(B:C,3:$2)"),
+            ("LOG10(A1)&\"A1\"\"A1\"", "LOG10(B3)&\"A1\"\"A1\""),
+            ("'A1 b'!A1+A1!A1", "'A1 b'!B3+A1!B3"),
+            ("SUM(Q1:Q4!A1)", "SUM(Q1:Q4!B3)"),
+            ("T1[[A1]:[B1]]+1+1.5E3+#REF!", "T1[[A1]:[B1]]+1+1.5E3+#REF!"),
+            ("TRUE+rate_1+XFE1", "TRUE+rate_1+XFE1"),
+        ] {
+            assert_eq!(written(text, (2, 1)), expected);
+        }
+        assert_eq!(written("A1+B2", (-1, 0)), "#REF!+B1");
+    }
+
+    #[test]
+    fn changes_are_found_between_states() {
+        let mut old = Sheet::new("a");
+        let at = |row, column| At { row, column };
+        let cell = |n| Cell {
+            value: Value::Number(n),
+            style: 0,
+        };
+        for row in [0, 1, 2000] {
+            old.set(at(row, 0), cell(1.));
+        }
+        let formula = Formula {
+            text: "A1".into(),
+            offset: (0, 0),
+        };
+        Arc::make_mut(&mut old.formulas).insert(at(7, 7), formula);
+        let mut new = old.clone();
+        assert!(new.changed_since(&old).is_empty());
+        new.set(at(0, 0), cell(1.));
+        new.set(at(1, 0), cell(2.));
+        new.set(at(5, 3), cell(3.));
+        Arc::make_mut(&mut new.formulas).clear();
+        let expected = BTreeSet::from([at(1, 0), at(5, 3), at(7, 7)]);
+        assert_eq!(new.changed_since(&old), expected);
+        assert_eq!(old.changed_since(&new), expected);
     }
 
     #[test]

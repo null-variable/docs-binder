@@ -689,7 +689,7 @@ pub(crate) fn rounded(n: f64, digits: f64, round: fn(f64) -> f64) -> f64 {
     }
 }
 
-fn plain_number(text: &str) -> Option<f64> {
+pub(crate) fn plain_number(text: &str) -> Option<f64> {
     let text = text.trim();
     // Rust also reads `inf` and `nan`.
     let is_plain = text.starts_with(|c: char| c.is_ascii_digit() || "+-.".contains(c))
