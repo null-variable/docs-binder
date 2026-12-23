@@ -11,8 +11,8 @@ use codec_opc::{
 };
 use header::{Formats, Header, local, opening, with_attribute};
 use model::{
-    Block, Cell, CellAlign, CellMargins, CharFormat, Document, Inline, NodeId, OBJECT, OpaqueKind,
-    Paragraph, ParagraphFormat, Profile, Row, RunFormat, Section, Styles, Table,
+    Block, Cell, CellAlign, CellMargins, CharFormat, Document, Inline, ListItem, NodeId, OBJECT,
+    OpaqueKind, Paragraph, ParagraphFormat, Profile, Row, RunFormat, Section, Styles, Table,
 };
 use quick_xml::escape::partial_escape;
 
@@ -158,8 +158,10 @@ impl Hwpx {
             },
             sources: Sources::default(),
             page: Section::default(),
+            outline: String::new(),
             setup: None,
         };
+        reader.styles.lists = header.lists.clone();
         for (id, char) in &header.styles {
             if let Some(format) = header.chars.get(char) {
                 reader.styles.paragraphs.insert(id.clone(), format.clone());
@@ -246,6 +248,8 @@ struct Reader<'a> {
     sources: Sources,
     /// Page setup that was read last.
     page: Section,
+    /// The numbering that outlines of the section use.
+    outline: String,
     setup: Option<Range<usize>>,
 }
 
@@ -318,7 +322,27 @@ impl Reader<'_> {
             self.styles.breaks_before.insert(start);
         }
         let format = e.attr(self.xml, "paraPrIDRef")?;
-        if let Some(format) = format.and_then(|id| self.header.paragraphs.get(&id)) {
+        let format = format.unwrap_or_default();
+        if let Some(heading) = self.header.headings.get(&format) {
+            let list = match heading.kind.as_str() {
+                "OUTLINE" => &self.outline,
+                _ => &heading.list,
+            };
+            let list = (heading.kind.clone(), list.clone());
+            // shortcut: a label keeps the format its text had in the file, take it from the model when that shows up
+            let run = e.children.iter().find(|c| local(c) == "run");
+            let char = run.map(|r| r.attr(self.xml, "charPrIDRef")).transpose()?;
+            let char = char.flatten().and_then(|id| self.header.chars.get(&id));
+            if let Some(list) = self.header.list_ids.get(&list) {
+                let item = ListItem {
+                    list: *list,
+                    level: heading.level,
+                    format: char.cloned().unwrap_or_default(),
+                };
+                self.styles.list_items.insert(start, item);
+            }
+        }
+        if let Some(format) = self.header.paragraphs.get(&format) {
             self.styles.own_layouts.insert(start, *format);
         }
         let paragraph = Arc::new(Block::Paragraph(Paragraph {
@@ -364,6 +388,8 @@ impl Reader<'_> {
                 }
                 "secPr" => {
                     self.page = page(self.xml, child)?;
+                    let outline = child.attr(self.xml, "outlineShapeIDRef")?;
+                    self.outline = outline.unwrap_or_default();
                     // The columns belong to the page setup.
                     let columns = children.next_if(|next| {
                         local(next) == "ctrl"
@@ -820,7 +846,7 @@ impl Writer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use model::{Align, LineSpacing, Op};
+    use model::{Align, Gap, LineSpacing, Op};
     use std::io::{Cursor, Write};
     use zip::{ZipWriter, write::SimpleFileOptions};
 
@@ -828,13 +854,17 @@ mod tests {
     const SETUP: &str = r#"<hp:secPr><hp:pagePr landscape="WIDELY" width="59528" height="84188"><hp:margin header="1000" footer="1000" gutter="0" left="8504" right="8504" top="5668" bottom="4252"/></hp:pagePr></hp:secPr><hp:ctrl><hp:colPr/></hp:ctrl>"#;
 
     fn file(sections: &[&str], manifest: &str) -> Vec<u8> {
+        file_with(HEADER, sections, manifest)
+    }
+
+    fn file_with(header: &str, sections: &[&str], manifest: &str) -> Vec<u8> {
         let mut items = String::new();
         let mut spine = String::new();
         let mut parts = vec![
             ("mimetype".to_owned(), "application/hwp+zip".to_owned()),
             ("META-INF/manifest.xml".into(), manifest.into()),
             ("META-INF/container.xml".into(), r#"<c><rootfiles><rootfile full-path="Contents/content.hpf" media-type="application/hwpml-package+xml"/></rootfiles></c>"#.into()),
-            ("Contents/header.xml".into(), HEADER.into()),
+            ("Contents/header.xml".into(), header.into()),
             (PREVIEW.into(), "old".into()),
         ];
         for (i, body) in sections.iter().enumerate() {
@@ -907,6 +937,87 @@ mod tests {
             "<가>\r\n\tb & c\r\n끝\r\n"
         );
         assert_eq!(saved.header_part, "Contents/header.xml");
+    }
+
+    #[test]
+    fn lists_are_counted_as_hangul_does() {
+        let head = |level: usize, format: &str, text: &str| {
+            format!(
+                r#"<hh:paraHead start="1" level="{level}" autoIndent="1" textOffsetType="PERCENT" textOffset="50" numFormat="{format}" charPrIDRef="4294967295">{text}</hh:paraHead>"#
+            )
+        };
+        let numbers = [
+            head(1, "DIGIT", "^1."),
+            head(2, "DIGIT", "^1.^2."),
+            head(3, "DIGIT", "^N"),
+            head(4, "HANGUL_SYLLABLE", "(^4)"),
+        ];
+        let lists = format!(
+            r#"<hh:numberings><hh:numbering id="1" start="0">{}</hh:numbering></hh:numberings><hh:bullets><hh:bullet id="1" char="&#xF06C;"><hh:paraHead level="0" textOffset="50"/></hh:bullet></hh:bullets><hh:paraProperties "#,
+            numbers.concat()
+        );
+        let mut formats = String::new();
+        for (i, (kind, list, level)) in [
+            ("NUMBER", 1, 0),
+            ("NUMBER", 1, 1),
+            ("NUMBER", 1, 2),
+            ("NUMBER", 1, 3),
+            ("BULLET", 1, 0),
+            ("OUTLINE", 0, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            formats.push_str(&format!(
+                r#"<hh:paraPr id="{}"><hh:align horizontal="LEFT"/><hh:heading type="{kind}" idRef="{list}" level="{level}"/></hh:paraPr>"#,
+                i + 1
+            ));
+        }
+        let header = HEADER.replace("<hh:paraProperties ", &lists).replace(
+            "</hh:paraProperties>",
+            &format!("{formats}</hh:paraProperties>"),
+        );
+        let setup = SETUP.replace("<hp:secPr>", r#"<hp:secPr outlineShapeIDRef="1">"#);
+        let mut body = p(&setup);
+        // The third level comes after a fourth one without a third.
+        for format in [1, 2, 2, 1, 4, 4, 3, 4, 5, 6, 6] {
+            let item = p("<hp:t>ab</hp:t>");
+            let format = format!(r#"paraPrIDRef="{format}""#);
+            body.push_str(&item.replace(r#"paraPrIDRef="0""#, &format));
+        }
+        let file = Hwpx::open(file_with(&header, &[&body], "")).unwrap();
+        let shown = |d: &Document| -> Vec<String> {
+            let labels = d.labels();
+            let label = |p: &&Paragraph| labels.get(&p.id).map_or("-".into(), |l| l.text.clone());
+            d.paragraphs().iter().map(label).collect()
+        };
+        let mut d = file.document().clone();
+        assert_eq!(
+            shown(&d),
+            [
+                "-", "1.", "1.1.", "1.2.", "2.", "(가)", "(나)", "2.1.2.", "(가)", "●", "1.", "2."
+            ]
+        );
+        let node = d.paragraphs()[1].id;
+        let label = d.labels()[&node].clone();
+        assert_eq!((label.gap, label.hangs), (Gap::Percent(50), true));
+        assert_eq!(label.format.half_points, Some(20));
+
+        // Changed and split paragraphs stay in their list when saved.
+        let format = ParagraphFormat {
+            align: Some(Align::Center),
+            ..ParagraphFormat::default()
+        };
+        d.apply(Op::FormatParagraph { node, format }).unwrap();
+        d.apply(Op::SplitParagraph {
+            node,
+            at: 1,
+            new_node: NodeId(99),
+        })
+        .unwrap();
+        assert_eq!(shown(&d)[1..4], ["1.", "2.", "2.1."]);
+        let saved = Hwpx::open(file.save(&d).unwrap()).unwrap();
+        assert_eq!(shown(saved.document()), shown(&d));
     }
 
     #[test]

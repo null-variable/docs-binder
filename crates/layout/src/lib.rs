@@ -164,6 +164,8 @@ pub fn paragraph(
             atoms: std::mem::take(&mut shaped.atoms),
             before,
             gap: label.gap,
+            size: label.format.half_points.unwrap_or(20) as i32 * HALF_POINT,
+            hangs: label.hangs,
         });
     }
     let mut at = 0;
@@ -238,6 +240,8 @@ struct ShapedLabel {
     /// How far it reaches out to the left of where the first line starts.
     before: i32,
     gap: Gap,
+    size: i32,
+    hangs: bool,
 }
 
 impl Shaped {
@@ -361,8 +365,8 @@ impl Shaped {
 
     fn lines(&self, text: &str, format: &ParagraphFormat, width: i32, empty: usize) -> Vec<Line> {
         let twips = |v: Option<u32>| v.unwrap_or(0) as i32 * TWIP;
-        let left = twips(format.indent_left);
-        let first = (format.first_line.unwrap_or(0) * TWIP).max(-left);
+        let mut indent = twips(format.indent_left);
+        let first = (format.first_line.unwrap_or(0) * TWIP).max(-indent);
         let edge = width - twips(format.indent_right);
         let breaks = breaks(text);
         let at = |i: usize| self.atoms.get(i).map_or(text.len(), |a| a.at);
@@ -371,8 +375,7 @@ impl Shaped {
         let mut start = 0;
         loop {
             let label = self.label.as_ref().filter(|_| lines.is_empty());
-            let indent = left;
-            let mut left = left + if lines.is_empty() { first } else { 0 };
+            let mut left = indent + if lines.is_empty() { first } else { 0 };
             let mut labelled: Vec<(i32, i32)> = Vec::new();
             if let Some(label) = label {
                 left -= label.before;
@@ -384,7 +387,13 @@ impl Shaped {
                     Gap::Tab if left < indent => indent,
                     Gap::Tab => (left.div_euclid(TAB) + 1) * TAB,
                     Gap::Space | Gap::Nothing => left,
+                    // At most a few times the size, and the 22 inches of other lengths.
+                    Gap::Percent(v) => left + label.size / 100 * v.min(1000) as i32,
+                    Gap::Length(v) => left + v.min(31680) as i32 * TWIP,
                 };
+                if label.hangs {
+                    indent = indent.max(left);
+                }
             }
             let mut x = left;
             // Position and width of each atom.
@@ -704,6 +713,7 @@ mod tests {
                 format: CharFormat::default(),
                 align,
                 gap,
+                hangs: matches!(gap, Gap::Percent(_)),
             };
             let p = Paragraph {
                 id: NodeId(1),
@@ -747,6 +757,12 @@ mod tests {
         assert_eq!(
             place("a", "1.", Align::Right, Gap::Nothing, hanging),
             (0, vec![1000])
+        );
+        // The other lines follow the text of the first.
+        let plain = ParagraphFormat::default();
+        assert_eq!(
+            place("aaaa bbbbb", "1.", left, Gap::Percent(50), plain),
+            (0, vec![1500, 1500])
         );
         let centered = ParagraphFormat {
             align: Some(Align::Center),

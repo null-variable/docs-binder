@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::{Align, CharFormat, Document, NodeId, ParagraphFormat, RunFormat};
+use crate::{Align, CharFormat, Document, NodeId, ParagraphFormat, Profile, RunFormat};
 
 /// Levels of a list, as many as Word has.
 pub const LEVELS: usize = 9;
@@ -42,6 +42,8 @@ pub struct ListLevel {
     /// Which end of the label is at the start of the first line.
     pub align: Align,
     pub gap: Gap,
+    /// The other lines start below the text of the first one, not below the label.
+    pub hangs: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -60,6 +62,8 @@ pub enum NumberStyle {
     Consonant,
     /// ①, ②, ③, …
     Circled,
+    /// ㉮, ㉯, ㉰, …
+    CircledSyllable,
     Hidden,
 }
 
@@ -70,6 +74,10 @@ pub enum Gap {
     Tab,
     Space,
     Nothing,
+    /// Of the size of the label.
+    Percent(u32),
+    /// In twips.
+    Length(u32),
 }
 
 /// What is shown in front of a paragraph.
@@ -79,6 +87,8 @@ pub struct Label {
     pub format: CharFormat,
     pub align: Align,
     pub gap: Gap,
+    /// The other lines start below the text of the first one, not below the label.
+    pub hangs: bool,
 }
 
 impl NumberStyle {
@@ -104,6 +114,10 @@ impl NumberStyle {
             Self::Circled => (1..=20)
                 .contains(&n)
                 .then(|| char::from_u32(0x2460 + n - 1).map(String::from))
+                .flatten(),
+            Self::CircledSyllable => (1..=14)
+                .contains(&n)
+                .then(|| char::from_u32(0x326E + n - 1).map(String::from))
                 .flatten(),
             Self::Hidden => Some(String::new()),
         };
@@ -138,6 +152,38 @@ fn roman(mut n: u32) -> Option<String> {
         }
     }
     Some(out)
+}
+
+/// Bullets of fonts with their own character codes, as Unicode characters.
+// shortcut: only common bullets are known and others become a dot, add them when a document uses them
+pub fn symbols(font: &str, text: &str) -> Option<String> {
+    let is_symbol = font.eq_ignore_ascii_case("Symbol");
+    if !is_symbol && !font.eq_ignore_ascii_case("Wingdings") {
+        return None;
+    }
+    let shown = |c: char| {
+        // The codes are also stored in a private area from U+F000.
+        let code = match u32::from(c) {
+            code @ 0xF000..=0xF0FF => code - 0xF000,
+            code => code,
+        };
+        match (is_symbol, code) {
+            (_, 0x20) => ' ',
+            (true, 0x2D) => '−',
+            (false, 0x6C) => '●',
+            (false, 0x6E) => '■',
+            (false, 0x71) => '❑',
+            (false, 0x75) => '◆',
+            (false, 0x76) => '❖',
+            (false, 0xA7) => '▪',
+            (false, 0xA8) => '◻',
+            (false, 0xD8) => '➢',
+            (false, 0xE0) => '→',
+            (false, 0xFC) => '✓',
+            _ => '•',
+        }
+    };
+    Some(text.chars().map(shown).collect())
 }
 
 impl List {
@@ -191,6 +237,13 @@ impl Document {
                     }
                 }
             }
+            // Hangul counts levels that were left out, Word only shows their first number.
+            if styles.profile == Profile::Hwp {
+                let above = counts.iter_mut().zip(&list.levels).take(item.level);
+                for (count, level) in above {
+                    count.get_or_insert(level.start);
+                }
+            }
             let (Some(level), Some(count)) =
                 (list.levels.get(item.level), counts.get_mut(item.level))
             else {
@@ -207,6 +260,7 @@ impl Document {
                 format: format.with(item.format.clone()).with(level.format.clone()),
                 align: level.align,
                 gap: level.gap,
+                hangs: level.hangs,
             };
             labels.insert(p.id, label);
         }
@@ -231,6 +285,7 @@ mod tests {
             (NumberStyle::Consonant, 2, "ㄴ"),
             (NumberStyle::Circled, 20, "⑳"),
             (NumberStyle::Circled, 21, "21"),
+            (NumberStyle::CircledSyllable, 14, "㉻"),
             (NumberStyle::Hidden, 3, ""),
         ] {
             assert_eq!(style.show(n), shown, "{style:?}");

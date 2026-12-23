@@ -3,7 +3,9 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use codec_opc::xml::{self, Element};
-use model::{Align, CharFormat, Gap, LEVELS, List, ListLevel, NumberStyle, ParagraphFormat};
+use model::{
+    Align, CharFormat, Gap, LEVELS, List, ListLevel, NumberStyle, ParagraphFormat, symbols,
+};
 
 use crate::{
     DocxError, split,
@@ -145,6 +147,7 @@ fn empty(level: usize) -> ListLevel {
         layout: ParagraphFormat::default(),
         align: Align::Left,
         gap: Gap::Tab,
+        hangs: false,
     }
 }
 
@@ -205,38 +208,6 @@ fn read_level(
         level.format.east_asian_font = Some(font);
     }
     Ok(level)
-}
-
-/// Bullets of fonts with their own character codes, as Unicode characters.
-// shortcut: only common bullets are known and others become a dot, add them when a document uses them
-fn symbols(font: &str, text: &str) -> Option<String> {
-    let is_symbol = font.eq_ignore_ascii_case("Symbol");
-    if !is_symbol && !font.eq_ignore_ascii_case("Wingdings") {
-        return None;
-    }
-    let shown = |c: char| {
-        // The codes are also stored in a private area from U+F000.
-        let code = match u32::from(c) {
-            code @ 0xF000..=0xF0FF => code - 0xF000,
-            code => code,
-        };
-        match (is_symbol, code) {
-            (_, 0x20) => ' ',
-            (true, 0x2D) => '−',
-            (false, 0x6C) => '●',
-            (false, 0x6E) => '■',
-            (false, 0x71) => '❑',
-            (false, 0x75) => '◆',
-            (false, 0x76) => '❖',
-            (false, 0xA7) => '▪',
-            (false, 0xA8) => '◻',
-            (false, 0xD8) => '➢',
-            (false, 0xE0) => '→',
-            (false, 0xFC) => '✓',
-            _ => '•',
-        }
-    };
-    Some(text.chars().map(shown).collect())
 }
 
 fn text(xml: &str, w: &str, e: &Element, name: &str) -> Result<Option<String>, DocxError> {

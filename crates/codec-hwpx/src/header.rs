@@ -4,7 +4,10 @@
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use codec_opc::xml::{self, Element};
-use model::{Align, Border, CellBorders, CharFormat, LineSpacing, ParagraphFormat};
+use model::{
+    Align, Border, CellBorders, CharFormat, Gap, LEVELS, LineSpacing, List, ListLevel, NumberStyle,
+    ParagraphFormat, symbols,
+};
 use quick_xml::escape::escape;
 
 use crate::{HwpxError, split};
@@ -16,10 +19,22 @@ pub struct Header {
     xml: String,
     pub chars: BTreeMap<String, CharFormat>,
     pub paragraphs: BTreeMap<String, ParagraphFormat>,
+    /// The list and level of paragraph formats that have one.
+    pub headings: BTreeMap<String, Heading>,
+    /// By the kind and id that headings use.
+    pub list_ids: BTreeMap<(String, String), u32>,
+    pub lists: BTreeMap<u32, List>,
     /// Character format of each style.
     pub styles: BTreeMap<String, String>,
     /// Lines and background of table cells.
     pub fills: BTreeMap<String, (CellBorders, Option<u32>)>,
+}
+
+pub struct Heading {
+    /// `NUMBER`, `BULLET` or `OUTLINE`, whose list is set by the section.
+    pub kind: String,
+    pub list: String,
+    pub level: usize,
 }
 
 pub fn local<'a>(e: &Element<'a>) -> &'a str {
@@ -73,8 +88,38 @@ impl Header {
             chars.insert(id, char_format(&xml, e, &fonts)?);
         }
         let mut paragraphs = BTreeMap::new();
+        let mut headings = BTreeMap::new();
         for (id, e) in entries(&xml, &root, "paraProperties")? {
+            if let Some(heading) = child(e, "heading") {
+                let kind = heading.attr(&xml, "type")?.unwrap_or_default();
+                let level = heading.attr(&xml, "level")?.and_then(|v| v.parse().ok());
+                if kind != "NONE" {
+                    let heading = Heading {
+                        kind,
+                        list: heading.attr(&xml, "idRef")?.unwrap_or_default(),
+                        level: level.unwrap_or(0),
+                    };
+                    headings.insert(id.clone(), heading);
+                }
+            }
             paragraphs.insert(id, paragraph_format(&xml, e)?);
+        }
+        let mut list_ids = BTreeMap::new();
+        let mut lists = BTreeMap::new();
+        for (name, kinds) in [
+            ("numberings", &["NUMBER", "OUTLINE"][..]),
+            ("bullets", &["BULLET"]),
+        ] {
+            for (id, e) in entries(&xml, &root, name)? {
+                let levels = levels(&xml, e, &chars)?;
+                // Numbers and the outline are counted apart, even with the same look.
+                for kind in kinds {
+                    let counter = lists.len() as u32;
+                    list_ids.insert(((*kind).to_owned(), id.clone()), counter);
+                    let levels = levels.clone();
+                    lists.insert(counter, List { counter, levels });
+                }
+            }
         }
         let mut styles = BTreeMap::new();
         for (id, e) in entries(&xml, &root, "styles")? {
@@ -89,11 +134,86 @@ impl Header {
         Ok(Self {
             chars,
             paragraphs,
+            headings,
+            list_ids,
+            lists,
             styles,
             fills,
             xml,
         })
     }
+}
+
+/// Levels of a `numbering` or `bullet`.
+// shortcut: labels are placed to the left whatever their `align`, and pictures as bullets are left out, add them when a document uses them
+fn levels(
+    xml: &str,
+    e: &Element,
+    chars: &BTreeMap<String, CharFormat>,
+) -> Result<Vec<ListLevel>, HwpxError> {
+    let bullet = e.attr(xml, "char")?;
+    let heads = e.children.iter().filter(|c| local(c) == "paraHead");
+    let mut levels = Vec::new();
+    // shortcut: the tenth level of Hangul shows no number, add it when a document uses it
+    for (i, head) in heads.take(LEVELS).enumerate() {
+        let value = |name: &str| -> Result<Option<u32>, HwpxError> {
+            Ok(head.attr(xml, name)?.and_then(|v| v.parse().ok()))
+        };
+        let text = match &bullet {
+            Some(bullet) => bullet
+                .chars()
+                .map(|c| match c {
+                    '\u{F000}'..='\u{F0FF}' => {
+                        symbols("Wingdings", &c.to_string()).unwrap_or_default()
+                    }
+                    _ => c.to_string(),
+                })
+                .collect(),
+            None => {
+                let path: Vec<_> = (1..=i + 1).map(|n| format!("%{n}")).collect();
+                let path = path.join(".");
+                head.text(xml)?
+                    .replace("^n", &path)
+                    .replace("^N", &format!("{path}."))
+                    .replace('^', "%")
+            }
+        };
+        let offset = value("textOffset")?.unwrap_or(0);
+        let gap = match head.attr(xml, "textOffsetType")?.as_deref() {
+            _ if text.is_empty() => Gap::Nothing,
+            Some("HWPUNIT") => Gap::Length(offset / TWIP as u32),
+            _ => Gap::Percent(offset),
+        };
+        // shortcut: other styles such as `CIRCLED_LATIN_SMALL` or `IDEOGRAPH` show digits, add them when a document uses them
+        let numbers = match head.attr(xml, "numFormat")?.as_deref() {
+            Some("CIRCLED_DIGIT") => NumberStyle::Circled,
+            Some("ROMAN_CAPITAL") => NumberStyle::UpperRoman,
+            Some("ROMAN_SMALL") => NumberStyle::LowerRoman,
+            Some("LATIN_CAPITAL") => NumberStyle::UpperLetter,
+            Some("LATIN_SMALL") => NumberStyle::LowerLetter,
+            Some("HANGUL_SYLLABLE") => NumberStyle::Syllable,
+            Some("CIRCLED_HANGUL_SYLLABLE") => NumberStyle::CircledSyllable,
+            Some("HANGUL_JAMO") => NumberStyle::Consonant,
+            _ => NumberStyle::Decimal,
+        };
+        let format = head.attr(xml, "charPrIDRef")?;
+        levels.push(ListLevel {
+            start: value("start")?.unwrap_or(1),
+            starts_anew: false,
+            restart_below: i,
+            numbers,
+            hangs: !text.is_empty() && head.attr(xml, "autoIndent")?.as_deref() == Some("1"),
+            text,
+            only_digits: false,
+            format: format
+                .and_then(|id| chars.get(&id).cloned())
+                .unwrap_or_default(),
+            layout: ParagraphFormat::default(),
+            align: Align::Left,
+            gap,
+        });
+    }
+    Ok(levels)
 }
 
 fn color(value: &str) -> Option<u32> {

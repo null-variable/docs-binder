@@ -12,7 +12,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
-pub use lists::{Gap, LEVELS, Label, List, ListItem, ListLevel, NumberStyle};
+pub use lists::{Gap, LEVELS, Label, List, ListItem, ListLevel, NumberStyle, symbols};
 
 /// Stands in for a visible object (image, field, ...) in paragraph text.
 pub const OBJECT: char = '\u{FFFC}';
