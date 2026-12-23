@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use model::{Block, Border, CellAlign, Document, NodeId, Profile, Section, Styles, Table};
+use model::{Block, Border, CellAlign, Document, Label, NodeId, Profile, Section, Styles, Table};
 
 use crate::{Line, TWIP, fonts::Fonts, paragraph};
 
@@ -100,6 +100,7 @@ struct RowBox {
 
 struct Cached {
     block: Arc<Block>,
+    label: Option<Label>,
     lines: Vec<Arc<Line>>,
     round: u64,
 }
@@ -111,11 +112,15 @@ pub struct Cache {
     styles: Arc<Styles>,
     /// By paragraph and the width it was given.
     paragraphs: HashMap<(NodeId, i32), Cached>,
+    /// Of the document being laid out. An edit can change those of paragraphs further down.
+    labels: HashMap<NodeId, Label>,
     round: u64,
 }
 
 impl Cache {
-    fn start(&mut self, styles: &Arc<Styles>) {
+    fn start(&mut self, document: &Document) {
+        let styles = &document.styles;
+        self.labels = document.labels();
         // Equal pointers are compared first, so this is cheap while the styles stay.
         if self.styles != *styles {
             self.paragraphs.clear();
@@ -143,14 +148,17 @@ impl Cache {
         };
         if let Some(cached) = self.paragraphs.get_mut(&(p.id, width))
             && cached.block == *block
+            && cached.label.as_ref() == self.labels.get(&p.id)
         {
             cached.round = self.round;
             return cached.lines.clone();
         }
-        let lines = paragraph(p, &self.styles, width, on_fill, fonts);
+        let label = self.labels.get(&p.id);
+        let lines = paragraph(p, &self.styles, width, on_fill, label, fonts);
         let lines: Vec<_> = lines.into_iter().map(Arc::new).collect();
         let cached = Cached {
             block: block.clone(),
+            label: label.cloned(),
             lines: lines.clone(),
             round: self.round,
         };
@@ -162,7 +170,7 @@ impl Cache {
 // shortcut: all pages are filled again after an edit, stop at the first unchanged page when that is too slow
 pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<Page> {
     let styles = &document.styles;
-    cache.start(styles);
+    cache.start(document);
     let mut flow = Flow::new(styles.last_section);
     let mut is_first = true;
     let mut last = None;

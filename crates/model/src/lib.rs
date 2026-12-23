@@ -1,6 +1,7 @@
 //! Format-independent document model. Snapshots share unchanged blocks through `Arc`.
 
 pub mod grid;
+mod lists;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -10,6 +11,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
+
+pub use lists::{Gap, LEVELS, Label, List, ListItem, ListLevel, NumberStyle};
 
 /// Stands in for a visible object (image, field, ...) in paragraph text.
 pub const OBJECT: char = '\u{FFFC}';
@@ -177,6 +180,9 @@ pub struct Styles {
     pub page_breaks: BTreeSet<usize>,
     /// Paragraphs that start a new page, by the start of `Paragraph::source`.
     pub breaks_before: BTreeSet<usize>,
+    pub lists: BTreeMap<u32, List>,
+    /// Paragraphs in lists, by the start of `Paragraph::source`.
+    pub list_items: BTreeMap<usize, ListItem>,
 }
 
 impl Styles {

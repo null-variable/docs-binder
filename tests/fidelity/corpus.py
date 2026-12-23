@@ -73,9 +73,33 @@ def section(page, props=""):
     return f"<w:sectPr>{props}{page}</w:sectPr>"
 
 
+def item(content, number, level=0, props=""):
+    return p(content, f'<w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="{number}"/></w:numPr>{props}')
+
+
 PAGE_BREAK = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
 HEADER = "<w:tblHeader/>"
 WHOLE = "<w:cantSplit/>"
+
+def level(i, numbers, text, props=""):
+    return (
+        f'<w:lvl w:ilvl="{i}"><w:start w:val="1"/><w:numFmt w:val="{numbers}"/><w:lvlText w:val="{text}"/><w:lvlJc w:val="left"/>'
+        f'<w:pPr><w:ind w:left="{720 * (i + 1)}" w:hanging="{360 + 180 * i}"/></w:pPr>{props}</w:lvl>'
+    )
+
+
+SYMBOL = '<w:rPr><w:rFonts w:ascii="Symbol" w:hAnsi="Symbol" w:hint="default"/></w:rPr>'
+LISTS = (
+    level(0, "decimal", "%1.") + level(1, "decimal", "%1.%2.") + level(2, "lowerRoman", "%3)"),
+    level(0, "bullet", "\uf0b7", SYMBOL) + level(1, "bullet", "–"),
+    level(0, "ganada", "%1.") + level(1, "decimalEnclosedCircle", "%2"),
+)
+NUMBERING = (
+    f'<w:numbering xmlns:w="{W}">'
+    + "".join(f'<w:abstractNum w:abstractNumId="{i}"><w:multiLevelType w:val="multilevel"/>{levels}</w:abstractNum>' for i, levels in enumerate(LISTS))
+    + "".join(f'<w:num w:numId="{i + 1}"><w:abstractNumId w:val="{i}"/></w:num>' for i in range(len(LISTS)))
+    + '<w:num w:numId="4"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride></w:num></w:numbering>'
+)
 
 STYLES = f"""<w:styles xmlns:w="{W}"><w:docDefaults><w:rPrDefault><w:rPr>
 <w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial" w:eastAsia="{korean_font}"/><w:sz w:val="22"/>
@@ -148,6 +172,9 @@ FILES = {
     "narrow-page": (paragraphs(MIXED, 20), NARROW),
     "sections": p(LATIN * 2) + p("", section(A4)) + p(KOREAN * 2) + p("", section(WIDE)) + p(MIXED * 2),
     "continuous-section": p(LATIN * 2) + p("", section(A4)) + p(KOREAN * 2, section(A4, '<w:type w:val="continuous"/>')) + p(MIXED * 2),
+    "list-numbers": "".join(item(LATIN, 1) + item("Second level", 1, 1) + item(LATIN, 1, 1) + item("Third level", 1, 2) for _ in range(3)) + p("Between") + item("Starts anew", 4) + item("Goes on", 4),
+    "list-bullets": "".join(item(LATIN, 2) + item("Second level", 2, 1) for _ in range(4)),
+    "list-korean": "".join(item(KOREAN, 3) + item("둘째 수준", 3, 1) + item(MIXED, 3, 1) for _ in range(4)),
     "table": p("Before") + simple_table((3000, 3000, 3000), [("Name", "부서", "Amount"), ("Kim", "영업부", "1,200"), ("Lee", "개발부", "3,400")]) + p("After"),
     "table-wrapped": simple_table((2000, 4500, 2500), [(LATIN, KOREAN, MIXED)] * 4) + p("After"),
     "table-long": table((1500, 7500), [row([cell("No.", 1500), cell("내용", 7500)], HEADER)] + [row([cell(str(i), 1500), cell(MIXED, 7500)]) for i in range(1, 60)]) + p("After"),
@@ -178,11 +205,13 @@ FILES = {
 TYPES = f"""<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
 <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
 <Override PartName="/word/document.xml" ContentType="{WORD}.document.main+xml"/>
-<Override PartName="/word/styles.xml" ContentType="{WORD}.styles+xml"/></Types>"""
+<Override PartName="/word/styles.xml" ContentType="{WORD}.styles+xml"/>
+<Override PartName="/word/numbering.xml" ContentType="{WORD}.numbering+xml"/></Types>"""
 
 
-def relation(kind, target):
-    return f'<Relationships xmlns="{R}"><Relationship Id="rId1" Type="{OFFICE}/{kind}" Target="{target}"/></Relationships>'
+def relations(**targets):
+    relations = "".join(f'<Relationship Id="{kind}" Type="{OFFICE}/{kind}" Target="{target}"/>' for kind, target in targets.items())
+    return f'<Relationships xmlns="{R}">{relations}</Relationships>'
 
 
 folder.mkdir(parents=True, exist_ok=True)
@@ -194,8 +223,9 @@ for name, content in FILES.items():
     styles = STYLES.replace('"Arial"', f'"{korean_font}"') if has_korean else STYLES
     with zipfile.ZipFile(folder / f"{name}.docx", "w", zipfile.ZIP_DEFLATED) as file:
         file.writestr("[Content_Types].xml", TYPES)
-        file.writestr("_rels/.rels", relation("officeDocument", "word/document.xml"))
-        file.writestr("word/_rels/document.xml.rels", relation("styles", "styles.xml"))
+        file.writestr("_rels/.rels", relations(officeDocument="word/document.xml"))
+        file.writestr("word/_rels/document.xml.rels", relations(styles="styles.xml", numbering="numbering.xml"))
         file.writestr("word/styles.xml", styles)
+        file.writestr("word/numbering.xml", NUMBERING)
         file.writestr("word/document.xml", f'<w:document xmlns:w="{W}"><w:body>{body}{section(page)}</w:body></w:document>')
 print(len(FILES), "files")

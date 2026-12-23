@@ -13,7 +13,11 @@ use quick_xml::escape::escape;
 
 use codec_opc::xml::{self, Element};
 
-use crate::{DocxError, split};
+use crate::{
+    DocxError,
+    numbering::{ListPlace, Numbering},
+    split,
+};
 
 /// Formats of the style sheet with inheritance resolved.
 #[derive(Default)]
@@ -22,6 +26,8 @@ pub struct StyleSheet {
     pub characters: BTreeMap<String, CharFormat>,
     /// What paragraph styles set, without the document defaults.
     pub own_layouts: BTreeMap<String, ParagraphFormat>,
+    /// The lists that paragraph styles put their paragraphs in.
+    pub list_places: BTreeMap<String, ListPlace>,
     own_formats: BTreeMap<String, CharFormat>,
     defaults: CharFormat,
     tables: BTreeMap<String, TableStyle>,
@@ -331,6 +337,7 @@ struct Style {
     based_on: Option<String>,
     format: CharFormat,
     layout: ParagraphFormat,
+    list: ListPlace,
     table: TableStyle,
 }
 
@@ -387,7 +394,7 @@ impl StyleSheet {
         })
     }
 
-    pub fn read(xml: &str, theme: Theme) -> Result<Self, DocxError> {
+    pub fn read(xml: &str, theme: Theme, numbering: &Numbering) -> Result<Self, DocxError> {
         let root = xml::parse(xml)?;
         let w = split(root.name).0;
         let name = |local: &str| format!("{w}{local}");
@@ -445,6 +452,10 @@ impl StyleSheet {
                 Some(e) => paragraph_format(xml, w, e)?,
                 None => ParagraphFormat::default(),
             };
+            let list = match element.child(&name("pPr")) {
+                Some(e) => numbering.of_style(&id, ListPlace::read(xml, w, e)?),
+                None => ListPlace::default(),
+            };
             let read_table = |element: &Element| -> Result<TableFormat, DocxError> {
                 let mut table = TableFormat::default();
                 for part in ["tblPr", "tcPr"] {
@@ -492,17 +503,39 @@ impl StyleSheet {
                 based_on,
                 format,
                 layout,
+                list,
                 table,
             };
             styles.insert(id, style);
         }
         let layouts = |base: ParagraphFormat| -> BTreeMap<_, _> {
             let layouts = paragraphs.keys().map(|id| {
-                let chain = chain(&paragraphs, id).into_iter().map(|s| s.layout);
-                (id.clone(), chain.fold(base, ParagraphFormat::with))
+                let mut place = ListPlace::default();
+                let layout = chain(&paragraphs, id).into_iter().fold(base, |all, s| {
+                    place = place.with(s.list);
+                    // A style wins over the list it names, but not over one named further down.
+                    let list = s.list.is_set().then_some(place);
+                    let level = list.and_then(|place| numbering.level(place));
+                    let list = level.map(|(_, l)| l.layout).unwrap_or_default();
+                    all.with(list).with(s.layout)
+                });
+                (id.clone(), layout)
             });
             layouts.collect()
         };
+        let mut list_places: BTreeMap<_, _> = paragraphs
+            .keys()
+            .map(|id| {
+                let chain = chain(&paragraphs, id).into_iter().map(|s| s.list);
+                (
+                    id.clone(),
+                    chain.fold(ListPlace::default(), ListPlace::with),
+                )
+            })
+            .collect();
+        if let Some(own) = default_id.as_ref().and_then(|id| list_places.get(id)) {
+            list_places.insert(String::new(), *own);
+        }
         let mut own_layouts = layouts(ParagraphFormat::default());
         let layouts = layouts(default_layout);
         // Paragraphs that name no style have the default one.
@@ -546,6 +579,7 @@ impl StyleSheet {
             },
             characters: resolved(&characters, CharFormat::default()),
             own_layouts,
+            list_places,
             own_formats,
             defaults,
             default_table: default_table
@@ -606,11 +640,8 @@ pub fn paragraph_format(
         let value = value.and_then(|v| v.parse::<i32>().ok());
         value.map(|v| v.clamp(0, 31680) as u32)
     };
-    // shortcut: list numbers are not shown, so their first line does not hang out, drop this when they are
-    let is_list = properties.child(&format!("{w}numPr")).is_some();
     let hanging = twips(value("ind", &["hanging"])?);
     let first_line = match hanging {
-        Some(_) if is_list => Some(0),
         Some(v) => Some(-(v as i32)),
         None => twips(value("ind", &["firstLine"])?).map(|v| v as i32),
     };
@@ -842,7 +873,7 @@ pub fn is_on(value: &str) -> bool {
     !matches!(value, "0" | "false" | "off" | "none")
 }
 
-fn char_format(
+pub fn char_format(
     xml: &str,
     w: &str,
     properties: &Element,

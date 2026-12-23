@@ -1,5 +1,6 @@
 //! DOCX reader and patch writer. Saving rewrites only the paragraphs that changed.
 
+mod numbering;
 mod styles;
 
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
@@ -9,9 +10,10 @@ use codec_opc::{
     xml::{self, Element, XmlError},
 };
 use model::{
-    Block, Cell, CharFormat, Document, Inline, NodeId, OpaqueKind, Paragraph, ParagraphFormat, Row,
-    RunFormat, Table,
+    Block, Cell, CharFormat, Document, Inline, ListItem, NodeId, OpaqueKind, Paragraph,
+    ParagraphFormat, Row, RunFormat, Table,
 };
+use numbering::{ListPlace, Numbering};
 use quick_xml::escape::partial_escape;
 use styles::{Place, StyleSheet, TableDesign, TableFormat, Theme};
 
@@ -44,10 +46,11 @@ impl Docx {
         let xml = package.part(&part)?;
         // Styles only affect display and are saved untouched, so broken ones must not block opening.
         let theme = read_theme(&mut package, &part).unwrap_or_default();
-        let sheet = read_styles(&mut package, &part, theme.clone());
+        let numbering = read_numbering(&mut package, &part, &theme).unwrap_or_default();
+        let sheet = read_styles(&mut package, &part, theme.clone(), &numbering);
         let styles_known = sheet.is_ok();
         let sheet = sheet.unwrap_or_else(|_| StyleSheet::new(theme));
-        let original = read(&xml, sheet)?;
+        let original = read(&xml, sheet, numbering)?;
         Ok(Self {
             package,
             part,
@@ -111,10 +114,26 @@ fn split(name: &str) -> (&str, &str) {
     name.split_at(name.find(':').map_or(0, |i| i + 1))
 }
 
-fn read_styles(package: &mut Package, part: &str, theme: Theme) -> Result<StyleSheet, DocxError> {
+fn read_styles(
+    package: &mut Package,
+    part: &str,
+    theme: Theme,
+    numbering: &Numbering,
+) -> Result<StyleSheet, DocxError> {
     match package.related(part, "/styles")? {
-        Some(name) => StyleSheet::read(&package.part(&name)?, theme),
+        Some(name) => StyleSheet::read(&package.part(&name)?, theme, numbering),
         None => Ok(StyleSheet::new(theme)),
+    }
+}
+
+fn read_numbering(
+    package: &mut Package,
+    part: &str,
+    theme: &Theme,
+) -> Result<Numbering, DocxError> {
+    match package.related(part, "/numbering")? {
+        Some(name) => Numbering::read(&package.part(&name)?, theme),
+        None => Ok(Numbering::default()),
     }
 }
 
@@ -125,7 +144,7 @@ fn read_theme(package: &mut Package, part: &str) -> Result<Theme, DocxError> {
     }
 }
 
-fn read(xml: &str, sheet: StyleSheet) -> Result<Document, DocxError> {
+fn read(xml: &str, sheet: StyleSheet, numbering: Numbering) -> Result<Document, DocxError> {
     let root = xml::parse(xml)?;
     let (prefix, local) = split(root.name);
     if local != "document" {
@@ -137,6 +156,7 @@ fn read(xml: &str, sheet: StyleSheet) -> Result<Document, DocxError> {
         next_id: 0,
         around: None,
         sheet,
+        numbering,
     };
     let body = root
         .child(&format!("{prefix}body"))
@@ -144,9 +164,11 @@ fn read(xml: &str, sheet: StyleSheet) -> Result<Document, DocxError> {
     if let Some(section) = body.child(&format!("{prefix}sectPr")) {
         reader.sheet.styles.last_section = styles::section(xml, prefix, section)?;
     }
+    let blocks = reader.blocks(body)?;
+    reader.sheet.styles.lists = reader.numbering.lists;
     Ok(Document {
         version: 0,
-        blocks: reader.blocks(body)?,
+        blocks,
         styles: Arc::new(reader.sheet.styles),
     })
 }
@@ -157,6 +179,7 @@ struct BlockReader<'a> {
     w: &'a str,
     next_id: u64,
     sheet: StyleSheet,
+    numbering: Numbering,
     /// The format of the cell around.
     around: Option<TableFormat>,
 }
@@ -326,6 +349,31 @@ impl<'a> BlockReader<'a> {
             Some(properties) => styles::paragraph_format(self.xml, self.w, properties)?,
             None => ParagraphFormat::default(),
         };
+        let own = match properties {
+            Some(properties) => ListPlace::read(self.xml, self.w, properties)?,
+            None => ListPlace::default(),
+        };
+        let places = &self.sheet.list_places;
+        let place = places.get(style.as_deref().unwrap_or(""));
+        let place = place.copied().unwrap_or_default().with(own);
+        // shortcut: a paragraph that leaves the list of its style keeps the indents of the list, drop them when a document shows it
+        if let Some((list, level)) = self.numbering.level(place) {
+            if own.is_set() {
+                layout = level.layout.with(layout);
+            }
+            let mark = properties.and_then(|p| p.child(&format!("{}rPr", self.w)));
+            let format = match mark {
+                Some(mark) => self.sheet.run(self.xml, self.w, mark)?,
+                None => CharFormat::default(),
+            };
+            let item = ListItem {
+                list,
+                level: place.level.unwrap_or(0),
+                format,
+            };
+            let items = &mut self.sheet.styles.list_items;
+            items.insert(element.span.start, item);
+        }
         // A table style wins over the document defaults, but not over the paragraph style.
         if let Some(cell) = &self.around {
             if cell.layout != ParagraphFormat::default() {
@@ -616,6 +664,10 @@ mod tests {
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
         );
         zipped(&[("_rels/.rels", RELS), ("word/document.xml", &document)])
+    }
+
+    fn sheet(styles: &str) -> StyleSheet {
+        StyleSheet::read(styles, Theme::default(), &Numbering::default()).unwrap()
     }
 
     fn zipped(parts: &[(&str, &str)]) -> Vec<u8> {
@@ -1152,6 +1204,91 @@ mod tests {
     }
 
     #[test]
+    fn lists_are_counted_and_formatted() {
+        let numbering = r#"<w:numbering>
+            <w:abstractNum w:abstractNumId="1">
+            <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="upperRoman"/><w:pStyle w:val="H"/><w:lvlText w:val="%1."/><w:pPr><w:ind w:left="700" w:hanging="300"/></w:pPr><w:rPr><w:b/></w:rPr></w:lvl>
+            <w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="ganada"/><w:isLgl/><w:lvlText w:val="%1.%2)"/><w:suff w:val="space"/><w:lvlJc w:val="right"/></w:lvl>
+            <w:lvl w:ilvl="2"><w:start w:val="1"/><w:lvlRestart w:val="0"/><w:lvlText w:val="%3%"/></w:lvl></w:abstractNum>
+            <w:abstractNum w:abstractNumId="2"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/><w:lvlText w:val="&#xF0A7;"/><w:rPr><w:rFonts w:ascii="Wingdings"/></w:rPr></w:lvl></w:abstractNum>
+            <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>
+            <w:num w:numId="2"><w:abstractNumId w:val="2"/></w:num>
+            <w:num w:numId="3"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="5"/></w:lvlOverride></w:num>
+            </w:numbering>"#;
+        let styles = r#"<w:styles>
+            <w:style w:type="paragraph" w:styleId="H"><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr><w:ind w:left="900"/></w:pPr></w:style>
+            </w:styles>"#;
+        let item = |list: u32, level: u32| {
+            format!(
+                r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="{list}"/></w:numPr></w:pPr></w:p>"#
+            )
+        };
+        let styled = r#"<w:pPr><w:pStyle w:val="H"/>"#;
+        let body = [
+            format!("<w:p>{styled}</w:pPr><w:r><w:t>ab</w:t></w:r></w:p>"),
+            [
+                (1, 1),
+                (1, 2),
+                (1, 0),
+                (1, 1),
+                (1, 2),
+                (2, 0),
+                (3, 0),
+                (1, 0),
+                (9, 0),
+            ]
+            .map(|(list, level)| item(list, level))
+            .concat(),
+            format!(r#"<w:p>{styled}<w:numPr><w:numId w:val="0"/></w:numPr></w:pPr></w:p>"#),
+        ]
+        .concat();
+        let document = format!("<w:document><w:body>{body}</w:body></w:document>");
+        let file = Docx::open(zipped(&[
+            ("_rels/.rels", RELS),
+            ("word/document.xml", &document),
+            (
+                "word/_rels/document.xml.rels",
+                r#"<Relationships><Relationship Type="x/styles" Target="styles.xml"/><Relationship Type="x/numbering" Target="numbering.xml"/></Relationships>"#,
+            ),
+            ("word/styles.xml", styles),
+            ("word/numbering.xml", numbering),
+        ]))
+        .unwrap();
+        let shown = |d: &Document| -> Vec<String> {
+            let labels = d.labels();
+            let label = |p: &&Paragraph| labels.get(&p.id).map_or("-".into(), |l| l.text.clone());
+            d.paragraphs().iter().map(label).collect()
+        };
+        let mut d = file.document().clone();
+        assert_eq!(
+            shown(&d),
+            [
+                "I.", "1.1)", "1%", "II.", "2.1)", "2%", "▪", "V.", "VI.", "-", "-"
+            ]
+        );
+        let (first, fourth) = (d.paragraphs()[0], d.paragraphs()[3]);
+        assert_eq!(d.labels()[&first.id].format.bold, Some(true));
+        // A style wins over its list, and the list wins when the paragraph names it.
+        let indents = |p| {
+            let layout = d.styles.layout(p);
+            (layout.indent_left, layout.first_line)
+        };
+        assert_eq!(indents(first), (Some(900), Some(-300)));
+        assert_eq!(indents(fourth), (Some(700), Some(-300)));
+
+        // Both halves of a split paragraph count, also after saving.
+        let split = Op::SplitParagraph {
+            node: first.id,
+            at: 1,
+            new_node: NodeId(d.last_id().0 + 1),
+        };
+        d.apply(split).unwrap();
+        assert_eq!(shown(&d)[..3], ["I.", "II.", "2.1)"]);
+        let saved = Docx::open(file.save(&d).unwrap()).unwrap();
+        assert_eq!(shown(saved.document()), shown(&d));
+    }
+
+    #[test]
     fn table_designs_format_rows_columns_and_text() {
         let styles = r#"<w:styles xmlns:w="w">
             <w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults>
@@ -1177,7 +1314,7 @@ mod tests {
                 r#"<w:document><w:body><w:tbl><w:tblPr><w:tblStyle w:val="D"/>{look}</w:tblPr>{}</w:tbl></w:body></w:document>"#,
                 row.repeat(3)
             );
-            read(&xml, StyleSheet::read(styles, Theme::default()).unwrap()).unwrap()
+            read(&xml, sheet(styles), Numbering::default()).unwrap()
         };
         let fills = |d: &Document| -> Vec<Option<u32>> {
             let Block::Table(table) = &*d.blocks[0] else {
@@ -1223,11 +1360,10 @@ mod tests {
             <w:style w:type="table" w:styleId="G"><w:basedOn w:val="T"/><w:pPr><w:spacing w:after="0"/></w:pPr>
             <w:tblPr><w:tblBorders><w:top w:val="single" w:sz="8" w:color="FF0000"/><w:insideV w:val="single" w:sz="4" w:color="auto"/></w:tblBorders></w:tblPr></w:style>
             </w:styles>"#;
-        let sheet = StyleSheet::read(styles, Theme::default()).unwrap();
         let xml = r#"<w:document><w:body><w:tbl><w:tblPr><w:tblStyle w:val="G"/></w:tblPr><w:tr><w:trPr><w:trHeight w:val="600"/></w:trPr>
             <w:tc><w:tcPr><w:tcBorders><w:top w:val="nil"/></w:tcBorders><w:shd w:val="clear" w:fill="D9E2F3"/><w:vAlign w:val="center"/></w:tcPr><w:p/></w:tc>
             <w:tc><w:p><w:pPr><w:pStyle w:val="P"/></w:pPr></w:p></w:tc></w:tr></w:tbl><w:p/></w:body></w:document>"#;
-        let d = read(xml, sheet).unwrap();
+        let d = read(xml, sheet(styles), Numbering::default()).unwrap();
         let Block::Table(table) = &*d.blocks[0] else {
             unreachable!();
         };

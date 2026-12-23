@@ -11,8 +11,8 @@ use std::ops::Range;
 use fonts::{FaceId, Fonts};
 use icu_segmenter::LineSegmenter;
 use model::{
-    Align, CharFormat, Inline, LineSpacing, OpaqueKind, Paragraph, ParagraphFormat, Profile,
-    RunFormat, Styles,
+    Align, CharFormat, Gap, Inline, Label, LineSpacing, OpaqueKind, Paragraph, ParagraphFormat,
+    Profile, RunFormat, Styles,
 };
 
 /// A twip in layout units.
@@ -36,6 +36,8 @@ pub struct Line {
     cut: i32,
     /// What follows goes on a new page.
     pub ends_page: bool,
+    /// Text of the number or bullet in front, whose glyphs come first in `runs`.
+    pub label: String,
     pub runs: Vec<GlyphRun>,
     /// Byte offset and left edge of each character, from the left edge of the paragraph's area.
     stops: Vec<(usize, i32)>,
@@ -87,7 +89,7 @@ pub struct Glyph {
     pub x: i32,
     /// Upwards from the baseline.
     pub y: i32,
-    /// Byte offset of its character in the text of the paragraph.
+    /// Byte offset of its character in the text of the paragraph, 0 in a label.
     pub at: usize,
 }
 
@@ -125,27 +127,45 @@ struct Atom {
     glyphs: Vec<(u32, i32, i32)>,
 }
 
-/// Breaks the paragraph into lines that fit `width`. `on_fill` tells that it is in a filled cell.
+/// Breaks the paragraph into lines that fit `width`, with `label` in front of the first one.
+/// `on_fill` tells that it is in a filled cell.
 pub fn paragraph(
     p: &Paragraph,
     styles: &Styles,
     width: i32,
     on_fill: bool,
+    label: Option<&Label>,
     fonts: &mut Fonts,
 ) -> Vec<Line> {
     let format = styles.layout(p);
-    let resolve = |format: &RunFormat| {
-        let format = styles.resolve(p, format);
-        CharFormat {
-            color: format.color.filter(|c| on_fill || readable(*c)),
-            ..format
-        }
+    let shown = |format: CharFormat| CharFormat {
+        color: format.color.filter(|c| on_fill || readable(*c)),
+        ..format
     };
+    let resolve = |format: &RunFormat| shown(styles.resolve(p, format));
     let text = p.text();
     let mut shaped = Shaped {
         profile: styles.profile,
         ..Shaped::default()
     };
+    if let Some(label) = label {
+        shaped.text(&label.text, 0, &shown(label.format.clone()), fonts);
+        let width = shaped.atoms.iter().map(|a| a.advance).sum::<i32>();
+        let before = match label.align {
+            Align::Center => width / 2,
+            Align::Right => width,
+            Align::Left | Align::Justify => 0,
+        };
+        if label.gap == Gap::Space {
+            shaped.text(" ", 0, &shown(label.format.clone()), fonts);
+        }
+        shaped.label = Some(ShapedLabel {
+            text: label.text.clone(),
+            atoms: std::mem::take(&mut shaped.atoms),
+            before,
+            gap: label.gap,
+        });
+    }
     let mut at = 0;
     let mut last = None;
     for inline in &p.inlines {
@@ -209,6 +229,15 @@ struct Shaped {
     profile: Profile,
     runs: Vec<Run>,
     atoms: Vec<Atom>,
+    label: Option<ShapedLabel>,
+}
+
+struct ShapedLabel {
+    text: String,
+    atoms: Vec<Atom>,
+    /// How far it reaches out to the left of where the first line starts.
+    before: i32,
+    gap: Gap,
 }
 
 impl Shaped {
@@ -341,7 +370,22 @@ impl Shaped {
         let mut lines: Vec<Line> = Vec::new();
         let mut start = 0;
         loop {
-            let left = left + if lines.is_empty() { first } else { 0 };
+            let label = self.label.as_ref().filter(|_| lines.is_empty());
+            let indent = left;
+            let mut left = left + if lines.is_empty() { first } else { 0 };
+            let mut labelled: Vec<(i32, i32)> = Vec::new();
+            if let Some(label) = label {
+                left -= label.before;
+                for atom in &label.atoms {
+                    labelled.push((left, atom.advance));
+                    left += atom.advance;
+                }
+                left = match label.gap {
+                    Gap::Tab if left < indent => indent,
+                    Gap::Tab => (left.div_euclid(TAB) + 1) * TAB,
+                    Gap::Space | Gap::Nothing => left,
+                };
+            }
             let mut x = left;
             // Position and width of each atom.
             let mut placed: Vec<(i32, i32)> = Vec::new();
@@ -376,10 +420,14 @@ impl Shaped {
             placed.truncate(end - start);
             let atoms = &self.atoms[start..end];
             let is_last = is_broken || end == self.atoms.len();
-            align(atoms, &mut placed, left, edge, format.align, is_last);
+            let shift = align(atoms, &mut placed, left, edge, format.align, is_last);
+            labelled.iter_mut().for_each(|(x, _)| *x += shift);
+            let text_of_label = label.map_or(String::new(), |l| l.text.clone());
+            let label = label.map_or(&[][..], |l| &l.atoms);
 
             let ends_page = atoms.last().is_some_and(|a| a.kind == Kind::PageBreak);
-            let (baseline, height, spare, cut) = self.height(atoms, empty, format.line_spacing);
+            let (baseline, height, spare, cut) =
+                self.height(label, atoms, empty, format.line_spacing);
             let room = (edge - left).max(0);
             let end_x = match (placed.last(), format.align.unwrap_or_default()) {
                 (Some((x, advance)), _) => x + advance,
@@ -387,6 +435,8 @@ impl Shaped {
                 (None, Align::Right) => left + room,
                 (None, Align::Left | Align::Justify) => left,
             };
+            let mut runs = self.glyph_runs(label, &labelled);
+            runs.extend(self.glyph_runs(atoms, &placed));
             let stops = atoms.iter().zip(&placed).map(|(a, (x, _))| (a.at, *x));
             lines.push(Line {
                 range: at(start)..at(end),
@@ -395,7 +445,8 @@ impl Shaped {
                 spare,
                 cut,
                 ends_page,
-                runs: self.glyph_runs(atoms, &placed),
+                label: text_of_label,
+                runs,
                 stops: stops.collect(),
                 end: end_x,
             });
@@ -411,15 +462,17 @@ impl Shaped {
     /// and the part of it that the last line of a table cell does not get.
     fn height(
         &self,
+        label: &[Atom],
         atoms: &[Atom],
         empty: usize,
         spacing: Option<LineSpacing>,
     ) -> (i32, i32, i32, i32) {
-        let used = atoms.iter().map(|a| &self.runs[a.run]);
-        let extents = used.map(|run| (run.ascent, run.descent));
-        let (ascent, descent) = extents
-            .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
-            .unwrap_or((self.runs[empty].ascent, self.runs[empty].descent));
+        // Without text, the size of the paragraph counts next to that of its label.
+        let only = atoms.is_empty().then_some(&self.runs[empty]);
+        let used = label.iter().chain(atoms).map(|a| &self.runs[a.run]);
+        let used = used.chain(only);
+        let extents = used.clone().map(|run| (run.ascent, run.descent));
+        let (ascent, descent) = extents.fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
         let single = ascent + descent;
         let height = match spacing {
             None => single,
@@ -437,9 +490,8 @@ impl Shaped {
         match spacing {
             Some(LineSpacing::Multiple(v)) if height > single => {
                 // At the end of a cell LibreOffice multiplies the height without East Asian room.
-                let used = atoms.iter().map(|a| &self.runs[a.run]);
                 let plain = used.map(|run| run.ascent - run.more).max();
-                let plain = plain.unwrap_or(ascent - self.runs[empty].more) + descent;
+                let plain = plain.unwrap_or(ascent) + descent;
                 let last = i64::from(plain / TWIP) * (i64::from(v) - 240) / 240;
                 let spare = height - single;
                 (ascent, height, spare, (spare - last as i32 * TWIP).max(0))
@@ -484,7 +536,7 @@ impl Shaped {
     }
 }
 
-/// Moves the atoms of a line to where the alignment wants them.
+/// Moves the atoms of a line to where the alignment wants them. Returns how far the first one moved.
 // shortcut: only spaces are widened, also widen the gaps between Chinese and Japanese characters when such text is laid out
 fn align(
     atoms: &[Atom],
@@ -493,7 +545,7 @@ fn align(
     edge: i32,
     align: Option<Align>,
     is_last: bool,
-) {
+) -> i32 {
     let is_ink = |a: &Atom| !matches!(a.kind, Kind::Space | Kind::Break | Kind::PageBreak);
     let ink = atoms.iter().rposition(is_ink).map_or(0, |i| i + 1);
     let right = placed[..ink]
@@ -528,6 +580,7 @@ fn align(
     for (x, _) in placed {
         *x += shift;
     }
+    shift
 }
 
 fn hangul(c: char) -> bool {
@@ -577,7 +630,7 @@ mod tests {
             format,
         };
         let mut fonts = Fonts::new(fontdb::Database::new());
-        paragraph(&p, &Styles::default(), width, false, &mut fonts)
+        paragraph(&p, &Styles::default(), width, false, None, &mut fonts)
     }
 
     fn cut<'a>(text: &'a str, lines: &[Line]) -> Vec<&'a str> {
@@ -644,6 +697,73 @@ mod tests {
     }
 
     #[test]
+    fn labels_stand_in_front_of_the_first_line() {
+        let place = |text: &str, label: &str, align, gap, format: ParagraphFormat| {
+            let label = Label {
+                text: label.into(),
+                format: CharFormat::default(),
+                align,
+                gap,
+            };
+            let p = Paragraph {
+                id: NodeId(1),
+                style: None,
+                inlines: vec![Inline::Text {
+                    text: text.into(),
+                    format: RunFormat::default(),
+                }],
+                source: 0..0,
+                parent: 0,
+                ends_section: false,
+                format,
+            };
+            let mut fonts = Fonts::new(fontdb::Database::new());
+            let styles = Styles::default();
+            let lines = paragraph(&p, &styles, 6000, false, Some(&label), &mut fonts);
+            let starts = lines.iter().map(|l| l.x(l.range.start));
+            (lines[0].runs[0].x, starts.collect::<Vec<_>>())
+        };
+        // The first line starts at 1000, the others at 3000.
+        let hanging = ParagraphFormat {
+            indent_left: Some(600),
+            first_line: Some(-400),
+            ..ParagraphFormat::default()
+        };
+        let text = "aaaa bbbb";
+        let left = Align::Left;
+        assert_eq!(
+            place(text, "1.", left, Gap::Tab, hanging),
+            (1000, vec![3000, 3000])
+        );
+        // A label past the indent goes on to the next tab stop.
+        assert_eq!(
+            place("a", "10000.", left, Gap::Tab, hanging),
+            (1000, vec![7200])
+        );
+        assert_eq!(
+            place("a", "1.", left, Gap::Space, hanging),
+            (1000, vec![2500])
+        );
+        assert_eq!(
+            place("a", "1.", Align::Right, Gap::Nothing, hanging),
+            (0, vec![1000])
+        );
+        let centered = ParagraphFormat {
+            align: Some(Align::Center),
+            ..ParagraphFormat::default()
+        };
+        // Both move together.
+        assert_eq!(
+            place("a", "1.", left, Gap::Nothing, centered),
+            (2250, vec![3250])
+        );
+        assert_eq!(
+            place("", "1.", left, Gap::Nothing, centered),
+            (2500, vec![3500])
+        );
+    }
+
+    #[test]
     fn the_end_of_a_cell_gets_no_multiple_of_east_asian_room() {
         let run = Run {
             face: None,
@@ -662,7 +782,7 @@ mod tests {
             ..Shaped::default()
         };
         // Half of 1500 is added below the text, but only half of 1200 in the last line of a cell.
-        let height = |v| shaped.height(&[], 0, Some(LineSpacing::Multiple(v)));
+        let height = |v| shaped.height(&[], &[], 0, Some(LineSpacing::Multiple(v)));
         assert_eq!(height(360), (1300, 2250, 750, 150));
         assert_eq!(height(240), (1300, 1500, 0, 0));
     }

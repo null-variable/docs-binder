@@ -54,6 +54,13 @@ fn drawn_words(page: &Page, texts: &HashMap<NodeId, String>) -> Vec<Word> {
         let Item::Line { node, x, y, line } = item else {
             continue;
         };
+        if let (false, Some(run)) = (line.label.trim().is_empty(), line.runs.first()) {
+            words.push(Word {
+                text: line.label.trim().to_owned(),
+                x: (x + run.x) as f32 / POINT,
+                y: (y + line.baseline) as f32 / POINT,
+            });
+        }
         let text = &texts[node][line.range.clone()];
         // An object has no text in a PDF.
         let is_gap = |c: char| c.is_whitespace() || c == '\u{FFFC}';
