@@ -518,6 +518,13 @@ impl Reader<'_> {
                     self.page = page(self.xml, child)?;
                     let outline = child.attr(self.xml, "outlineShapeIDRef")?;
                     self.outline = outline.unwrap_or_default();
+                    // `tabStop` is for older readers and twice as long.
+                    // shortcut: the last section decides for all, keep it by section when a document has different ones
+                    let distance = match number(self.xml, Some(child), "tabStopVal")? {
+                        Some(v) => Some(v),
+                        None => number(self.xml, Some(child), "tabStop")?.map(|v| v / 2),
+                    };
+                    self.styles.default_tab = distance.map(|v| (v / 5).min(31680));
                     // The columns belong to the page setup.
                     let columns = children.next_if(|next| {
                         local(next) == "ctrl"
@@ -1026,6 +1033,18 @@ mod tests {
         format!(
             r#"<hp:p id="1" paraPrIDRef="0" styleIDRef="0" pageBreak="0"><hp:run charPrIDRef="0">{content}</hp:run></hp:p>"#
         )
+    }
+
+    #[test]
+    fn reads_the_distance_of_default_tabs() {
+        let distance = |attributes: &str| {
+            let setup = SETUP.replace("<hp:secPr>", &format!("<hp:secPr {attributes}>"));
+            let file = Hwpx::open(file(&[&p(&setup)], "")).unwrap();
+            file.document().styles.default_tab
+        };
+        assert_eq!(distance(r#"tabStop="8000" tabStopVal="4000""#), Some(800));
+        assert_eq!(distance(r#"tabStop="8000""#), Some(800));
+        assert_eq!(distance(""), None);
     }
 
     fn texts(d: &Document) -> Vec<String> {

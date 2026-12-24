@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, ops::Range, sync::Arc};
 use codec_opc::xml::{self, Element};
 use model::{
     Align, Border, CellBorders, CharFormat, Gap, LEVELS, LineSpacing, List, ListLevel, NumberStyle,
-    ParagraphFormat, Script, symbols,
+    ParagraphFormat, Script, TabAlign, TabStop, symbols,
 };
 use quick_xml::escape::escape;
 
@@ -87,6 +87,10 @@ impl Header {
         for (id, e) in entries(&xml, &root, "charProperties")? {
             chars.insert(id, char_format(&xml, e, &fonts)?);
         }
+        let mut tabs = BTreeMap::new();
+        for (id, e) in entries(&xml, &root, "tabProperties")? {
+            tabs.insert(id, tab_stops(&xml, e)?);
+        }
         let mut paragraphs = BTreeMap::new();
         let mut headings = BTreeMap::new();
         for (id, e) in entries(&xml, &root, "paraProperties")? {
@@ -102,7 +106,10 @@ impl Header {
                     headings.insert(id.clone(), heading);
                 }
             }
-            paragraphs.insert(id, paragraph_format(&xml, e)?);
+            let mut format = paragraph_format(&xml, e)?;
+            let stops = e.attr(&xml, "tabPrIDRef")?.and_then(|id| tabs.get(&id));
+            format.tabs = stops.cloned().unwrap_or_default();
+            paragraphs.insert(id, format);
         }
         let mut list_ids = BTreeMap::new();
         let mut lists = BTreeMap::new();
@@ -322,6 +329,38 @@ fn number(xml: &str, e: &Element) -> Result<Option<i32>, HwpxError> {
     Ok(value.and_then(|v| v.parse::<f64>().ok()).map(|v| v as i32))
 }
 
+// shortcut: automatic stops at the edges (`autoTabLeft`, `autoTabRight`) are not read, add them when a document shows what they do
+fn tab_stops(xml: &str, e: &Element) -> Result<Vec<TabStop>, HwpxError> {
+    let mut stops: Vec<TabStop> = Vec::new();
+    for (item, scale) in variants(e, "tabItem") {
+        let at = item.attr(xml, "pos")?.and_then(|v| v.parse::<i32>().ok());
+        let at = at.unwrap_or(0) / scale / TWIP;
+        // Both variants of a stop have the same position.
+        if !(1..=31680).contains(&at) || stops.iter().any(|stop| stop.at == at) {
+            continue;
+        }
+        let align = match item.attr(xml, "type")?.as_deref() {
+            Some("RIGHT") => TabAlign::Right,
+            Some("CENTER") => TabAlign::Center,
+            Some("DECIMAL") => TabAlign::Decimal,
+            _ => TabAlign::Left,
+        };
+        let leader = match item.attr(xml, "leader")?.as_deref() {
+            None | Some("NONE") => None,
+            Some("SOLID") => Some('_'),
+            Some("DASH" | "LONG_DASH") => Some('-'),
+            // shortcut: mixed, double and wavy lines are shown as dots, draw them when a document uses them
+            Some(_) => Some('.'),
+        };
+        stops.push(TabStop { at, align, leader });
+        if stops.len() == 64 {
+            break;
+        }
+    }
+    stops.sort_by_key(|stop| stop.at);
+    Ok(stops)
+}
+
 fn paragraph_format(xml: &str, e: &Element) -> Result<ParagraphFormat, HwpxError> {
     let margins = variants(e, "margin");
     let twips = |name: &str| -> Result<i32, HwpxError> {
@@ -384,7 +423,7 @@ fn paragraph_format(xml: &str, e: &Element) -> Result<ParagraphFormat, HwpxError
         widow_control: on("widowOrphan")?,
         // Files of Hangul break lines inside of words with `KEEP_WORD` and between them with `BREAK_WORD`.
         break_words: setting("breakNonLatinWord")?.map(|v| v == "KEEP_WORD"),
-        // shortcut: tab stops of Hangul are not read, add them when a document uses them
+        // They are in a list of their own.
         tabs: Vec::new(),
     })
 }
@@ -767,6 +806,21 @@ mod tests {
         assert_eq!(read("<h:supscript/>"), Some(Script::Super));
         assert_eq!(read("<h:subscript/>"), Some(Script::Sub));
         assert_eq!(read(""), Some(Script::Normal));
+    }
+
+    #[test]
+    fn reads_tab_stops() {
+        let xml = r#"<h:tabPr id="1"><p:switch><p:case><h:tabItem pos="40000" type="RIGHT" leader="DASH" unit="HWPUNIT"/></p:case><p:default><h:tabItem pos="80000" type="RIGHT" leader="DASH"/></p:default></p:switch><h:tabItem pos="8000" type="LEFT" leader="NONE"/><h:tabItem pos="-8000" type="LEFT" leader="NONE"/></h:tabPr>"#;
+        let e = xml::parse(xml).unwrap();
+        let stops = tab_stops(xml, &e).unwrap();
+        let stops: Vec<_> = stops.iter().map(|s| (s.at, s.align, s.leader)).collect();
+        assert_eq!(
+            stops,
+            [
+                (800, TabAlign::Left, None),
+                (8000, TabAlign::Right, Some('-'))
+            ]
+        );
     }
 
     #[test]
