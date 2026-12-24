@@ -198,6 +198,8 @@ struct Beside {
     y: i32,
     /// Not known in cells, whose place on the page is not known either.
     section: Option<Section>,
+    /// Where new pages start, as `y` goes on counting.
+    starts: Vec<i32>,
 }
 
 impl Beside {
@@ -206,10 +208,14 @@ impl Beside {
     fn add(&mut self, items: &[Item], y: i32) {
         for item in items.iter().filter(|i| matches!(i, Item::Picture { .. })) {
             let item = item.clone();
+            // A picture takes room only on the page of its paragraph.
+            let start = self.starts.iter().rev().find(|start| **start <= y);
+            let end = self.starts.iter().find(|start| **start > y);
             let item = match &self.section {
                 Some(s) => {
                     let left = s.left as i32 * TWIP;
-                    item.moved(left, y).settled(s).moved(-left, 0)
+                    let above = start.map_or(0, |start| start - s.top as i32 * TWIP);
+                    item.moved(left, y - above).settled(s).moved(-left, above)
                 }
                 None => match &item {
                     Item::Picture { image, .. }
@@ -220,7 +226,11 @@ impl Beside {
                     _ => item.moved(0, y),
                 },
             };
-            self.areas.extend(item.areas());
+            self.areas.extend(item.areas().into_iter().map(|a| Area {
+                top: start.map_or(a.top, |start| a.top.max(*start)),
+                bottom: end.map_or(a.bottom, |end| a.bottom.min(*end)),
+                ..a
+            }));
         }
     }
 }
@@ -356,44 +366,37 @@ pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<P
             flow.enter(section);
         }
         let width = flow.text_width();
-        // Paragraphs that wait for the one they are kept with.
-        let mut held = Vec::new();
-        for block in blocks {
+        // Where the paragraphs start that wait for the one they are kept with.
+        let mut from = 0;
+        for (i, block) in blocks.iter().enumerate() {
             match &**block {
                 Block::Paragraph(p) => {
                     // The second half of a split paragraph has the same source.
                     let is_new = last.replace(p.source.start) != Some(p.source.start);
+                    let format = styles.layout(p);
                     if is_new && styles.breaks_before.contains(&p.source.start)
-                        || styles.layout(p).page_break_before == Some(true)
+                        || format.page_break_before == Some(true)
                     {
-                        flow.place(std::mem::take(&mut held), 0);
+                        flow.text(&blocks[from..i], 0, styles, fonts, cache);
+                        from = i;
                         flow.is_ended |= !flow.at_top();
                     }
-                    let block = std::slice::from_ref(block);
-                    let mut beside = flow.beside(&held);
-                    held.extend(pieces(
-                        block,
-                        styles,
-                        width,
-                        false,
-                        &mut beside,
-                        fonts,
-                        cache,
-                    ));
-                    if !held.last().is_some_and(|piece| piece.keeps) {
-                        flow.place(std::mem::take(&mut held), 0);
+                    if format.keep_next != Some(true) {
+                        flow.text(&blocks[from..=i], 0, styles, fonts, cache);
+                        from = i + 1;
                     }
                 }
                 Block::Table(t) => {
                     let rows = rows(t, styles, width, false, fonts, cache);
                     let start = rows.first().map_or(0, least_start);
-                    flow.place(std::mem::take(&mut held), start);
+                    flow.text(&blocks[from..i], start, styles, fonts, cache);
+                    from = i + 1;
                     flow.pass_pictures(start);
                     flow.table(rows);
                 }
             }
         }
-        flow.place(held, 0);
+        flow.text(&blocks[from..], 0, styles, fonts, cache);
     }
     cache.finish();
     for page in &mut flow.pages {
@@ -939,24 +942,59 @@ impl Flow {
         }
     }
 
-    /// What a paragraph after the pieces in `held`, which are not placed yet, has to keep off.
-    // shortcut: a paragraph that then moves to the next page keeps its lines, break them again when a document shows it
-    fn beside(&self, held: &[Piece]) -> Beside {
-        let mut beside = Beside {
-            areas: self.areas.clone(),
-            y: self.y,
-            section: Some(self.section),
-        };
+    /// Lays out paragraphs and places them. `next` is the height that has to follow the last one if
+    /// that is kept with it.
+    fn text(
+        &mut self,
+        blocks: &[Arc<Block>],
+        next: i32,
+        styles: &Styles,
+        fonts: &mut Fonts,
+        cache: &mut Cache,
+    ) {
+        let width = self.text_width();
+        let mut starts = Vec::new();
+        // Lines that move to another page leave the pictures behind, which can move the page ends again.
+        for _ in 0..4 {
+            let mut beside = self.beside(starts.clone());
+            let first = beside.y;
+            let pieces = pieces(blocks, styles, width, false, &mut beside, fonts, cache);
+            let found = self.page_starts(&pieces, next);
+            let new = found.iter().map(|(i, is_overflow)| {
+                let y = first.saturating_add(total(&pieces[..*i]));
+                // The space above is dropped there, see `place`.
+                y.saturating_add(if *is_overflow { pieces[*i].before } else { 0 })
+            });
+            let new: Vec<_> = new.collect();
+            if beside.areas.is_empty() || new == starts {
+                return self.place(pieces, &found);
+            }
+            starts = new;
+        }
+        let mut beside = self.beside(starts);
+        let pieces = pieces(blocks, styles, width, false, &mut beside, fonts, cache);
+        let found = self.page_starts(&pieces, next);
+        self.place(pieces, &found);
+    }
+
+    /// What text that goes on here has to keep off, when new pages begin at `starts`.
+    fn beside(&self, starts: Vec<i32>) -> Beside {
+        let mut areas = self.areas.clone();
+        let mut y = self.y;
         if self.is_ended {
-            beside.areas.clear();
-            beside.y = self.section.top as i32 * TWIP;
+            areas.clear();
+            y = self.section.top as i32 * TWIP;
         }
-        for piece in held {
-            let y = beside.y.saturating_add(piece.before);
-            beside.add(&piece.items, y);
-            beside.y = y.saturating_add(piece.height).saturating_add(piece.after);
+        if let Some(end) = starts.first() {
+            areas.iter_mut().for_each(|a| a.bottom = a.bottom.min(*end));
+            areas.retain(|a| a.top < a.bottom);
         }
-        beside
+        Beside {
+            areas,
+            y,
+            section: Some(self.section),
+            starts,
+        }
     }
 
     /// Moves below the pictures that something `height` high, as wide as the text, would touch.
@@ -979,13 +1017,19 @@ impl Flow {
         }
     }
 
+    /// The pieces that start a new page, and whether they do because the one before is full.
     /// `next` is the height that has to follow the last piece if that is kept with it.
-    fn place(&mut self, pieces: Vec<Piece>, next: i32) {
+    fn page_starts(&self, pieces: &[Piece], next: i32) -> Vec<(usize, bool)> {
+        let mut starts = Vec::new();
+        let top = self.section.top as i32 * TWIP;
+        let (mut y, mut start) = (self.y, self.start);
+        let (mut is_ended, mut is_overflow) = (self.is_ended, self.is_overflow);
         // Where the groups end that were last looked at.
         let mut ends = [0; 2];
         for i in 0..pieces.len() {
-            if self.is_ended {
-                self.new_page(false);
+            if is_ended {
+                starts.push((i, false));
+                (y, start, is_overflow) = (top, top, false);
             }
             let height = |pieces: &[Piece]| {
                 let all = pieces.iter().fold(0i32, |a, p| {
@@ -993,8 +1037,8 @@ impl Flow {
                 });
                 all.saturating_sub(pieces.last().map_or(0, |p| p.spare))
             };
-            let room = self.bottom() - self.y;
-            let page = self.bottom() - self.section.top as i32 * TWIP;
+            let room = self.bottom() - y;
+            let page = self.bottom() - top;
             let mut needed = height(&pieces[i..=i]);
             // A picture next to the text moves on with its paragraph if it would leave the page.
             let own = |item: &&Item| matches!(item, Item::Picture { image, .. } if image.float.is_some_and(|f| f.y.0 == Origin::Paragraph));
@@ -1018,16 +1062,32 @@ impl Flow {
                     needed = needed.max(group);
                 }
             }
-            if needed > room && !self.at_top() {
-                self.new_page(true);
+            if needed > room && y != start {
+                starts.push((i, true));
+                (y, start, is_overflow) = (top, top, true);
             }
-
             let piece = &pieces[i];
+            if !(y == start && is_overflow) {
+                y = y.saturating_add(piece.before);
+            }
+            y = y.saturating_add(piece.height).saturating_add(piece.after);
+            is_ended = piece.ends_page;
+        }
+        starts
+    }
+
+    /// Draws the pieces on this page and the new ones that `starts` tells.
+    fn place(&mut self, pieces: Vec<Piece>, starts: &[(usize, bool)]) {
+        let mut starts = starts.iter().peekable();
+        for (i, piece) in pieces.into_iter().enumerate() {
+            if let Some((_, is_overflow)) = starts.next_if(|(at, _)| *at == i) {
+                self.new_page(*is_overflow);
+            }
             // Word drops the space above a paragraph that moved to a new page.
             if !(self.at_top() && self.is_overflow) {
                 self.y = self.y.saturating_add(piece.before);
             }
-            self.draw(piece.items.clone());
+            self.draw(piece.items);
             self.y = self
                 .y
                 .saturating_add(piece.height)
@@ -1362,6 +1422,58 @@ mod tests {
             crate::room(&areas, 500, 250, 20000),
             (0, vec![(3200, 20000)])
         );
+    }
+
+    #[test]
+    fn lines_on_the_next_page_leave_the_picture_behind() {
+        let mut p = text(1, &"aaa ".repeat(60));
+        p.format.widow_control = Some(false);
+        p.inlines.push(Inline::Opaque {
+            source: 5..6,
+            kind: OpaqueKind::Object,
+        });
+        // The picture ends 50 below the third line, the last one on the page.
+        let image = Image {
+            id: 5,
+            width: 800,
+            height: 790,
+            crop: [0; 4],
+            contour: Vec::new(),
+            float: Some(model::Float {
+                x: (Origin::Paragraph, Spot::Start),
+                y: (Origin::Paragraph, Spot::Start),
+                wrap: Wrap::Around([0; 4]),
+            }),
+            data: Arc::from([]),
+        };
+        let document = Document {
+            version: 0,
+            blocks: vec![Arc::new(Block::Paragraph(p))],
+            styles: Arc::new(Styles {
+                images: [(5, Arc::new(image))].into(),
+                last_section: Section {
+                    width: 4000,
+                    height: 1000,
+                    left: 200,
+                    right: 200,
+                    top: 100,
+                    bottom: 100,
+                    ..section()
+                },
+                ..Styles::default()
+            }),
+        };
+        let mut fonts = Fonts::new(fontdb::Database::new());
+        let pages = pages(&document, &mut fonts, &mut Cache::default());
+        let starts = |page: &Page| -> Vec<i32> {
+            let lines = page.items.iter().filter_map(|item| match item {
+                Item::Line { line, .. } => Some(line.x(line.range.start)),
+                _ => None,
+            });
+            lines.collect()
+        };
+        assert_eq!(starts(&pages[0]), [4000; 3]);
+        assert!(starts(&pages[1]).iter().all(|x| *x == 0));
     }
 
     #[test]
