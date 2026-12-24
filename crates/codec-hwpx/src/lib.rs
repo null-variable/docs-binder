@@ -489,6 +489,13 @@ impl Reader<'_> {
                 _ => id,
             };
             self.styles.page_changes.insert(shown, change);
+            let first = inlines.iter().find_map(|i| match i {
+                Inline::Opaque { source, .. } => Some(source.start),
+                Inline::Text { .. } => None,
+            });
+            if let Some(at) = first.filter(|_| !is_left_out) {
+                self.styles.page_marks.insert(at, id);
+            }
         }
         if is_left_out {
             return Ok(blocks);
@@ -1342,6 +1349,8 @@ mod tests {
         let first = [
             p(&format!("{SETUP}{}<hp:t>a</hp:t>", header("A"))),
             p(&format!("{}{number}<hp:t>b</hp:t>", header("B"))),
+            // The last paragraph of a section cannot be merged.
+            p("<hp:t>e</hp:t>"),
         ];
         let second = p(&format!("{SETUP}<hp:t>c</hp:t>"));
         let file = Hwpx::open(file(&[&first.concat(), &second], "")).unwrap();
@@ -1356,6 +1365,16 @@ mod tests {
         assert_eq!(look(&change.section.unwrap()), ("B".into(), true));
         // The next section goes on with the last ones.
         assert_eq!(look(&d.styles.last_section), ("B".into(), true));
+
+        // The change is still found after its paragraph was merged into the one before.
+        let mut d = d.clone();
+        let (node, next) = (d.paragraphs()[0].id, d.paragraphs()[1].id);
+        d.apply(Op::MergeParagraphs { node, next }).unwrap();
+        let marks = d.paragraphs()[0].inlines.iter().filter_map(|i| match i {
+            Inline::Opaque { source, .. } => d.styles.page_marks.get(&source.start),
+            Inline::Text { .. } => None,
+        });
+        assert_eq!(marks.copied().collect::<Vec<_>>(), [node, next]);
     }
 
     #[test]

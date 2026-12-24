@@ -378,7 +378,7 @@ pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<P
         flow = self::flow(document, fonts, cache, &ahead, &mut running);
     }
     cache.finish();
-    flow.change_pages(&document.styles);
+    flow.change_pages(document);
     let count = flow.pages.len();
     for (page, shown) in flow.pages.iter_mut().zip(&flow.shown) {
         page.items.sort_by_key(Item::layer);
@@ -1140,15 +1140,35 @@ impl Flow {
 
     /// Applies what blocks change about their pages, which are known when all are filled.
     // shortcut: the text keeps the room it had for the header, which Hangul sets apart from it anyway
-    fn change_pages(&mut self, styles: &Styles) {
+    fn change_pages(&mut self, document: &Document) {
+        let styles = &document.styles;
         if styles.page_changes.is_empty() {
             return;
+        }
+        // Where the changes stand in the text, by the paragraph that has them now.
+        let mut marks: HashMap<NodeId, Vec<(usize, NodeId)>> = HashMap::new();
+        for p in document.paragraphs() {
+            let mut at = 0;
+            for inline in &p.inlines {
+                if let Inline::Opaque { source, .. } = inline
+                    && let Some(owner) = styles.page_marks.get(&source.start)
+                {
+                    marks.entry(p.id).or_default().push((at, *owner));
+                }
+                at += inline.len();
+            }
         }
         let mut starts = std::mem::take(&mut self.tables);
         for (i, page) in self.pages.iter().enumerate() {
             for item in &page.items {
-                if let Item::Line { node, .. } = item {
-                    starts.entry(*node).or_insert(i);
+                let Item::Line { node, line, .. } = item else {
+                    continue;
+                };
+                starts.entry(*node).or_insert(i);
+                for (at, owner) in marks.get(node).into_iter().flatten() {
+                    if line.range.start <= *at {
+                        starts.insert(*owner, i);
+                    }
                 }
             }
         }
@@ -1677,6 +1697,51 @@ mod tests {
         // Pages 2, 8 and 9.
         let shown: Vec<_> = pages.iter().map(lengths).collect();
         assert_eq!(shown, [vec![2, 4], vec![1], vec![4, 1]]);
+    }
+
+    #[test]
+    fn merged_paragraphs_still_change_their_page() {
+        let header = Document {
+            version: 0,
+            blocks: vec![Arc::new(Block::Paragraph(text(1, "head")))],
+            styles: Arc::default(),
+        };
+        // Paragraph 2 was merged into the end of this one, which is on the second page.
+        let mut merged = text(1, "a\na\na\na\na");
+        merged.inlines.push(Inline::Opaque {
+            source: 50..51,
+            kind: OpaqueKind::Hidden,
+        });
+        let change = model::PageChange {
+            hides: [true, false, false],
+            ..Default::default()
+        };
+        let document = Document {
+            version: 0,
+            blocks: vec![Arc::new(Block::Paragraph(merged))],
+            styles: Arc::new(Styles {
+                running: vec![Arc::new(header)],
+                last_section: Section {
+                    headers: model::Running {
+                        first: None,
+                        even: Some(0),
+                        odd: Some(0),
+                    },
+                    overlaps: [true; 2],
+                    ..section()
+                },
+                page_changes: [(NodeId(2), change)].into(),
+                page_marks: [(50, NodeId(2))].into(),
+                ..Styles::default()
+            }),
+        };
+        let mut fonts = Fonts::new(fontdb::Database::new());
+        let pages = pages(&document, &mut fonts, &mut Cache::default());
+        let has_header = |p: &Page| p.items.iter().any(|i| matches!(i, Item::Box { .. }));
+        assert_eq!(
+            pages.iter().map(has_header).collect::<Vec<_>>(),
+            [true, false]
+        );
     }
 
     #[test]

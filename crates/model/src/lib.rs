@@ -369,8 +369,10 @@ pub struct Styles {
     /// Paragraphs that start a new page, by the start of `Paragraph::source`.
     pub breaks_before: BTreeSet<usize>,
     /// By the paragraph or the table.
-    // shortcut: a change is not shown after its paragraph was merged into another, find it by its source when that matters
     pub page_changes: BTreeMap<NodeId, PageChange>,
+    /// Paragraphs in `page_changes` by the start of their first object, which is still there after
+    /// they were merged into another.
+    pub page_marks: BTreeMap<usize, NodeId>,
     pub lists: BTreeMap<u32, List>,
     /// Paragraphs in lists, by the start of `Paragraph::source`.
     pub list_items: BTreeMap<usize, ListItem>,
