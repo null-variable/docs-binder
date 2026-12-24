@@ -12,13 +12,15 @@ use fonts::{FaceId, Fonts};
 use icu_segmenter::LineSegmenter;
 use model::{
     Align, CharFormat, Gap, Inline, Label, LineSpacing, OpaqueKind, Paragraph, ParagraphFormat,
-    Profile, RunFormat, Styles,
+    Profile, RunFormat, Script, Styles,
 };
 
 /// A twip in layout units.
 pub const TWIP: i32 = 5;
 /// Half a point in layout units.
 const HALF_POINT: i32 = 50;
+/// Size of superscripts and subscripts in percent of the text around them, as LibreOffice has it.
+const SCRIPT_SIZE: i32 = 58;
 /// Distance between tab stops.
 // shortcut: tab stops of the document are not read, use them when a document shows it
 const TAB: i32 = 720 * TWIP;
@@ -74,6 +76,8 @@ pub struct GlyphRun {
     pub slant: bool,
     /// Width of the glyphs in percent of what the face has.
     pub stretch: u32,
+    /// How far the text stands above the baseline of the line, negative when it is below.
+    pub rise: i32,
     /// 0xRRGGBB
     pub color: u32,
     pub underline: bool,
@@ -102,6 +106,7 @@ struct Run {
     embolden: bool,
     slant: bool,
     stretch: u32,
+    rise: i32,
     color: u32,
     underline: bool,
     strike: bool,
@@ -200,7 +205,10 @@ pub fn paragraph(
         at += inline.len();
     }
     // Decides how high a line without text is.
-    let empty = last.unwrap_or_else(|| resolve(&RunFormat::default()));
+    let empty = CharFormat {
+        script: None,
+        ..last.unwrap_or_else(|| resolve(&RunFormat::default()))
+    };
     let face = find(fonts, &empty, false);
     let empty = shaped.run(&empty, face.map(|id| (id, &mut *fonts)));
     if let (Profile::Word, true, Some(id)) = (styles.profile, text.is_empty(), face) {
@@ -261,6 +269,13 @@ impl Shaped {
             (Profile::Word, Some((id, fonts))) => ascent - fonts.face(*id).plain_extents(size).0,
             _ => 0,
         };
+        // The small text keeps the top or the bottom of the full size, so lines stay as high as they are.
+        let small = |v: i32| v * SCRIPT_SIZE / 100;
+        let (size, rise) = match format.script {
+            Some(Script::Super) => (small(size), ascent - small(ascent)),
+            Some(Script::Sub) => (small(size), small(descent) - descent),
+            Some(Script::Normal) | None => (size, 0),
+        };
         let (is_bold, is_italic) = face.as_ref().map_or((false, false), |(id, fonts)| {
             let face = fonts.face(*id);
             (face.is_bold, face.is_italic)
@@ -272,6 +287,7 @@ impl Shaped {
             slant: format.italic == Some(true) && !is_italic,
             // The range Word allows.
             stretch: format.stretch.unwrap_or(100).clamp(1, 600),
+            rise,
             color: format.color.unwrap_or(0),
             underline: format.underline == Some(true),
             strike: format.strike == Some(true),
@@ -553,6 +569,7 @@ impl Shaped {
                     embolden: run.embolden,
                     slant: run.slant,
                     stretch: run.stretch,
+                    rise: run.rise,
                     color: run.color,
                     underline: run.underline,
                     strike: run.strike,
@@ -775,6 +792,24 @@ mod tests {
     }
 
     #[test]
+    fn superscripts_are_small_and_keep_the_height_of_the_line() {
+        let run = |script| {
+            let format = CharFormat {
+                script,
+                ..CharFormat::default()
+            };
+            let mut shaped = Shaped::default();
+            let run = shaped.run(&format, None);
+            let run = &shaped.runs[run];
+            (run.size, run.rise, run.ascent, run.descent)
+        };
+        assert_eq!(run(None), (1000, 0, 1000, 300));
+        assert_eq!(run(Some(Script::Normal)), run(None));
+        assert_eq!(run(Some(Script::Super)), (580, 420, 1000, 300));
+        assert_eq!(run(Some(Script::Sub)), (580, -126, 1000, 300));
+    }
+
+    #[test]
     fn labels_stand_in_front_of_the_first_line() {
         let place = |text: &str, label: &str, align, gap, format: ParagraphFormat| {
             let label = Label {
@@ -856,6 +891,7 @@ mod tests {
             embolden: false,
             slant: false,
             stretch: 100,
+            rise: 0,
             color: 0,
             underline: false,
             strike: false,

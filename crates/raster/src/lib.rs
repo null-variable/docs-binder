@@ -134,6 +134,7 @@ impl CpuRasterizer {
 
     fn run(&mut self, target: &mut Target, fonts: &Fonts, run: &GlyphRun, x: i32, baseline: i32) {
         let ink = x + run.x..x + run.x + run.width;
+        let baseline = baseline - run.rise;
         // shortcut: lines have a common place and weight, read them from the font when it matters
         let thickness = run.size / 18;
         let mut rule = |y: i32| target.rect(ink.clone(), y..y + thickness, run.color);

@@ -33,6 +33,14 @@ pub struct Document {
     pub styles: Arc<Styles>,
 }
 
+/// Whether text is small and raised or lowered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Script {
+    Normal,
+    Super,
+    Sub,
+}
+
 /// Character formatting. `None` leaves the value to the style below.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CharFormat {
@@ -51,6 +59,7 @@ pub struct CharFormat {
     pub stretch: Option<u32>,
     /// Added after each character, in twips.
     pub letter_spacing: Option<i32>,
+    pub script: Option<Script>,
 }
 
 impl CharFormat {
@@ -67,6 +76,7 @@ impl CharFormat {
             east_asian_font: over.east_asian_font.or(self.east_asian_font),
             stretch: over.stretch.or(self.stretch),
             letter_spacing: over.letter_spacing.or(self.letter_spacing),
+            script: over.script.or(self.script),
         }
     }
 }

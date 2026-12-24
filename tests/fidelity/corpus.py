@@ -174,6 +174,7 @@ FILES = {
     "page-break-before": p(LATIN) + p(KOREAN, "<w:pageBreakBefore/>") + p(MIXED, "<w:pageBreakBefore/>"),
     "letter-spacing": "".join(p(r((text * 3).rstrip(), f'<w:spacing w:val="{v}"/>')) for v in (-10, 20, 60) for text in (LATIN, KOREAN)),
     "character-width": "".join(p(r((text * 3).rstrip(), f'<w:w w:val="{v}"/>')) for v in (80, 90, 150) for text in (LATIN, KOREAN)),
+    "superscripts": "".join(p(r(text) + r("12 가나", f'<w:vertAlign w:val="{v}"/>') + r(" " + text.rstrip())) for v in ("superscript", "subscript") for text in (LATIN, KOREAN, MIXED)) * 3,
     "letter": (paragraphs(LATIN, 20), LETTER),
     "landscape": (paragraphs(KOREAN, 20), WIDE),
     "narrow-page": (paragraphs(MIXED, 20), NARROW),

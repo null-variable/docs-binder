@@ -7,7 +7,7 @@ use std::{
 
 use model::{
     Align, Border, CellAlign, CellBorders, CellMargins, CharFormat, LineSpacing, ParagraphFormat,
-    Styles,
+    Script, Styles,
 };
 use quick_xml::escape::escape;
 
@@ -915,7 +915,7 @@ pub fn char_format(
         };
         if !matches!(
             local,
-            "b" | "i" | "u" | "strike" | "dstrike" | "color" | "spacing" | "w" | "sz"
+            "b" | "i" | "u" | "strike" | "dstrike" | "color" | "spacing" | "w" | "sz" | "vertAlign"
         ) {
             continue;
         }
@@ -934,6 +934,14 @@ pub fn char_format(
                 });
             }
             "spacing" => format.letter_spacing = value.and_then(|v| v.parse().ok()),
+            "vertAlign" => {
+                format.script = match value.as_deref() {
+                    Some("superscript") => Some(Script::Super),
+                    Some("subscript") => Some(Script::Sub),
+                    Some("baseline") => Some(Script::Normal),
+                    _ => None,
+                };
+            }
             "w" => {
                 format.stretch = value.and_then(|v| v.trim_end_matches('%').parse().ok());
             }
@@ -1086,6 +1094,21 @@ pub fn run_properties(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_superscripts() {
+        let read = |value: &str| {
+            let xml = format!(r#"<w:rPr><w:vertAlign w:val="{value}"/></w:rPr>"#);
+            let root = xml::parse(&xml).unwrap();
+            let format = char_format(&xml, "w:", &root, &Theme::default());
+            format.unwrap().script
+        };
+        assert_eq!(read("superscript"), Some(Script::Super));
+        assert_eq!(read("subscript"), Some(Script::Sub));
+        // Turns off what the style says.
+        assert_eq!(read("baseline"), Some(Script::Normal));
+        assert_eq!(read("x"), None);
+    }
 
     #[test]
     fn reads_character_width_and_spacing() {

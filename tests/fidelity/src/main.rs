@@ -64,13 +64,18 @@ fn drawn_words(page: &Page, texts: &HashMap<NodeId, String>) -> Vec<Word> {
         let text = &texts[node][line.range.clone()];
         // An object has no text in a PDF.
         let is_gap = |c: char| c.is_whitespace() || c == '\u{FFFC}';
+        let rise = |at: usize| {
+            let mut runs = line.runs.iter();
+            let run = runs.find(|run| run.glyphs.iter().any(|g| g.at == at));
+            run.map_or(0, |run| run.rise)
+        };
         let mut start = 0;
         for word in text.split(is_gap) {
             if !word.is_empty() {
                 words.push(Word {
                     text: word.to_owned(),
                     x: (x + line.x(line.range.start + start)) as f32 / POINT,
-                    y: (y + line.baseline) as f32 / POINT,
+                    y: (y + line.baseline - rise(line.range.start + start)) as f32 / POINT,
                 });
             }
             let end = start + word.len();

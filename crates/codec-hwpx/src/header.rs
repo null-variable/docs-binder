@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, ops::Range, sync::Arc};
 use codec_opc::xml::{self, Element};
 use model::{
     Align, Border, CellBorders, CharFormat, Gap, LEVELS, LineSpacing, List, ListLevel, NumberStyle,
-    ParagraphFormat, symbols,
+    ParagraphFormat, Script, symbols,
 };
 use quick_xml::escape::escape;
 
@@ -253,7 +253,6 @@ fn border_fill(xml: &str, e: &Element) -> Result<(CellBorders, Option<u32>), Hwp
     Ok((borders, fill.and_then(|c| color(&c))))
 }
 
-// shortcut: superscripts are not read, add them to `CharFormat` when it is laid out
 // shortcut: the width of Korean text goes for all scripts, tell them apart when a document does
 // shortcut: letter spacing is not read, lines saved by Hangul do not show its rule without the original fonts, add it when they can be compared
 fn char_format(
@@ -275,6 +274,13 @@ fn char_format(
     let color = e.attr(xml, "textColor")?.and_then(|c| color(&c));
     let height = e.attr(xml, "height")?.and_then(|h| h.parse::<u32>().ok());
     let strike = value("strikeout", "shape")?;
+    let script = if child(e, "supscript").is_some() {
+        Script::Super
+    } else if child(e, "subscript").is_some() {
+        Script::Sub
+    } else {
+        Script::Normal
+    };
     Ok(CharFormat {
         bold: Some(child(e, "bold").is_some()),
         italic: Some(child(e, "italic").is_some()),
@@ -288,6 +294,7 @@ fn char_format(
         east_asian_font: font("hangul", "HANGUL")?,
         stretch,
         letter_spacing: None,
+        script: Some(script),
     })
 }
 
@@ -747,6 +754,18 @@ pub fn opening(xml: &str, e: &Element) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_superscripts() {
+        let read = |children: &str| {
+            let xml = format!(r#"<h:charPr id="0" height="1000">{children}</h:charPr>"#);
+            let e = xml::parse(&xml).unwrap();
+            char_format(&xml, &e, &BTreeMap::new()).unwrap().script
+        };
+        assert_eq!(read("<h:supscript/>"), Some(Script::Super));
+        assert_eq!(read("<h:subscript/>"), Some(Script::Sub));
+        assert_eq!(read(""), Some(Script::Normal));
+    }
 
     #[test]
     fn reads_cell_borders_and_fills() {
