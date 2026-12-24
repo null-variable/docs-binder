@@ -803,7 +803,7 @@ fn page(xml: &str, e: &Element) -> Result<Section, HwpxError> {
         right: twips(margin, "right")?,
         bottom: twips(margin, "bottom")? + twips(margin, "footer")?,
         left: twips(margin, "left")? + twips(margin, "gutter")?,
-        continuous: false,
+        ..Section::default()
     })
 }
 

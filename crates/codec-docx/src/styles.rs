@@ -15,12 +15,12 @@ use codec_opc::xml::{self, Element};
 
 use crate::{
     DocxError,
-    numbering::{ListPlace, Numbering},
+    numbering::{ListPlace, Numbering, number_style},
     split,
 };
 
 /// Formats of the style sheet with inheritance resolved.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct StyleSheet {
     pub styles: Styles,
     pub characters: BTreeMap<String, CharFormat>,
@@ -34,6 +34,10 @@ pub struct StyleSheet {
     /// For tables without a known style.
     default_table: TableStyle,
     pub theme: Theme,
+    /// Places in `Styles::running` by the id of the relationship.
+    pub running: BTreeMap<String, usize>,
+    /// Even pages have their own headers and footers.
+    pub has_even: bool,
 }
 
 /// Formatting of a table or a cell. `None` leaves the value of the level below.
@@ -589,6 +593,8 @@ impl StyleSheet {
                 .unwrap_or_default(),
             tables,
             theme,
+            running: BTreeMap::new(),
+            has_even: false,
         })
     }
 
@@ -730,6 +736,9 @@ pub fn section(xml: &str, w: &str, properties: &Element) -> Result<model::Sectio
         let value = value(element, name)?.and_then(|v| v.parse::<i32>().ok());
         Ok(value.map_or(default, |v| v.unsigned_abs().min(31680)))
     };
+    let overlaps = |name: &str| -> Result<bool, DocxError> {
+        Ok(value("pgMar", name)?.is_some_and(|v| v.starts_with('-')))
+    };
     let default = model::Section::default();
     Ok(model::Section {
         width: twips("pgSz", "w", default.width)?,
@@ -739,6 +748,16 @@ pub fn section(xml: &str, w: &str, properties: &Element) -> Result<model::Sectio
         bottom: twips("pgMar", "bottom", default.bottom)?,
         left: twips("pgMar", "left", default.left)?,
         continuous: value("type", "val")?.as_deref() == Some("continuous"),
+        header: twips("pgMar", "header", default.header)?,
+        footer: twips("pgMar", "footer", default.footer)?,
+        overlaps: [overlaps("top")?, overlaps("bottom")?],
+        has_first: match properties.child(&format!("{w}titlePg")) {
+            Some(e) => is_on(e.attr(xml, &format!("{w}val"))?.as_deref().unwrap_or("1")),
+            None => false,
+        },
+        first_number: value("pgNumType", "start")?.and_then(|v| v.parse().ok()),
+        numbers: number_style(value("pgNumType", "fmt")?.as_deref()),
+        ..default
     })
 }
 

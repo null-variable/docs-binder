@@ -6,8 +6,8 @@ use std::{
 };
 
 use model::{
-    Block, Border, CellAlign, Document, Image, Inline, Label, NodeId, Origin, Paragraph, Profile,
-    Section, Spot, Styles, Table, Wrap,
+    Block, Border, CellAlign, Document, Field, Image, Inline, Label, NodeId, Origin, Paragraph,
+    Profile, Section, Spot, Styles, Table, Wrap,
 };
 
 use crate::{Area, Line, TWIP, fonts::Fonts, length, paragraph};
@@ -366,7 +366,8 @@ pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<P
         }
     }
     let mut ahead = Vec::new();
-    let mut flow = flow(document, fonts, cache, &ahead);
+    let mut running = RunningText::default();
+    let mut flow = flow(document, fonts, cache, &ahead, &mut running);
     // Text that makes room for a picture further down can move that picture, too.
     for _ in 0..4 {
         let found = flow.reaching_up(&owners, &ahead);
@@ -374,19 +375,166 @@ pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<P
             break;
         }
         ahead = found;
-        flow = self::flow(document, fonts, cache, &ahead);
+        flow = self::flow(document, fonts, cache, &ahead, &mut running);
     }
     cache.finish();
-    for page in &mut flow.pages {
+    let count = flow.pages.len();
+    for (page, shown) in flow.pages.iter_mut().zip(&flow.shown) {
         page.items.sort_by_key(Item::layer);
+        // Headers and footers are behind the text.
+        let mut items = running.items(shown, count, &document.styles, fonts);
+        items.append(&mut page.items);
+        page.items = items;
     }
     flow.pages
 }
 
+/// Which header and footer a page shows: those of the first page (0), of even (1) or of odd pages (2).
+type Kind = usize;
+
+#[derive(Clone, Copy)]
+struct Shown {
+    section: Section,
+    kind: Kind,
+    number: u32,
+}
+
+/// The header and the footer, as places in `Styles::running`.
+fn running(section: &Section, kind: Kind) -> [Option<usize>; 2] {
+    [section.headers, section.footers].map(|r| [r.first, r.even, r.odd][kind])
+}
+
+fn text_width(s: &Section) -> i32 {
+    (s.width as i32 - s.left as i32 - s.right as i32).max(0) * TWIP
+}
+
+/// Place in `Styles::running`, width, and the page number and count if they are shown.
+type RunningKey = (usize, i32, Option<String>, Option<usize>);
+
+/// Headers and footers laid out so far with their heights.
+#[derive(Default)]
+struct RunningText(HashMap<RunningKey, (Vec<Item>, i32)>);
+
+impl RunningText {
+    // shortcut: the text of a page does not keep off pictures of its header, add their areas when a document shows it
+    fn lay_out(
+        &mut self,
+        place: usize,
+        width: i32,
+        number: String,
+        count: usize,
+        styles: &Styles,
+        fonts: &mut Fonts,
+    ) -> (Vec<Item>, i32) {
+        let Some(document) = styles.running.get(place) else {
+            return Default::default();
+        };
+        let has = |field| document.styles.fields.values().any(|f| *f == field);
+        let key = (
+            place,
+            width,
+            has(Field::Page).then(|| number.clone()),
+            has(Field::PageCount).then_some(count),
+        );
+        let laid_out = self.0.entry(key).or_insert_with(|| {
+            let document = document.with_fields(&number, &count.to_string());
+            let mut cache = Cache::default();
+            cache.start(&document);
+            let mut beside = Beside::default();
+            let (blocks, styles) = (&document.blocks, &document.styles);
+            let pieces = pieces(blocks, styles, width, false, &mut beside, fonts, &mut cache);
+            let height = total(&pieces);
+            let mut items = Vec::new();
+            let mut y = 0i32;
+            for piece in pieces {
+                y = y.saturating_add(piece.before);
+                items.extend(piece.items.into_iter().map(|item| item.moved(0, y)));
+                y = y.saturating_add(piece.height).saturating_add(piece.after);
+            }
+            (items, height)
+        });
+        laid_out.clone()
+    }
+
+    /// The section as it is on each kind of page, where high headers and footers take room from the text.
+    fn setups(&mut self, section: Section, styles: &Styles, fonts: &mut Fonts) -> [Section; 3] {
+        [0, 1, 2].map(|kind| {
+            let mut out = section;
+            let sides = [
+                (&mut out.top, section.header),
+                (&mut out.bottom, section.footer),
+            ];
+            let places = running(&section, kind).into_iter().zip(section.overlaps);
+            for ((margin, edge), (place, overlaps)) in sides.into_iter().zip(places) {
+                if let (Some(place), false) = (place, overlaps) {
+                    let width = text_width(&section);
+                    let (_, height) = self.lay_out(place, width, "1".into(), 1, styles, fonts);
+                    let height = height.max(0) as u32;
+                    *margin = (*margin).max(edge.saturating_add(height.div_ceil(TWIP as u32)));
+                }
+            }
+            // Something of the text has to stay on the page.
+            out.top = out.top.min(section.height.max(section.top));
+            out.bottom = out.bottom.min(section.height.max(section.bottom));
+            out
+        })
+    }
+
+    /// What a page shows around its text.
+    fn items(
+        &mut self,
+        shown: &Shown,
+        count: usize,
+        styles: &Styles,
+        fonts: &mut Fonts,
+    ) -> Vec<Item> {
+        let s = &shown.section;
+        let (width, height) = (s.width as i32 * TWIP, s.height as i32 * TWIP);
+        let mut items = Vec::new();
+        let mut lines = Vec::new();
+        for (i, place) in running(s, shown.kind).into_iter().enumerate() {
+            let Some(place) = place else {
+                continue;
+            };
+            let number = s.numbers.show(shown.number);
+            let (found, room) = self.lay_out(place, text_width(s), number, count, styles, fonts);
+            let y = match i {
+                0 => s.header as i32 * TWIP,
+                _ => (height - s.footer as i32 * TWIP).saturating_sub(room),
+            };
+            for item in found {
+                match item.moved(s.left as i32 * TWIP, y).settled(s) {
+                    // As a box it cannot be edited, unlike the lines of the text.
+                    Item::Line { x, y, line, .. } => lines.push((x, y, (*line).clone())),
+                    item => items.push(item),
+                }
+            }
+        }
+        if !lines.is_empty() {
+            items.push(Item::Box {
+                x: 0,
+                y: 0,
+                width,
+                height,
+                lines,
+            });
+        }
+        items.sort_by_key(Item::layer);
+        items
+    }
+}
+
 /// Fills the pages once. Text keeps off the pictures `ahead` before their paragraphs are reached.
-fn flow(document: &Document, fonts: &mut Fonts, cache: &mut Cache, ahead: &[Taken]) -> Flow {
+fn flow(
+    document: &Document,
+    fonts: &mut Fonts,
+    cache: &mut Cache,
+    ahead: &[Taken],
+    running: &mut RunningText,
+) -> Flow {
     let styles = &document.styles;
-    let mut flow = Flow::new(styles.last_section, ahead.to_vec());
+    let setups = running.setups(styles.last_section, styles, fonts);
+    let mut flow = Flow::new(setups, ahead.to_vec());
     let mut is_first = true;
     let mut last = None;
     let ends_section = |b: &Arc<Block>| matches!(&**b, Block::Paragraph(p) if p.ends_section);
@@ -396,11 +544,12 @@ fn flow(document: &Document, fonts: &mut Fonts, cache: &mut Cache, ahead: &[Take
             _ => None,
         };
         let section = *section.unwrap_or(&styles.last_section);
+        let setups = running.setups(section, styles, fonts);
         if is_first {
-            flow = Flow::new(section, ahead.to_vec());
+            flow = Flow::new(setups, ahead.to_vec());
             is_first = false;
         } else {
-            flow.enter(section);
+            flow.enter(setups);
         }
         let width = flow.text_width();
         // Where the paragraphs start that wait for the one they are kept with.
@@ -914,6 +1063,13 @@ struct Flow {
     /// Pictures that are not drawn yet, where they were when the pages were filled before.
     ahead: Vec<Taken>,
     drawn: Vec<Taken>,
+    /// The section on each kind of page.
+    setups: [Section; 3],
+    /// The first page of the section and its number.
+    first: (usize, u32),
+    /// What each page shows around its text.
+    shown: Vec<Shown>,
+    /// The section as it is on this page.
     section: Section,
     y: i32,
     /// Room that pictures on this page take, from the left edge of the text and the top of the page.
@@ -929,12 +1085,15 @@ struct Flow {
 }
 
 impl Flow {
-    fn new(section: Section, ahead: Vec<Taken>) -> Self {
+    fn new(setups: [Section; 3], ahead: Vec<Taken>) -> Self {
         let mut flow = Self {
             pages: Vec::new(),
             ahead,
             drawn: Vec::new(),
-            section,
+            setups,
+            first: (0, setups[0].first_number.unwrap_or(1)),
+            shown: Vec::new(),
+            section: setups[0],
             y: 0,
             areas: Vec::new(),
             start: 0,
@@ -946,7 +1105,26 @@ impl Flow {
         flow
     }
 
+    /// How the section looks on a page, which may be one that is not there yet.
+    fn on_page(&self, page: usize) -> Shown {
+        let (first, number) = self.first;
+        let number = number.saturating_add(page.saturating_sub(first) as u32);
+        let kind = match page == first && self.setups[0].has_first {
+            true => 0,
+            false if number.is_multiple_of(2) => 1,
+            false => 2,
+        };
+        Shown {
+            section: self.setups[kind],
+            kind,
+            number,
+        }
+    }
+
     fn new_page(&mut self, is_overflow: bool) {
+        let shown = self.on_page(self.pages.len());
+        self.section = shown.section;
+        self.shown.push(shown);
         self.pages.push(Page {
             width: self.section.width as i32 * TWIP,
             height: self.section.height as i32 * TWIP,
@@ -960,18 +1138,23 @@ impl Flow {
         self.is_overflow = is_overflow;
     }
 
-    fn enter(&mut self, section: Section) {
+    fn enter(&mut self, setups: [Section; 3]) {
+        let section = &setups[0];
         let size = |s: &Section| (s.width, s.height);
-        let goes_on = section.continuous && size(&section) == size(&self.section);
-        self.section = section;
-        if !goes_on {
+        let goes_on = section.continuous && size(section) == size(&self.section);
+        let first = self.pages.len() - usize::from(goes_on);
+        let number = section.first_number;
+        self.first = (first, number.unwrap_or(self.on_page(first).number));
+        self.setups = setups;
+        if goes_on {
+            self.section = self.on_page(first).section;
+        } else {
             self.new_page(false);
         }
     }
 
     fn text_width(&self) -> i32 {
-        let s = &self.section;
-        (s.width as i32 - s.left as i32 - s.right as i32).max(0) * TWIP
+        text_width(&self.section)
     }
 
     fn bottom(&self) -> i32 {
@@ -1067,9 +1250,12 @@ impl Flow {
     fn beside(&self, starts: Vec<i32>) -> Beside {
         let mut areas = self.areas.clone();
         let mut y = self.y;
+        // shortcut: pictures placed on the page count from the top of this one, tell the pages apart when a document with a higher first header shows it
+        let mut section = self.section;
         if self.is_ended {
             areas.clear();
-            y = self.section.top as i32 * TWIP;
+            section = self.on_page(self.pages.len()).section;
+            y = section.top as i32 * TWIP;
         }
         if let Some(end) = starts.first() {
             areas.iter_mut().for_each(|a| a.bottom = a.bottom.min(*end));
@@ -1077,9 +1263,9 @@ impl Flow {
         }
         // Pages count on from the one the text begins on.
         let current = self.pages.len() - usize::from(!self.is_ended);
-        let top = self.section.top as i32 * TWIP;
         let ahead = self.ahead.iter().filter_map(|(page, id, a)| {
             let after = page.checked_sub(current)?;
+            let top = self.on_page(*page).section.top as i32 * TWIP;
             let start = match after {
                 0 => None,
                 _ => Some(*starts.get(after - 1)?),
@@ -1100,7 +1286,7 @@ impl Flow {
             ahead: ahead.collect(),
             areas,
             y,
-            section: Some(self.section),
+            section: Some(section),
             starts,
         }
     }
@@ -1129,7 +1315,22 @@ impl Flow {
     /// `next` is the height that has to follow the last piece if that is kept with it.
     fn page_starts(&self, pieces: &[Piece], next: i32) -> Vec<(usize, bool)> {
         let mut starts = Vec::new();
-        let top = self.section.top as i32 * TWIP;
+        let ends_of = |page: usize| {
+            let s = self.on_page(page).section;
+            let bottom = s.height as i32 - s.bottom as i32;
+            (s.top as i32 * TWIP, bottom * TWIP)
+        };
+        // The next page and where its text may be.
+        let mut number = self.pages.len();
+        let mut next_ends = ends_of(number);
+        let mut bottom = self.bottom();
+        let mut turn = |bottom: &mut i32, ends: &mut (i32, i32)| {
+            let top = ends.0;
+            *bottom = ends.1;
+            number += 1;
+            *ends = ends_of(number);
+            top
+        };
         let (mut y, mut start) = (self.y, self.start);
         let (mut is_ended, mut is_overflow) = (self.is_ended, self.is_overflow);
         // Where the groups end that were last looked at.
@@ -1137,6 +1338,7 @@ impl Flow {
         for i in 0..pieces.len() {
             if is_ended {
                 starts.push((i, false));
+                let top = turn(&mut bottom, &mut next_ends);
                 (y, start, is_overflow) = (top, top, false);
             }
             let height = |pieces: &[Piece]| {
@@ -1145,8 +1347,8 @@ impl Flow {
                 });
                 all.saturating_sub(pieces.last().map_or(0, |p| p.spare))
             };
-            let room = self.bottom() - y;
-            let page = self.bottom() - top;
+            let room = bottom - y;
+            let page = next_ends.1 - next_ends.0;
             let mut needed = height(&pieces[i..=i]);
             // A picture next to the text moves on with its paragraph if it would leave the page.
             let own = |item: &&Item| matches!(item, Item::Picture { image, .. } if image.float.is_some_and(|f| f.y.0 == Origin::Paragraph));
@@ -1172,6 +1374,7 @@ impl Flow {
             }
             if needed > room && y != start {
                 starts.push((i, true));
+                let top = turn(&mut bottom, &mut next_ends);
                 (y, start, is_overflow) = (top, top, true);
             }
             let piece = &pieces[i];
@@ -1315,7 +1518,7 @@ mod tests {
             bottom: 100,
             left: 200,
             right: 200,
-            continuous: false,
+            ..Section::default()
         }
     }
 
@@ -1343,6 +1546,69 @@ mod tests {
     fn nodes(pages: &[Vec<(u64, i32)>]) -> Vec<Vec<u64>> {
         let page = |p: &Vec<(u64, i32)>| p.iter().map(|(node, _)| *node).collect();
         pages.iter().map(page).collect()
+    }
+
+    #[test]
+    fn headers_take_room_and_show_the_page() {
+        let mark = |at, kind| Inline::Opaque {
+            source: at..at + 1,
+            kind,
+        };
+        let mut numbered = text(1, "1");
+        numbered.inlines.insert(0, mark(5, OpaqueKind::Open));
+        numbered.inlines.push(mark(7, OpaqueKind::Close));
+        let part = |p, fields| {
+            Arc::new(Document {
+                version: 0,
+                blocks: vec![Arc::new(Block::Paragraph(p))],
+                styles: Arc::new(Styles {
+                    fields,
+                    ..Styles::default()
+                }),
+            })
+        };
+        let document = Document {
+            version: 0,
+            blocks: (1..=5)
+                .map(|id| Arc::new(Block::Paragraph(text(id, "a"))))
+                .collect(),
+            styles: Arc::new(Styles {
+                running: vec![
+                    part(text(1, "a\na"), [].into()),
+                    part(numbered, [(5, Field::Page)].into()),
+                ],
+                last_section: Section {
+                    header: 50,
+                    headers: model::Running {
+                        first: Some(0),
+                        even: Some(1),
+                        odd: None,
+                    },
+                    has_first: true,
+                    first_number: Some(9),
+                    ..section()
+                },
+                ..Styles::default()
+            }),
+        };
+        let mut fonts = Fonts::new(fontdb::Database::new());
+        let pages = pages(&document, &mut fonts, &mut Cache::default());
+        let body = |page: &Page| -> Vec<_> {
+            let lines = page.items.iter().filter_map(|item| match item {
+                Item::Line { node, y, .. } => Some((node.0, *y)),
+                _ => None,
+            });
+            lines.collect()
+        };
+        // The first header has two lines, so fewer lines of the text fit below it.
+        assert_eq!(body(&pages[0]), [(1, 2850), (2, 4150)]);
+        assert_eq!(body(&pages[1]), [(3, 1550), (4, 2850), (5, 4150)]);
+        let Item::Box { lines, .. } = &pages[1].items[0] else {
+            panic!("no header");
+        };
+        // Page 10.
+        assert_eq!((lines[0].0, lines[0].1), (1000, 250));
+        assert_eq!(lines[0].2.range, 0..2);
     }
 
     #[test]

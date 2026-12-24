@@ -183,6 +183,33 @@ pub struct Section {
     pub left: u32,
     /// Goes on below the section before it instead of on a new page.
     pub continuous: bool,
+    /// From the top of the page to the header, and from the footer to the bottom.
+    pub header: u32,
+    pub footer: u32,
+    pub headers: Running,
+    pub footers: Running,
+    /// The body keeps its place even if the header or the footer needs more room.
+    pub overlaps: [bool; 2],
+    /// The first page has its own header and footer.
+    pub has_first: bool,
+    /// Number of the first page, unless it goes on counting.
+    pub first_number: Option<u32>,
+    pub numbers: NumberStyle,
+}
+
+/// The headers or the footers of a section, as places in `Styles::running`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Running {
+    pub first: Option<usize>,
+    pub even: Option<usize>,
+    pub odd: Option<usize>,
+}
+
+/// A number that depends on the page it is shown on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Page,
+    PageCount,
 }
 
 impl Default for Section {
@@ -196,6 +223,14 @@ impl Default for Section {
             bottom: 1440,
             left: 1440,
             continuous: false,
+            header: 720,
+            footer: 720,
+            headers: Running::default(),
+            footers: Running::default(),
+            overlaps: [false; 2],
+            has_first: false,
+            first_number: None,
+            numbers: NumberStyle::Decimal,
         }
     }
 }
@@ -304,6 +339,11 @@ pub struct Styles {
     /// Sections that end in a paragraph, by the start of its `Paragraph::source`.
     pub sections: BTreeMap<usize, Section>,
     pub last_section: Section,
+    /// Headers and footers. Each has its own styles, as the places in its source are its own.
+    pub running: Vec<Arc<Document>>,
+    /// Fields by the start of the object that opens them.
+    // shortcut: only headers and footers show the current number, text shows the saved one, count there when an edit moves such a field
+    pub fields: BTreeMap<usize, Field>,
     /// Objects that are page breaks, by the start of their source.
     pub page_breaks: BTreeSet<usize>,
     /// Objects that are pictures, by the start of their source.
@@ -560,6 +600,68 @@ pub enum EditError {
 }
 
 impl Document {
+    /// The document with these numbers in its fields, for display.
+    pub fn with_fields(&self, page: &str, count: &str) -> Self {
+        fn walk(blocks: &mut [Arc<Block>], show: &impl Fn(&mut Paragraph)) {
+            for block in blocks {
+                match Arc::make_mut(block) {
+                    Block::Paragraph(p) => show(p),
+                    Block::Table(t) => {
+                        let cells = t.rows.iter_mut().flat_map(|row| &mut row.cells);
+                        cells.for_each(|cell| walk(&mut cell.blocks, show));
+                    }
+                }
+            }
+        }
+        let mut out = self.clone();
+        if self.styles.fields.is_empty() {
+            return out;
+        }
+        walk(&mut out.blocks, &|p| {
+            let mut inlines = Vec::new();
+            let mut rest = std::mem::take(&mut p.inlines).into_iter();
+            while let Some(inline) = rest.next() {
+                let field = match &inline {
+                    Inline::Opaque { source, kind } => {
+                        let field = self.styles.fields.get(&source.start);
+                        field.map(|field| (*field, *kind == OpaqueKind::Open))
+                    }
+                    Inline::Text { .. } => None,
+                };
+                inlines.push(inline);
+                let Some((field, is_open)) = field else {
+                    continue;
+                };
+                // The new text looks like the saved one, which it replaces.
+                let mut format = None;
+                let mut depth = usize::from(is_open);
+                while depth > 0 {
+                    match rest.next() {
+                        Some(Inline::Text { format: f, .. }) => {
+                            format.get_or_insert(f);
+                        }
+                        Some(Inline::Opaque { kind, .. }) => match kind {
+                            OpaqueKind::Open => depth += 1,
+                            OpaqueKind::Close => depth -= 1,
+                            _ => {}
+                        },
+                        None => break,
+                    }
+                }
+                let text = match field {
+                    Field::Page => page,
+                    Field::PageCount => count,
+                };
+                inlines.push(Inline::Text {
+                    text: text.into(),
+                    format: format.unwrap_or_default(),
+                });
+            }
+            p.inlines = inlines;
+        });
+        out
+    }
+
     /// Every paragraph in reading order, including those in table cells.
     pub fn paragraphs(&self) -> Vec<&Paragraph> {
         fn walk<'a>(blocks: &'a [Arc<Block>], out: &mut Vec<&'a Paragraph>) {

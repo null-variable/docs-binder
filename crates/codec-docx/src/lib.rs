@@ -10,8 +10,8 @@ use codec_opc::{
     xml::{self, Element, XmlError},
 };
 use model::{
-    Block, Cell, CharFormat, Document, Float, Image, Inline, ListItem, NodeId, OpaqueKind, Origin,
-    Paragraph, ParagraphFormat, Row, RunFormat, Spot, Table, Wrap,
+    Block, Cell, CharFormat, Document, Field, Float, Image, Inline, ListItem, NodeId, OpaqueKind,
+    Origin, Paragraph, ParagraphFormat, Row, RunFormat, Running, Section, Spot, Table, Wrap,
 };
 use numbering::{ListPlace, Numbering};
 use quick_xml::escape::partial_escape;
@@ -50,8 +50,12 @@ impl Docx {
         let sheet = read_styles(&mut package, &part, theme.clone(), &numbering);
         let styles_known = sheet.is_ok();
         let mut sheet = sheet.unwrap_or_else(|_| StyleSheet::new(theme));
-        (sheet.styles.default_tab, sheet.styles.adds_spaces) =
-            read_settings(&mut package, &part).unwrap_or_default();
+        (
+            sheet.styles.default_tab,
+            sheet.styles.adds_spaces,
+            sheet.has_even,
+        ) = read_settings(&mut package, &part).unwrap_or_default();
+        read_running(&mut package, &part, &mut sheet, &numbering);
         let images = read_images(&mut package, &part).unwrap_or_default();
         let original = read(&xml, sheet, numbering, images)?;
         Ok(Self {
@@ -140,10 +144,36 @@ fn read_numbering(
     }
 }
 
-/// Distance between tab stops, and whether spaces between paragraphs add up.
-fn read_settings(package: &mut Package, part: &str) -> Result<(Option<u32>, bool), DocxError> {
+/// Reads the headers and footers. They only affect display, so broken ones are left out.
+fn read_running(package: &mut Package, part: &str, sheet: &mut StyleSheet, numbering: &Numbering) {
+    let plain = sheet.clone();
+    for relation in package.relations(part).unwrap_or_default() {
+        if !relation.is("/header") && !relation.is("/footer") {
+            continue;
+        }
+        let Ok(xml) = package.part(&relation.target) else {
+            continue;
+        };
+        let images = read_images(package, &relation.target).unwrap_or_default();
+        let place = sheet.styles.running.len();
+        // Keeps the ids apart from those of the text and of each other.
+        let first_id = (place as u64 + 1) << 32;
+        let read = read_part(&xml, plain.clone(), numbering.clone(), images, first_id);
+        if let Ok(document) = read {
+            sheet.styles.running.push(Arc::new(document));
+            sheet.running.insert(relation.id, place);
+        }
+    }
+}
+
+/// Distance between tab stops, whether spaces between paragraphs add up, and whether even pages have
+/// their own headers.
+fn read_settings(
+    package: &mut Package,
+    part: &str,
+) -> Result<(Option<u32>, bool, bool), DocxError> {
     let Some(name) = package.related(part, "/settings")? else {
-        return Ok((None, false));
+        return Ok((None, false, false));
     };
     let xml = package.part(&name)?;
     let root = xml::parse(&xml)?;
@@ -151,13 +181,16 @@ fn read_settings(package: &mut Package, part: &str) -> Result<(Option<u32>, bool
     let value = |e: &Element| e.attr(&xml, &format!("{w}val"));
     let tab = root.child(&format!("{w}defaultTabStop"));
     let tab = tab.map(value).transpose()?.flatten();
+    let is_on = |e: Option<&Element>| -> Result<bool, DocxError> {
+        match e {
+            Some(e) => Ok(value(e)?.is_none_or(|v| styles::is_on(&v))),
+            None => Ok(false),
+        }
+    };
     let compat = root.child(&format!("{w}compat"));
     let adds = compat.and_then(|e| e.child(&format!("{w}doNotUseHTMLParagraphAutoSpacing")));
-    let adds = match adds {
-        Some(e) => value(e)?.is_none_or(|v| styles::is_on(&v)),
-        None => false,
-    };
-    Ok((tab.and_then(|v| v.parse().ok()), adds))
+    let even = root.child(&format!("{w}evenAndOddHeaders"));
+    Ok((tab.and_then(|v| v.parse().ok()), is_on(adds)?, is_on(even)?))
 }
 
 fn read_theme(package: &mut Package, part: &str) -> Result<Theme, DocxError> {
@@ -192,27 +225,42 @@ fn read(
     numbering: Numbering,
     images: Images,
 ) -> Result<Document, DocxError> {
+    read_part(xml, sheet, numbering, images, 0)
+}
+
+/// Reads the text of a document, a header or a footer. Its ids follow `first_id`.
+fn read_part(
+    xml: &str,
+    sheet: StyleSheet,
+    numbering: Numbering,
+    images: Images,
+    first_id: u64,
+) -> Result<Document, DocxError> {
     let root = xml::parse(xml)?;
     let (prefix, local) = split(root.name);
-    if local != "document" {
-        return Err(DocxError::Malformed("not a word processing document"));
-    }
+    let body = match local {
+        "document" => root
+            .child(&format!("{prefix}body"))
+            .ok_or(DocxError::Malformed("document has no body"))?,
+        "hdr" | "ftr" => &root,
+        _ => return Err(DocxError::Malformed("not a word processing document")),
+    };
     let mut reader = BlockReader {
         xml,
         w: prefix,
-        next_id: 0,
+        next_id: first_id,
         around: None,
         sheet,
         numbering,
         images,
+        running: Default::default(),
+        fields: Vec::new(),
     };
-    let body = root
-        .child(&format!("{prefix}body"))
-        .ok_or(DocxError::Malformed("document has no body"))?;
-    if let Some(section) = body.child(&format!("{prefix}sectPr")) {
-        reader.sheet.styles.last_section = styles::section(xml, prefix, section)?;
-    }
     let blocks = reader.blocks(body)?;
+    // Comes after the other sections, whose headers it may go on with.
+    if let Some(section) = body.child(&format!("{prefix}sectPr")) {
+        reader.sheet.styles.last_section = reader.section(section)?;
+    }
     reader.sheet.styles.lists = reader.numbering.lists;
     Ok(Document {
         version: 0,
@@ -231,6 +279,21 @@ struct BlockReader<'a> {
     images: Images,
     /// The format of the cell around.
     around: Option<TableFormat>,
+    /// The headers and footers of the section before.
+    running: [Running; 2],
+    /// Start and instruction of the fields that are open.
+    fields: Vec<(usize, String)>,
+}
+
+/// The field with this instruction, if it is one that changes with the page.
+// shortcut: a number format in the field itself, such as `\* roman`, is not read, add it when a document uses it
+fn field(instruction: &str) -> Option<Field> {
+    let name = instruction.split_whitespace().next()?;
+    match name.to_ascii_uppercase().as_str() {
+        "PAGE" => Some(Field::Page),
+        "NUMPAGES" => Some(Field::PageCount),
+        _ => None,
+    }
 }
 
 impl<'a> BlockReader<'a> {
@@ -241,6 +304,32 @@ impl<'a> BlockReader<'a> {
 
     fn local<'e>(&self, element: &Element<'e>) -> &'e str {
         element.name.strip_prefix(self.w).unwrap_or("")
+    }
+
+    /// Page setup. Headers and footers that it does not name are those of the section before.
+    fn section(&mut self, properties: &Element) -> Result<Section, DocxError> {
+        let mut section = styles::section(self.xml, self.w, properties)?;
+        for e in &properties.children {
+            let running = match self.local(e) {
+                "headerReference" => &mut self.running[0],
+                "footerReference" => &mut self.running[1],
+                _ => continue,
+            };
+            let id = e.attr(self.xml, "r:id")?;
+            let place = id.and_then(|id| self.sheet.running.get(&*id).copied());
+            let kind = e.attr(self.xml, &format!("{}type", self.w))?;
+            match kind.as_deref() {
+                Some("first") => running.first = place,
+                Some("even") => running.even = place,
+                _ => running.odd = place,
+            }
+        }
+        let has_even = self.sheet.has_even;
+        [section.headers, section.footers] = self.running.map(|running| Running {
+            even: if has_even { running.even } else { running.odd },
+            ..running
+        });
+        Ok(section)
     }
 
     /// Children with one of the `names` and the content start of their direct parent, looking
@@ -442,7 +531,7 @@ impl<'a> BlockReader<'a> {
         }
         let section = properties.and_then(|p| p.child(&format!("{}sectPr", self.w)));
         if let Some(section) = section {
-            let section = styles::section(self.xml, self.w, section)?;
+            let section = self.section(section)?;
             let sections = &mut self.sheet.styles.sections;
             sections.insert(element.span.start, section);
         }
@@ -462,6 +551,13 @@ impl<'a> BlockReader<'a> {
     fn inlines(&mut self, parent: &Element, out: &mut Vec<Inline>) -> Result<(), DocxError> {
         let opaque = |source: Range<usize>, kind| Inline::Opaque { source, kind };
         for child in &parent.children {
+            if self.local(child) == "fldSimple" {
+                let code = child.attr(self.xml, &format!("{}instr", self.w))?;
+                if let Some(field) = code.and_then(|code| field(&code)) {
+                    let fields = &mut self.sheet.styles.fields;
+                    fields.insert(child.span.start, field);
+                }
+            }
             let content = match self.local(child) {
                 "pPr" => continue,
                 "r" => {
@@ -685,12 +781,27 @@ impl<'a> BlockReader<'a> {
                         let images = &mut self.sheet.styles.images;
                         images.insert(child.span.start, Arc::new(image));
                     }
+                    if local == "instrText"
+                        && let Some((_, code)) = self.fields.last_mut()
+                    {
+                        code.push_str(&child.text(self.xml)?);
+                    }
                     let kind = match local {
                         "fldChar" => {
                             let kind = child.attr(self.xml, &format!("{}fldCharType", self.w))?;
                             match kind.as_deref() {
-                                Some("begin") => OpaqueKind::Open,
-                                Some("end") => OpaqueKind::Close,
+                                Some("begin") => {
+                                    self.fields.push((child.span.start, String::new()));
+                                    OpaqueKind::Open
+                                }
+                                Some("end") => {
+                                    if let Some((start, code)) = self.fields.pop()
+                                        && let Some(field) = field(&code)
+                                    {
+                                        self.sheet.styles.fields.insert(start, field);
+                                    }
+                                    OpaqueKind::Close
+                                }
                                 _ => OpaqueKind::Hidden,
                             }
                         }
@@ -1470,6 +1581,7 @@ mod tests {
             width: 16838,
             height: 11906,
             top: 720,
+            overlaps: [true, false],
             ..model::Section::default()
         };
         let start = d.paragraphs()[0].source.start;
@@ -1491,6 +1603,56 @@ mod tests {
         assert!(rows.eq([(true, false), (false, false)]));
         let cells = table.cells().map(|c| (c.span, c.continues));
         assert!(cells.eq([(2, false), (1, true)]));
+    }
+
+    #[test]
+    fn sections_go_on_with_the_headers_before() {
+        const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let relation = |id: &str, kind: &str| {
+            format!(r#"<Relationship Id="{id}" Type="{OFFICE}/{kind}" Target="{id}.xml"/>"#)
+        };
+        let relations = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{}{}{}{}</Relationships>"#,
+            relation("a", "header"),
+            relation("broken", "header"),
+            relation("b", "footer"),
+            relation("s", "settings"),
+        );
+        let document = r#"<w:document xmlns:w="w" xmlns:r="r"><w:body>
+            <w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="a"/><w:headerReference w:type="first" r:id="broken"/><w:titlePg/></w:sectPr></w:pPr></w:p><w:p/>
+            <w:sectPr><w:footerReference w:type="even" r:id="b"/><w:pgMar w:header="300"/><w:pgNumType w:start="5" w:fmt="lowerRoman"/></w:sectPr></w:body></w:document>"#;
+        let header = r#"<w:hdr xmlns:w="w"><w:p><w:fldSimple w:instr=" PAGE \* MERGEFORMAT "/></w:p></w:hdr>"#;
+        let footer = r#"<w:ftr xmlns:w="w"><w:p><w:r><w:fldChar w:fldCharType="begin"/><w:instrText> NUM</w:instrText><w:instrText>PAGES </w:instrText><w:fldChar w:fldCharType="separate"/><w:t>7</w:t><w:fldChar w:fldCharType="end"/></w:r></w:p></w:ftr>"#;
+        let file = Docx::open(zipped(&[
+            ("_rels/.rels", RELS),
+            ("word/document.xml", document),
+            ("word/_rels/document.xml.rels", &relations),
+            ("word/a.xml", header),
+            ("word/broken.xml", "<w:hdr"),
+            ("word/b.xml", footer),
+            (
+                "word/s.xml",
+                r#"<w:settings xmlns:w="w"><w:evenAndOddHeaders/></w:settings>"#,
+            ),
+        ]))
+        .unwrap();
+        let styles = &file.document().styles;
+        let odd = |odd| Running {
+            odd,
+            ..Running::default()
+        };
+        let first = styles.sections.values().next().unwrap();
+        assert_eq!((first.headers, first.footers), (odd(Some(0)), odd(None)));
+        assert!(first.has_first);
+        let last = styles.last_section;
+        assert_eq!(last.headers, odd(Some(0)));
+        assert_eq!((last.footers.even, last.footers.odd), (Some(1), None));
+        assert_eq!((last.header, last.first_number), (300, Some(5)));
+        assert_eq!(last.numbers, model::NumberStyle::LowerRoman);
+        let fields = styles.running.iter().map(|d| d.styles.fields.values());
+        let fields: Vec<_> = fields.flatten().copied().collect();
+        assert_eq!(fields, [Field::Page, Field::PageCount]);
+        assert_eq!(texts(&styles.running[1]), ["7"]);
     }
 
     #[test]

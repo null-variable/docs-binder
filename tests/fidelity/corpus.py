@@ -181,7 +181,18 @@ def picture(width, height, crop=""):
     )
 
 
+def field(code):
+    return f'<w:fldSimple w:instr=" {code} "><w:r><w:t>1</w:t></w:r></w:fldSimple>'
+
+
+# Higher than the top margin, so that the text has to move down.
+PAGE_HEADER = p("Quarterly report") + p("Finance department", jc("center")) + p("Draft", jc("right"))
+PAGE_FOOTER = p(r("Page ") + field("PAGE") + r(" of ") + field("NUMPAGES"), jc("center"))
+RUNNING = "".join(f'<w:{kind}Reference xmlns:r="{OFFICE}" w:type="default" r:id="{kind}"/>' for kind in ("header", "footer"))
+
 FILES = {
+    "headers": (paragraphs(LATIN, 40), RUNNING + A4),
+    "headers-first-page": (paragraphs(KOREAN, 40), RUNNING + A4 + '<w:pgNumType w:fmt="lowerRoman" w:start="5"/><w:titlePg/>'),
     "latin": paragraphs(LATIN, 6),
     "latin-long": paragraphs(LATIN, 60),
     "korean": paragraphs(KOREAN, 6),
@@ -269,6 +280,8 @@ TYPES = f"""<Types xmlns="http://schemas.openxmlformats.org/package/2006/content
 <Default Extension="png" ContentType="image/png"/>
 <Override PartName="/word/document.xml" ContentType="{WORD}.document.main+xml"/>
 <Override PartName="/word/styles.xml" ContentType="{WORD}.styles+xml"/>
+<Override PartName="/word/header.xml" ContentType="{WORD}.header+xml"/>
+<Override PartName="/word/footer.xml" ContentType="{WORD}.footer+xml"/>
 <Override PartName="/word/settings.xml" ContentType="{WORD}.settings+xml"/>
 <Override PartName="/word/numbering.xml" ContentType="{WORD}.numbering+xml"/></Types>"""
 
@@ -288,11 +301,13 @@ for name, content in FILES.items():
     with zipfile.ZipFile(folder / f"{name}.docx", "w", zipfile.ZIP_DEFLATED) as file:
         file.writestr("[Content_Types].xml", TYPES)
         file.writestr("_rels/.rels", relations(officeDocument="word/document.xml"))
-        file.writestr("word/_rels/document.xml.rels", relations(styles="styles.xml", settings="settings.xml", numbering="numbering.xml", image="image.png"))
+        file.writestr("word/_rels/document.xml.rels", relations(styles="styles.xml", settings="settings.xml", numbering="numbering.xml", image="image.png", header="header.xml", footer="footer.xml"))
         file.writestr("word/styles.xml", styles)
         # Without it LibreOffice has default tabs of 709 twips instead of the 720 of the DOCX standard.
         file.writestr("word/settings.xml", f'<w:settings xmlns:w="{W}"><w:defaultTabStop w:val="720"/></w:settings>')
         file.writestr("word/numbering.xml", NUMBERING)
+        file.writestr("word/header.xml", f'<w:hdr xmlns:w="{W}">{PAGE_HEADER}</w:hdr>')
+        file.writestr("word/footer.xml", f'<w:ftr xmlns:w="{W}">{PAGE_FOOTER}</w:ftr>')
         file.writestr("word/image.png", png(80, 40))
         file.writestr("word/document.xml", f'<w:document xmlns:w="{W}"><w:body>{body}{section(page)}</w:body></w:document>')
 print(len(FILES), "files")

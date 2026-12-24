@@ -12,7 +12,7 @@ use crate::{
     styles::{Theme, char_format, is_on, paragraph_format},
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Numbering {
     /// By `numId`.
     pub lists: BTreeMap<u32, List>,
@@ -135,6 +135,22 @@ impl Numbering {
     }
 }
 
+// shortcut: other styles such as `ordinal` or `koreanCounting` show digits, add them when a document uses them
+pub fn number_style(name: Option<&str>) -> NumberStyle {
+    match name {
+        Some("decimalZero") => NumberStyle::DecimalZero,
+        Some("upperRoman") => NumberStyle::UpperRoman,
+        Some("lowerRoman") => NumberStyle::LowerRoman,
+        Some("upperLetter") => NumberStyle::UpperLetter,
+        Some("lowerLetter") => NumberStyle::LowerLetter,
+        Some("ganada") => NumberStyle::Syllable,
+        Some("chosung") => NumberStyle::Consonant,
+        Some("decimalEnclosedCircle") => NumberStyle::Circled,
+        Some("none") => NumberStyle::Hidden,
+        _ => NumberStyle::Decimal,
+    }
+}
+
 fn empty(level: usize) -> ListLevel {
     ListLevel {
         start: 0,
@@ -163,20 +179,8 @@ fn read_level(
     if let Some(below) = number(xml, w, e, "lvlRestart")? {
         level.restart_below = index.min(below as usize);
     }
-    // shortcut: other styles such as `ordinal` or `koreanCounting` show digits, add them when a document uses them
     let numbers = text(xml, w, e, "numFmt")?;
-    level.numbers = match numbers.as_deref() {
-        Some("decimalZero") => NumberStyle::DecimalZero,
-        Some("upperRoman") => NumberStyle::UpperRoman,
-        Some("lowerRoman") => NumberStyle::LowerRoman,
-        Some("upperLetter") => NumberStyle::UpperLetter,
-        Some("lowerLetter") => NumberStyle::LowerLetter,
-        Some("ganada") => NumberStyle::Syllable,
-        Some("chosung") => NumberStyle::Consonant,
-        Some("decimalEnclosedCircle") => NumberStyle::Circled,
-        Some("none") => NumberStyle::Hidden,
-        _ => NumberStyle::Decimal,
-    };
+    level.numbers = number_style(numbers.as_deref());
     level.text = text(xml, w, e, "lvlText")?.unwrap_or_default();
     level.only_digits = match e.child(&format!("{w}isLgl")) {
         Some(e) => is_on(e.attr(xml, &format!("{w}val"))?.as_deref().unwrap_or("1")),
