@@ -157,6 +157,12 @@ impl CpuRasterizer {
                     }
                     target.clip = whole;
                 }
+                Item::Picture { x, y, image } => {
+                    let (width, height) =
+                        (layout::length(image.width), layout::length(image.height));
+                    let place = target.place(*x..x + width, *y..y + height);
+                    self.picture(&mut target, &image.data, image.crop, place);
+                }
                 Item::Line { x, y, line, .. } => {
                     // Glyphs may reach out of their line, by less than its height or their size.
                     let reach = |r: &GlyphRun| match &r.image {
@@ -471,6 +477,7 @@ mod tests {
                 width: 2880,
                 height: 2880,
                 crop: [50_000, 0, 0, 0],
+                float: None,
                 data,
             };
             let paragraph = Paragraph {

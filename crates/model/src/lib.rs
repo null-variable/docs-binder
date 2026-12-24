@@ -185,7 +185,42 @@ pub enum Profile {
     Hwp,
 }
 
-/// A picture that stands in the text like a character.
+/// Where a floating picture is measured from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Origin {
+    Page,
+    /// The area within the margins of the page.
+    Margins,
+    /// The paragraph it belongs to.
+    Paragraph,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Spot {
+    /// Twips to the right or down.
+    Offset(i32),
+    Start,
+    Center,
+    End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Wrap {
+    InFront,
+    Behind,
+    /// Text goes on below, with this room above and below the picture in twips.
+    Below(u32, u32),
+}
+
+/// Place of a picture that does not stand in the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Float {
+    pub x: (Origin, Spot),
+    pub y: (Origin, Spot),
+    pub wrap: Wrap,
+}
+
+/// A picture that stands in the text like a character, unless it floats.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Image {
     /// Start of its source, which tells the images of a document apart.
@@ -195,6 +230,7 @@ pub struct Image {
     pub height: u32,
     /// Parts cut off at the left, top, right and bottom, in 1/100,000 of the whole picture.
     pub crop: [u32; 4],
+    pub float: Option<Float>,
     /// The file as it is stored.
     pub data: Arc<[u8]>,
 }
@@ -202,7 +238,7 @@ pub struct Image {
 impl std::hash::Hash for Image {
     /// Leaves out the data, which is large and belongs to the id.
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        (self.id, self.width, self.height, self.crop).hash(state);
+        (self.id, self.width, self.height, self.crop, self.float).hash(state);
     }
 }
 

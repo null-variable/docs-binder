@@ -10,8 +10,8 @@ use codec_opc::{
     xml::{self, Element, XmlError},
 };
 use model::{
-    Block, Cell, CharFormat, Document, Image, Inline, ListItem, NodeId, OpaqueKind, Paragraph,
-    ParagraphFormat, Row, RunFormat, Table,
+    Block, Cell, CharFormat, Document, Float, Image, Inline, ListItem, NodeId, OpaqueKind, Origin,
+    Paragraph, ParagraphFormat, Row, RunFormat, Spot, Table, Wrap,
 };
 use numbering::{ListPlace, Numbering};
 use quick_xml::escape::partial_escape;
@@ -143,6 +143,11 @@ fn read_theme(package: &mut Package, part: &str) -> Result<Theme, DocxError> {
         Some(name) => Theme::read(&package.part(&name)?),
         None => Ok(Theme::default()),
     }
+}
+
+/// The first child with this name, whatever its prefix.
+fn part<'a, 'b>(e: &'b Element<'a>, name: &str) -> Option<&'b Element<'a>> {
+    e.children.iter().find(|c| split(c.name).1 == name)
 }
 
 /// Image files by the id of their relationship.
@@ -468,15 +473,57 @@ impl<'a> BlockReader<'a> {
         Ok(())
     }
 
-    /// The picture in a `drawing` that stands in the text.
-    // shortcut: floating pictures and shapes keep the room of one character, place them when text flows around objects
-    fn image(&self, drawing: &Element) -> Result<Option<Image>, DocxError> {
-        let child = |e, name: &str| -> Option<&Element> {
-            let e: &Element = e;
-            e.children.iter().find(|c| split(c.name).1 == name)
+    /// The place of a floating picture, if it is one that can be shown.
+    // shortcut: text goes on below a picture instead of next to it, and pictures that push text away from a place on the page keep the room of one character, let lines go around them when they are narrower than the page
+    fn float(&self, anchor: &Element) -> Result<Option<Float>, DocxError> {
+        let side = |name: &str| -> Result<Option<(Origin, Spot)>, DocxError> {
+            let Some(position) = part(anchor, name) else {
+                return Ok(None);
+            };
+            let origin = match position.attr(self.xml, "relativeFrom")?.as_deref() {
+                Some("page") => Origin::Page,
+                Some("margin") => Origin::Margins,
+                Some("column" | "paragraph") => Origin::Paragraph,
+                _ => return Ok(None),
+            };
+            let text = |name| part(position, name).map(|e| e.text(self.xml)).transpose();
+            let offset = text("posOffset")?.and_then(|v| v.trim().parse::<i64>().ok());
+            let spot = match (offset, text("align")?.as_deref().map(str::trim)) {
+                (Some(v), _) => Spot::Offset((v / i64::from(EMU)) as i32),
+                (_, Some("left" | "top" | "inside")) => Spot::Start,
+                (_, Some("center")) => Spot::Center,
+                (_, Some("right" | "bottom" | "outside")) => Spot::End,
+                _ => return Ok(None),
+            };
+            Ok(Some((origin, spot)))
         };
-        let Some(inline) = child(drawing, "inline") else {
+        let (Some(x), Some(y)) = (side("positionH")?, side("positionV")?) else {
             return Ok(None);
+        };
+        let behind = anchor.attr(self.xml, "behindDoc")?;
+        let room = |name| -> Result<u32, DocxError> {
+            let value = anchor.attr(self.xml, name)?;
+            Ok(value.and_then(|v| v.parse::<u32>().ok()).unwrap_or(0) / EMU)
+        };
+        let wrap = match (part(anchor, "wrapNone"), y.0) {
+            (Some(_), _) if matches!(behind.as_deref(), Some("1" | "true")) => Wrap::Behind,
+            (Some(_), _) => Wrap::InFront,
+            (None, Origin::Paragraph) => Wrap::Below(room("distT")?, room("distB")?),
+            (None, _) => return Ok(None),
+        };
+        Ok(Some(Float { x, y, wrap }))
+    }
+
+    /// The picture in a `drawing`.
+    fn image(&self, drawing: &Element) -> Result<Option<Image>, DocxError> {
+        let child = part;
+        let (inline, float) = match (child(drawing, "inline"), child(drawing, "anchor")) {
+            (Some(inline), _) => (inline, None),
+            (None, Some(anchor)) => match self.float(anchor)? {
+                Some(float) => (anchor, Some(float)),
+                None => return Ok(None),
+            },
+            (None, None) => return Ok(None),
         };
         let path = ["graphic", "graphicData", "pic", "blipFill"];
         let fill = path.iter().try_fold(inline, |e, name| child(e, name));
@@ -503,6 +550,7 @@ impl<'a> BlockReader<'a> {
                 number(crop, "r")?,
                 number(crop, "b")?,
             ],
+            float,
             data: data.clone(),
         }))
     }
@@ -1063,6 +1111,52 @@ mod tests {
         assert_eq!((images[0].width, images[0].height), (1440, 720));
         assert_eq!(images[0].crop, [25000, 0, 0, 0]);
         assert_eq!(&*images[0].data, b"data");
+    }
+
+    #[test]
+    fn reads_floating_images() {
+        let anchor = |behind: u8, from: &str, wrap: &str| {
+            format!(
+                r#"<w:r><w:drawing><wp:anchor behindDoc="{behind}" distT="6350" distB="12700"><wp:positionH relativeFrom="margin"><wp:align>right</wp:align></wp:positionH><wp:positionV relativeFrom="{from}"><wp:posOffset>-12700</wp:posOffset></wp:positionV><wp:extent cx="914400" cy="457200"/><wp:{wrap}/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="i"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>"#
+            )
+        };
+        let runs = [
+            anchor(1, "page", "wrapNone"),
+            anchor(0, "paragraph", "wrapNone"),
+            anchor(0, "paragraph", "wrapSquare"),
+            // Not shown yet.
+            anchor(0, "page", "wrapSquare"),
+            anchor(0, "line", "wrapNone"),
+        ];
+        let document = format!(
+            r#"<w:document xmlns:w="w"><w:body><w:p>{}</w:p></w:body></w:document>"#,
+            runs.concat()
+        );
+        let file = Docx::open(zipped(&[
+            ("_rels/.rels", RELS),
+            ("word/document.xml", &document),
+            (
+                "word/_rels/document.xml.rels",
+                r#"<Relationships><Relationship Id="i" Type="x/image" Target="media/a.png"/></Relationships>"#,
+            ),
+            ("word/media/a.png", "data"),
+        ]))
+        .unwrap();
+        let images = file.document().styles.images.values();
+        let found: Vec<_> = images.map(|image| image.float.unwrap()).collect();
+        let float = |origin, wrap| Float {
+            x: (Origin::Margins, Spot::End),
+            y: (origin, Spot::Offset(-20)),
+            wrap,
+        };
+        assert_eq!(
+            found,
+            [
+                float(Origin::Page, Wrap::Behind),
+                float(Origin::Paragraph, Wrap::InFront),
+                float(Origin::Paragraph, Wrap::Below(10, 20)),
+            ]
+        );
     }
 
     #[test]

@@ -11,9 +11,9 @@ use codec_opc::{
 };
 use header::{Formats, Header, local, opening, with_attribute};
 use model::{
-    Block, Cell, CellAlign, CellMargins, CharFormat, Document, Image, Inline, ListItem, NodeId,
-    OBJECT, OpaqueKind, Paragraph, ParagraphFormat, Profile, Row, RunFormat, Section, Styles,
-    Table,
+    Block, Cell, CellAlign, CellMargins, CharFormat, Document, Float, Image, Inline, ListItem,
+    NodeId, OBJECT, OpaqueKind, Origin, Paragraph, ParagraphFormat, Profile, Row, RunFormat,
+    Section, Spot, Styles, Table, Wrap,
 };
 use quick_xml::escape::partial_escape;
 
@@ -384,13 +384,57 @@ impl Reader<'_> {
         Ok(blocks)
     }
 
-    /// The picture in a `pic` that stands in the text.
-    // shortcut: floating pictures keep the room of one character and turned ones are drawn upright, place them when text flows around objects
+    /// The place of a floating picture, if it is one that can be shown.
+    // shortcut: text goes on below a picture instead of next to it, and pictures that push text away from a place on the page keep the room of one character, let lines go around them when they are narrower than the page
+    fn float(&self, pic: &Element) -> Result<Option<Float>, HwpxError> {
+        let Some(pos) = child(pic, "pos") else {
+            return Ok(None);
+        };
+        let side = |from, align, offset| -> Result<Option<(Origin, Spot)>, HwpxError> {
+            let origin = match pos.attr(self.xml, from)?.as_deref() {
+                Some("PAPER") => Origin::Page,
+                Some("PAGE") => Origin::Margins,
+                Some("COLUMN" | "PARA") => Origin::Paragraph,
+                _ => return Ok(None),
+            };
+            // Offsets to the left or up may be stored as large unsigned numbers.
+            let offset = pos.attr(self.xml, offset)?;
+            let offset = offset.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) as i32;
+            let spot = match pos.attr(self.xml, align)?.as_deref() {
+                // shortcut: offsets from the center or the end are left out, add them when a document has some
+                Some("CENTER") => Spot::Center,
+                Some("RIGHT" | "BOTTOM" | "OUTSIDE") => Spot::End,
+                _ => Spot::Offset(offset / TWIP as i32),
+            };
+            Ok(Some((origin, spot)))
+        };
+        let x = side("horzRelTo", "horzAlign", "horzOffset")?;
+        let y = side("vertRelTo", "vertAlign", "vertOffset")?;
+        let (Some(x), Some(y)) = (x, y) else {
+            return Ok(None);
+        };
+        let margin = |name| number(self.xml, child(pic, "outMargin"), name);
+        let room = |v: Option<u32>| v.unwrap_or(0) / TWIP;
+        let wrap = match (pic.attr(self.xml, "textWrap")?.as_deref(), y.0) {
+            (Some("BEHIND_TEXT"), _) => Wrap::Behind,
+            (Some("IN_FRONT_OF_TEXT"), _) => Wrap::InFront,
+            (_, Origin::Paragraph) => Wrap::Below(room(margin("top")?), room(margin("bottom")?)),
+            _ => return Ok(None),
+        };
+        Ok(Some(Float { x, y, wrap }))
+    }
+
+    /// The picture in a `pic`.
+    // shortcut: turned pictures are drawn upright, turn them when a document shows it
     fn image(&self, pic: &Element) -> Result<Option<Image>, HwpxError> {
         let number = |e: &str, name: &str| number(self.xml, child(pic, e), name);
-        if number("pos", "treatAsChar")? != Some(1) {
-            return Ok(None);
-        }
+        let float = match number("pos", "treatAsChar")? {
+            Some(1) => None,
+            _ => match self.float(pic)? {
+                Some(float) => Some(float),
+                None => return Ok(None),
+            },
+        };
         let id = child(pic, "img").map(|i| i.attr(self.xml, "binaryItemIDRef"));
         let data = id.transpose()?.flatten();
         let data = data.and_then(|id| self.images.get(&id));
@@ -417,6 +461,7 @@ impl Reader<'_> {
             width: width / TWIP,
             height: height / TWIP,
             crop,
+            float,
             data: data.clone(),
         }))
     }
@@ -980,6 +1025,38 @@ mod tests {
         assert_eq!(images[0].crop, [25_000, 0, 0, 20_000]);
         assert_eq!(&*images[0].data, b"data");
         assert_eq!(texts(file.document()), [OBJECT.to_string().repeat(3)]);
+    }
+
+    #[test]
+    fn reads_floating_images() {
+        let pic = |wrap: &str, from: &str| {
+            format!(
+                r#"<hp:pic textWrap="{wrap}"><hc:img binaryItemIDRef="a"/><hp:sz width="5000" height="2500"/><hp:pos treatAsChar="0" vertRelTo="{from}" horzRelTo="COLUMN" vertAlign="TOP" horzAlign="CENTER" vertOffset="4294967196" horzOffset="0"/><hp:outMargin left="0" right="0" top="50" bottom="100"/></hp:pic>"#
+            )
+        };
+        let pictures = [
+            pic("BEHIND_TEXT", "PAPER"),
+            pic("IN_FRONT_OF_TEXT", "PARA"),
+            pic("TOP_AND_BOTTOM", "PARA"),
+            // Not shown yet.
+            pic("SQUARE", "PAPER"),
+        ];
+        let file = Hwpx::open(file(&[&p(&pictures.concat())], "")).unwrap();
+        let images = file.document().styles.images.values();
+        let found: Vec<_> = images.map(|image| image.float.unwrap()).collect();
+        let float = |origin, wrap| Float {
+            x: (Origin::Paragraph, Spot::Center),
+            y: (origin, Spot::Offset(-20)),
+            wrap,
+        };
+        assert_eq!(
+            found,
+            [
+                float(Origin::Page, Wrap::Behind),
+                float(Origin::Paragraph, Wrap::InFront),
+                float(Origin::Paragraph, Wrap::Below(10, 20)),
+            ]
+        );
     }
 
     #[test]

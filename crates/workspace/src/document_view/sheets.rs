@@ -95,12 +95,13 @@ fn image(tile: Pixmap) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
 }
 
-/// Where the objects that are not drawn are in the text of each paragraph. Page breaks are not visible.
+/// Where the objects that are not drawn are in the text of each paragraph. Page breaks are not visible,
+/// and floating pictures are elsewhere.
 fn objects(document: &Document) -> HashMap<NodeId, Vec<usize>> {
     let styles = &document.styles;
     let is_drawn = |start| {
         let image = styles.images.get(start);
-        image.is_some_and(|image| raster::is_drawn(&image.data))
+        image.is_some_and(|image| image.float.is_some() || raster::is_drawn(&image.data))
     };
     let mut found: HashMap<NodeId, Vec<usize>> = HashMap::new();
     for p in document.paragraphs() {
@@ -132,8 +133,13 @@ impl Engine {
         let objects = objects(document);
         let sheet = |page: Page| {
             let boxes = page.items.iter().flat_map(|item| {
-                let Item::Line { node, x, y, line } = item else {
-                    return Vec::new();
+                let (node, x, y, line) = match item {
+                    Item::Line { node, x, y, line } => (node, x, y, line),
+                    Item::Picture { x, y, image } if !raster::is_drawn(&image.data) => {
+                        let [width, height] = [image.width, image.height].map(layout::length);
+                        return vec![(*x, *y, width, height)];
+                    }
+                    _ => return Vec::new(),
                 };
                 let inside = objects.get(node).into_iter().flatten();
                 let inside = inside.filter(|at| line.range.contains(at));

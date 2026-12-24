@@ -194,10 +194,24 @@ pub fn paragraph(
             } => {
                 let format = last.clone();
                 let format = format.unwrap_or_else(|| resolve(&RunFormat::default()));
+                let image = styles.images.get(&source.start);
+                if image.is_some_and(|image| image.float.is_some()) {
+                    // It is drawn elsewhere and only the caret stops here, in a line as high as without it.
+                    let face = find(fonts, &format, false);
+                    let run = shaped.run(&format, face.map(|id| (id, &mut *fonts)));
+                    if let (Profile::Word, Some(id)) = (styles.profile, face) {
+                        let run = &mut shaped.runs[run];
+                        (run.ascent, run.descent) = fonts.face(id).plain_extents(run.size);
+                        run.more = 0;
+                    }
+                    shaped.atom(at, Kind::Text, run, 0);
+                    at += inline.len();
+                    continue;
+                }
                 let run = shaped.run(&format, None);
                 // shortcut: objects other than images take the room of one character, read their size when they are drawn
                 let mut advance = shaped.runs[run].size;
-                if let Some(image) = styles.images.get(&source.start) {
+                if let Some(image) = image {
                     let run = &mut shaped.runs[run];
                     advance = length(image.width);
                     let height = length(image.height);
@@ -950,6 +964,7 @@ mod tests {
             width: 2000,
             height: 2000,
             crop: [0; 4],
+            float: None,
             data: Arc::from([]),
         };
         let height = |text: &str, profile| {

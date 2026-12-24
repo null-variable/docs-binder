@@ -2,9 +2,12 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use model::{Block, Border, CellAlign, Document, Label, NodeId, Profile, Section, Styles, Table};
+use model::{
+    Block, Border, CellAlign, Document, Image, Inline, Label, NodeId, Origin, Paragraph, Profile,
+    Section, Spot, Styles, Table, Wrap,
+};
 
-use crate::{Line, TWIP, fonts::Fonts, paragraph};
+use crate::{Line, TWIP, fonts::Fonts, length, paragraph};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Page {
@@ -39,16 +42,75 @@ pub enum Item {
         height: i32,
         lines: Vec<(i32, i32, Line)>,
     },
+    /// A picture that floats.
+    Picture { x: i32, y: i32, image: Arc<Image> },
 }
 
 impl Item {
     fn moved(mut self, dx: i32, dy: i32) -> Self {
-        let (Self::Line { x, y, .. } | Self::Rule { x, y, .. } | Self::Box { x, y, .. }) =
-            &mut self;
+        let (Self::Line { x, y, .. }
+        | Self::Rule { x, y, .. }
+        | Self::Box { x, y, .. }
+        | Self::Picture { x, y, .. }) = &mut self;
         *x = x.saturating_add(dx);
         *y = y.saturating_add(dy);
         self
     }
+
+    /// Moves a picture that is placed on the page rather than next to its paragraph.
+    fn settled(mut self, section: &Section) -> Self {
+        if let Self::Picture { x, y, image } = &mut self
+            && let Some(float) = image.float
+        {
+            let s = section;
+            let sides = [
+                (x, float.x, image.width, s.width, s.left, s.right),
+                (y, float.y, image.height, s.height, s.top, s.bottom),
+            ];
+            for (at, (origin, spot), size, whole, before, after) in sides {
+                let [whole, before, after] = [whole, before, after].map(|v| v as i32 * TWIP);
+                *at = match origin {
+                    Origin::Paragraph => continue,
+                    Origin::Page => place(spot, 0, whole, length(size)),
+                    Origin::Margins => place(spot, before, whole - before - after, length(size)),
+                };
+            }
+        }
+        self
+    }
+
+    /// Pictures behind the text are drawn first and those in front of it last.
+    fn layer(&self) -> u8 {
+        let float = match self {
+            Self::Picture { image, .. } => image.float,
+            _ => None,
+        };
+        match float.map(|f| f.wrap) {
+            Some(Wrap::Behind) => 0,
+            Some(Wrap::Below(..)) | None => 1,
+            Some(Wrap::InFront) => 2,
+        }
+    }
+}
+
+/// Where something of this size starts in an area.
+fn place(spot: Spot, start: i32, room: i32, size: i32) -> i32 {
+    match spot {
+        Spot::Offset(v) => start + v.clamp(-31680, 31680) * TWIP,
+        Spot::Start => start,
+        Spot::Center => start + (room - size) / 2,
+        Spot::End => start + room - size,
+    }
+}
+
+/// The floating pictures of a paragraph.
+fn floats<'a>(p: &'a Paragraph, styles: &'a Styles) -> impl Iterator<Item = &'a Arc<Image>> {
+    let image = |inline: &Inline| match inline {
+        Inline::Opaque { source, .. } => styles.images.get(&source.start),
+        Inline::Text { .. } => None,
+    };
+    let images = p.inlines.iter().filter_map(image);
+    images.filter(|image| image.float.is_some())
 }
 
 /// A part that is never divided between pages.
@@ -220,6 +282,9 @@ pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<P
         flow.place(held, 0);
     }
     cache.finish();
+    for page in &mut flow.pages {
+        page.items.sort_by_key(Item::layer);
+    }
     flow.pages
 }
 
@@ -269,21 +334,46 @@ fn pieces(
         let no_widows = no_widows.unwrap_or(styles.profile == Profile::Word);
         let lines = cache.lines(block, width, on_fill, fonts);
         let count = lines.len();
+        let start = out.len();
+        // Pictures next to the paragraph: those over the text, and those the text makes room for.
+        let mut over = Vec::new();
+        let mut between = Vec::new();
+        for image in floats(p, styles) {
+            let Some(float) = image.float else {
+                continue;
+            };
+            let item = |y| Item::Picture {
+                x: place(float.x.1, 0, width, length(image.width)),
+                y,
+                image: image.clone(),
+            };
+            let top = place(float.y.1, 0, 0, 0);
+            match float.wrap {
+                Wrap::Below(above, below) => {
+                    let (above, below) = (length(above), length(below));
+                    let height = above + length(image.height) + below;
+                    between.push((top - above, height, item(above)));
+                }
+                Wrap::InFront | Wrap::Behind => over.push(item(top)),
+            }
+        }
+        between.sort_by_key(|(top, ..)| *top);
+        let mut between = between.into_iter().peekable();
+        // Bottom of what is placed, from the top of the paragraph.
+        let mut y = 0i32;
         for (i, line) in lines.into_iter().enumerate() {
+            let end = |y: i32| y.saturating_add(line.height);
+            while let Some((top, height, item)) = between.next_if(|(top, ..)| *top < end(y)) {
+                out.push(picture(top - y, height, item, true));
+                y = y.max(top).saturating_add(height);
+            }
+            y = end(y);
             out.push(Piece {
-                before: if i == 0 {
-                    space(format.space_before)
-                } else {
-                    0
-                },
+                before: 0,
                 height: line.height,
                 spare: line.spare,
                 cut: line.cut,
-                after: if i + 1 == count {
-                    space(format.space_after)
-                } else {
-                    0
-                },
+                after: 0,
                 with_next: no_widows
                     && !line.ends_page
                     && i + 1 < count
@@ -302,8 +392,34 @@ fn pieces(
                 }],
             });
         }
+        for (top, height, item) in between {
+            out.push(picture(top - y, height, item, false));
+            y = y.max(top).saturating_add(height);
+        }
+        if let Some(first) = out.get_mut(start) {
+            first.before = first.before.saturating_add(space(format.space_before));
+            first.items.extend(over);
+        }
+        if let Some(last) = out.last_mut() {
+            last.after = space(format.space_after);
+        }
     }
     out
+}
+
+/// A picture between lines, `gap` below the last one.
+fn picture(gap: i32, height: i32, item: Item, with_next: bool) -> Piece {
+    Piece {
+        before: gap.max(0),
+        height,
+        spare: 0,
+        cut: 0,
+        after: 0,
+        items: vec![item],
+        with_next,
+        keeps: false,
+        ends_page: false,
+    }
 }
 
 /// Widths of all grid columns. Those the file does not give share the room that is left.
@@ -667,8 +783,9 @@ impl Flow {
     fn draw(&mut self, items: Vec<Item>) {
         let (x, y) = (self.section.left as i32 * TWIP, self.y);
         if let Some(page) = self.pages.last_mut() {
+            let moved = items.into_iter().map(|item| item.moved(x, y));
             page.items
-                .extend(items.into_iter().map(|item| item.moved(x, y)));
+                .extend(moved.map(|item| item.settled(&self.section)));
         }
     }
 
@@ -905,6 +1022,74 @@ mod tests {
         let mut multiple = text(1, "a\na\na\na");
         multiple.format.line_spacing = Some(LineSpacing::Multiple(250));
         assert_eq!(all(vec![Block::Paragraph(multiple)]), [vec![1; 4]]);
+    }
+
+    #[test]
+    fn pictures_float_over_or_between_lines() {
+        use model::Float;
+        let place = |x, y, wrap| {
+            let mut p = text(1, "a\na\na");
+            p.inlines.push(Inline::Opaque {
+                source: 5..6,
+                kind: OpaqueKind::Object,
+            });
+            let image = Image {
+                id: 5,
+                width: 100,
+                height: 200,
+                crop: [0; 4],
+                float: Some(Float { x, y, wrap }),
+                data: Arc::from([]),
+            };
+            let document = Document {
+                version: 0,
+                blocks: vec![Arc::new(Block::Paragraph(p))],
+                styles: Arc::new(Styles {
+                    images: [(5, Arc::new(image))].into(),
+                    last_section: Section {
+                        width: 2000,
+                        height: 3000,
+                        left: 200,
+                        right: 400,
+                        top: 100,
+                        bottom: 100,
+                        ..section()
+                    },
+                    ..Styles::default()
+                }),
+            };
+            let mut fonts = Fonts::new(fontdb::Database::new());
+            let pages = pages(&document, &mut fonts, &mut Cache::default());
+            let items = &pages[0].items;
+            let at = items.iter().position(|i| matches!(i, Item::Picture { .. }));
+            let at = at.unwrap();
+            let Item::Picture { x, y, .. } = items[at] else {
+                unreachable!();
+            };
+            let tops = items.iter().filter_map(|item| match item {
+                Item::Line { y, .. } => Some(*y),
+                _ => None,
+            });
+            (at, (x, y), tops.collect::<Vec<_>>())
+        };
+        let (page, margins, own) = (Origin::Page, Origin::Margins, Origin::Paragraph);
+        // Lines are 1300 high and start at 500.
+        let lines = vec![500, 1800, 3100];
+        assert_eq!(
+            place((page, Spot::End), (margins, Spot::Center), Wrap::Behind),
+            (0, (9500, 7000), lines.clone())
+        );
+        let offset = (own, Spot::Offset(-20));
+        assert_eq!(
+            place((margins, Spot::End), offset, Wrap::InFront),
+            (3, (7500, 400), lines)
+        );
+        // The second line would reach into the picture, which starts 1500 below the first.
+        let offset = (own, Spot::Offset(300));
+        assert_eq!(
+            place((own, Spot::Center), offset, Wrap::Below(0, 20)),
+            (1, (1000 + 3250, 2000), vec![500, 3100, 4400])
+        );
     }
 
     #[test]

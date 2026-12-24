@@ -147,6 +147,19 @@ def png(width, height):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", data) + chunk(b"IEND", b"")
 
 
+def offset(points):
+    return f"<wp:posOffset>{points * 12700}</wp:posOffset>"
+
+
+def floating(width, height, across, down, wrap, behind=0):
+    """A picture next to the text. `across` and `down` tell what it is measured from and its place."""
+    position = "".join(f'<wp:position{side} relativeFrom="{origin}">{place}</wp:position{side}>' for side, (origin, place) in (("H", across), ("V", down)))
+    start = f'<wp:anchor behindDoc="{behind}" simplePos="0" relativeHeight="1" locked="0" layoutInCell="1" allowOverlap="1"'
+    xml = picture(width, height).replace("<wp:inline", start).replace("</wp:inline>", "</wp:anchor>")
+    xml = xml.replace("<wp:extent", f'<wp:simplePos x="0" y="0"/>{position}<wp:extent')
+    return xml.replace("<wp:docPr", f"<wp:{wrap}/><wp:docPr")
+
+
 def picture(width, height, crop=""):
     """A picture in the text, its size in points."""
     w, h = width * 12700, height * 12700
@@ -200,6 +213,7 @@ FILES = {
     "character-width": "".join(p(r((text * 3).rstrip(), f'<w:w w:val="{v}"/>')) for v in (80, 90, 150) for text in (LATIN, KOREAN)),
     "superscripts": "".join(p(r(text) + r("12 가나", f'<w:vertAlign w:val="{v}"/>') + r(" " + text.rstrip())) for v in ("superscript", "subscript") for text in (LATIN, KOREAN, MIXED)) * 3,
     "pictures": p(LATIN) + p(picture(200, 100)) + p(r("Before ") + picture(40, 30) + r(" after")) + p(r("그림 ") + picture(60, 60, '<a:srcRect l="25000" t="10000" r="5000"/>') + r(" 다음")) + p(picture(300, 150), jc("center")) + p(picture(100, 50), spacing(360, "auto")) + p(KOREAN),
+    "floating-pictures": p(LATIN) + p(floating(120, 60, ("margin", "<wp:align>right</wp:align>"), ("page", offset(20)), "wrapNone") + r(KOREAN)) + p(floating(200, 80, ("column", offset(50)), ("paragraph", offset(0)), "wrapTopAndBottom") + r(LATIN)) + p(floating(100, 50, ("column", offset(0)), ("paragraph", offset(40)), "wrapTopAndBottom") + r(KOREAN)) + p(floating(150, 60, ("page", offset(200)), ("paragraph", offset(0)), "wrapNone", 1) + r(LATIN)) + p(MIXED),
     "letter": (paragraphs(LATIN, 20), LETTER),
     "landscape": (paragraphs(KOREAN, 20), WIDE),
     "narrow-page": (paragraphs(MIXED, 20), NARROW),
