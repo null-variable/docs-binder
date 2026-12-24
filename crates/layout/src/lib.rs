@@ -525,9 +525,14 @@ impl Shaped {
                 (0, vec![(0, width)])
             } else {
                 // The height is not known before the line is filled, its first character has to do.
-                let next = &self.atoms[start..self.atoms.len().min(start + 1)];
-                let height = self.height(&[], next, empty, format.line_spacing).1;
-                room(areas, y, height, width)
+                // Places of floating pictures in front of it are not as high.
+                let is_place =
+                    |a: &&Atom| a.kind == Kind::Text && a.advance == 0 && a.glyphs.is_empty();
+                let places = self.atoms[start..].iter().take_while(is_place).count();
+                let next = &self.atoms[start..self.atoms.len().min(start + places + 1)];
+                let (_, height, spare, _) = self.height(&[], next, empty, format.line_spacing);
+                // Room that line spacing adds below the text may be next to a picture, as in LibreOffice.
+                room(areas, y, height - spare, width)
             };
             let mut edge = right.min(parts[0].1);
             let mut left = (indent + if lines.is_empty() { first } else { 0 }).max(parts[0].0);
@@ -943,6 +948,72 @@ mod tests {
         );
         assert_eq!((lines[0].x(14), lines[0].x(15)), (7000, 12000));
         assert_eq!((lines[0].index_at(12100), lines[0].runs.len()), (15, 2));
+    }
+
+    #[test]
+    fn only_the_height_of_the_text_keeps_off_pictures() {
+        let image = Image {
+            id: 5,
+            width: 2000,
+            height: 20,
+            crop: [0; 4],
+            contour: Vec::new(),
+            float: Some(model::Float {
+                x: (model::Origin::Paragraph, model::Spot::Start),
+                y: (model::Origin::Paragraph, model::Spot::Start),
+                wrap: model::Wrap::Around([0; 4]),
+            }),
+            data: std::sync::Arc::from([]),
+        };
+        let styles = Styles {
+            images: [(5, std::sync::Arc::new(image))].into(),
+            ..Styles::default()
+        };
+        let start = |half_points, line_spacing| {
+            let changes = CharFormat {
+                half_points: Some(half_points),
+                ..CharFormat::default()
+            };
+            let p = Paragraph {
+                id: NodeId(1),
+                style: None,
+                inlines: vec![
+                    Inline::Opaque {
+                        source: 5..6,
+                        kind: OpaqueKind::Object,
+                    },
+                    Inline::Text {
+                        text: "a".into(),
+                        format: RunFormat {
+                            source: None,
+                            changes,
+                        },
+                    },
+                ],
+                source: 0..0,
+                parent: 0,
+                ends_section: false,
+                format: ParagraphFormat {
+                    line_spacing,
+                    ..ParagraphFormat::default()
+                },
+            };
+            let area = Area {
+                left: 0,
+                right: 10000,
+                top: 1400,
+                bottom: 1500,
+                widest: false,
+            };
+            let mut fonts = Fonts::new(fontdb::Database::new());
+            let lines = paragraph(&p, &styles, 20000, false, None, &[area], &mut fonts);
+            lines[0].x(0)
+        };
+        // Text of 10 pt is 1300 high, and what line spacing adds below it does not count.
+        assert_eq!(start(20, None), 0);
+        assert_eq!(start(20, Some(LineSpacing::Multiple(480))), 0);
+        // Text of 20 pt counts, not only the lower place of the picture in front of it.
+        assert_eq!(start(40, None), 10000);
     }
 
     #[test]

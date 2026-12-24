@@ -134,8 +134,8 @@ impl Item {
     }
 }
 
-/// Height of the strips a contour is cut into, a point.
-const STRIP: i32 = 100;
+/// Height of the strips a contour is cut into, a fifth of a point. Higher ones move line ends.
+const STRIP: i32 = 20;
 
 /// The leftmost and rightmost place of the outline between two heights.
 fn extent(points: &[(i32, i32)], top: i32, bottom: i32) -> Option<(i32, i32)> {
@@ -1507,13 +1507,13 @@ mod tests {
         };
         // It is 10000 wide and 1000 high, with 200 free to the right.
         let areas = picture.areas();
-        assert_eq!(areas.len(), 10);
+        assert_eq!(areas.len(), 50);
         let sides = |a: &Area| (a.left, a.right, a.top, a.bottom);
-        assert_eq!(sides(&areas[0]), (0, 1200, 500, 600));
-        assert_eq!(sides(&areas[9]), (0, 10200, 1400, 1500));
+        assert_eq!(sides(&areas[0]), (0, 400, 500, 520));
+        assert_eq!(sides(&areas[49]), (0, 10200, 1480, 1500));
         assert_eq!(
             crate::room(&areas, 500, 250, 20000),
-            (0, vec![(3200, 20000)])
+            (0, vec![(2800, 20000)])
         );
     }
 
