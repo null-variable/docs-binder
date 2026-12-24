@@ -44,6 +44,7 @@ struct GlyphKey {
     step: u8,
     embolden: bool,
     slant: bool,
+    stretch: u32,
 }
 
 #[derive(Default)]
@@ -161,6 +162,7 @@ impl CpuRasterizer {
                 step,
                 embolden: run.embolden,
                 slant: run.slant,
+                stretch: run.stretch,
             };
             if let Some(image) = self.glyph(fonts, key) {
                 target.glyph(image, left.floor() as i32, y, run.color);
@@ -180,27 +182,28 @@ impl CpuRasterizer {
         let (offset, cache) = found?;
         let context = &mut self.context;
         let image = self.glyphs.entry(key);
-        let image =
-            image.or_insert_with_key(|key| {
-                let font = FontRef {
-                    data: &face.data,
-                    offset,
-                    key: cache,
-                };
-                let size = f32::from_bits(key.size);
-                let mut scaler = context.builder(font).size(size).build();
-                Render::new(&[
-                    Source::ColorOutline(0),
-                    Source::ColorBitmap(StrikeWith::BestFit),
-                    Source::Outline,
-                ])
-                .embolden(if key.embolden { size / 40. } else { 0. })
-                .transform(key.slant.then(|| {
-                    zeno::Transform::skew(Angle::from_degrees(12.), Angle::from_degrees(0.))
-                }))
-                .offset(Vector::new(f32::from(key.step) / STEPS, 0.))
-                .render(&mut scaler, key.id)
-            });
+        let image = image.or_insert_with_key(|key| {
+            let font = FontRef {
+                data: &face.data,
+                offset,
+                key: cache,
+            };
+            let size = f32::from_bits(key.size);
+            let mut scaler = context.builder(font).size(size).build();
+            Render::new(&[
+                Source::ColorOutline(0),
+                Source::ColorBitmap(StrikeWith::BestFit),
+                Source::Outline,
+            ])
+            .embolden(if key.embolden { size / 40. } else { 0. })
+            .transform((key.slant || key.stretch != 100).then(|| {
+                let slant = if key.slant { 12. } else { 0. };
+                zeno::Transform::skew(Angle::from_degrees(slant), Angle::from_degrees(0.))
+                    .then_scale(key.stretch as f32 / 100., 1.)
+            }))
+            .offset(Vector::new(f32::from(key.step) / STEPS, 0.))
+            .render(&mut scaler, key.id)
+        });
         image.as_ref()
     }
 }

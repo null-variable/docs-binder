@@ -47,6 +47,10 @@ pub struct CharFormat {
     pub latin_font: Option<Arc<str>>,
     /// Font name for Korean, Chinese and Japanese text.
     pub east_asian_font: Option<Arc<str>>,
+    /// Width of the characters in percent of what the font has.
+    pub stretch: Option<u32>,
+    /// Added after each character, in twips.
+    pub letter_spacing: Option<i32>,
 }
 
 impl CharFormat {
@@ -61,6 +65,8 @@ impl CharFormat {
             half_points: over.half_points.or(self.half_points),
             latin_font: over.latin_font.or(self.latin_font),
             east_asian_font: over.east_asian_font.or(self.east_asian_font),
+            stretch: over.stretch.or(self.stretch),
+            letter_spacing: over.letter_spacing.or(self.letter_spacing),
         }
     }
 }

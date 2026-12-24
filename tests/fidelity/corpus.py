@@ -172,6 +172,8 @@ FILES = {
     "keep-with-table": "".join(p(LATIN * (1 + i % 3)) + p(f"Table {i}", "<w:keepNext/>") + simple_table((3000, 6000), [("항목", "내용"), ("일정", MIXED)]) for i in range(1, 16)),
     "widows": "".join(p(LATIN * (1 + i % 3), '<w:widowControl w:val="0"/>') for i in range(40)),
     "page-break-before": p(LATIN) + p(KOREAN, "<w:pageBreakBefore/>") + p(MIXED, "<w:pageBreakBefore/>"),
+    "letter-spacing": "".join(p(r((text * 3).rstrip(), f'<w:spacing w:val="{v}"/>')) for v in (-10, 20, 60) for text in (LATIN, KOREAN)),
+    "character-width": "".join(p(r((text * 3).rstrip(), f'<w:w w:val="{v}"/>')) for v in (80, 90, 150) for text in (LATIN, KOREAN)),
     "letter": (paragraphs(LATIN, 20), LETTER),
     "landscape": (paragraphs(KOREAN, 20), WIDE),
     "narrow-page": (paragraphs(MIXED, 20), NARROW),

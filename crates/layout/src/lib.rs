@@ -72,6 +72,8 @@ pub struct GlyphRun {
     pub embolden: bool,
     /// The text is italic but the face is not, so the glyphs have to be slanted.
     pub slant: bool,
+    /// Width of the glyphs in percent of what the face has.
+    pub stretch: u32,
     /// 0xRRGGBB
     pub color: u32,
     pub underline: bool,
@@ -99,6 +101,7 @@ struct Run {
     size: i32,
     embolden: bool,
     slant: bool,
+    stretch: u32,
     color: u32,
     underline: bool,
     strike: bool,
@@ -267,6 +270,8 @@ impl Shaped {
             size,
             embolden: format.bold == Some(true) && !is_bold,
             slant: format.italic == Some(true) && !is_italic,
+            // The range Word allows.
+            stretch: format.stretch.unwrap_or(100).clamp(1, 600),
             color: format.color.unwrap_or(0),
             underline: format.underline == Some(true),
             strike: format.strike == Some(true),
@@ -315,8 +320,34 @@ impl Shaped {
         }
     }
 
-    /// Adds text that one face shows.
+    /// Adds text that one face shows, as wide and as far apart as the format says.
     fn shape(
+        &mut self,
+        text: &str,
+        at: usize,
+        format: &CharFormat,
+        face: Option<FaceId>,
+        east_asian: bool,
+        fonts: &mut Fonts,
+    ) {
+        let first = self.atoms.len();
+        self.shape_plain(text, at, format, face, east_asian, fonts);
+        for atom in &mut self.atoms[first..] {
+            if matches!(atom.kind, Kind::Tab | Kind::Break) {
+                continue;
+            }
+            let run = &self.runs[atom.run];
+            let stretched = |v: i32| (i64::from(v) * i64::from(run.stretch) / 100) as i32;
+            // The range Word allows.
+            let spacing = format.letter_spacing.unwrap_or(0).clamp(-31680, 31680) * TWIP;
+            atom.advance = (stretched(atom.advance) + spacing).max(0);
+            for (_, x, _) in &mut atom.glyphs {
+                *x = stretched(*x);
+            }
+        }
+    }
+
+    fn shape_plain(
         &mut self,
         text: &str,
         at: usize,
@@ -521,6 +552,7 @@ impl Shaped {
                     size: run.size,
                     embolden: run.embolden,
                     slant: run.slant,
+                    stretch: run.stretch,
                     color: run.color,
                     underline: run.underline,
                     strike: run.strike,
@@ -716,6 +748,33 @@ mod tests {
     }
 
     #[test]
+    fn characters_are_stretched_and_spaced() {
+        let widths = |stretch, letter_spacing| {
+            let changes = CharFormat {
+                stretch,
+                letter_spacing,
+                ..CharFormat::default()
+            };
+            let format = RunFormat {
+                source: None,
+                changes,
+            };
+            let mut shaped = Shaped::default();
+            let mut fonts = Fonts::new(fontdb::Database::new());
+            shaped.text("가a\t", 0, &format.changes, &mut fonts);
+            let widths = shaped.atoms.iter().map(|a| a.advance);
+            widths.collect::<Vec<_>>()
+        };
+        assert_eq!(widths(None, None)[..2], [1000, 500]);
+        assert_eq!(widths(Some(80), None)[..2], [800, 400]);
+        assert_eq!(widths(None, Some(20))[..2], [1100, 600]);
+        // The spacing is not stretched.
+        assert_eq!(widths(Some(80), Some(-20))[..2], [700, 300]);
+        // Characters never go backwards.
+        assert_eq!(widths(None, Some(i32::MIN))[..2], [0, 0]);
+    }
+
+    #[test]
     fn labels_stand_in_front_of_the_first_line() {
         let place = |text: &str, label: &str, align, gap, format: ParagraphFormat| {
             let label = Label {
@@ -796,6 +855,7 @@ mod tests {
             size: 1000,
             embolden: false,
             slant: false,
+            stretch: 100,
             color: 0,
             underline: false,
             strike: false,

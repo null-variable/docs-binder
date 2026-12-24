@@ -1001,6 +1001,7 @@ mod tests {
             half_points: Some(30),
             latin_font: Some("B & \"C\"".into()),
             east_asian_font: Some("맑은 고딕".into()),
+            ..CharFormat::default()
         };
         let node = document.paragraphs()[0].id;
         document

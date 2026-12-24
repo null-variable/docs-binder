@@ -253,7 +253,9 @@ fn border_fill(xml: &str, e: &Element) -> Result<(CellBorders, Option<u32>), Hwp
     Ok((borders, fill.and_then(|c| color(&c))))
 }
 
-// shortcut: character width, letter spacing and superscripts are not read, add them to `CharFormat` when it is laid out
+// shortcut: superscripts are not read, add them to `CharFormat` when it is laid out
+// shortcut: the width of Korean text goes for all scripts, tell them apart when a document does
+// shortcut: letter spacing is not read, lines saved by Hangul do not show its rule without the original fonts, add it when they can be compared
 fn char_format(
     xml: &str,
     e: &Element,
@@ -269,6 +271,7 @@ fn char_format(
         let id = value("fontRef", attr)?;
         Ok(id.and_then(|id| fonts.get(&(lang.to_owned(), id)).cloned()))
     };
+    let stretch = value("ratio", "hangul")?.and_then(|v| v.parse().ok());
     let color = e.attr(xml, "textColor")?.and_then(|c| color(&c));
     let height = e.attr(xml, "height")?.and_then(|h| h.parse::<u32>().ok());
     let strike = value("strikeout", "shape")?;
@@ -283,6 +286,8 @@ fn char_format(
         half_points: height.map(|h| (h / 50).clamp(1, 8192)),
         latin_font: font("latin", "LATIN")?,
         east_asian_font: font("hangul", "HANGUL")?,
+        stretch,
+        letter_spacing: None,
     })
 }
 

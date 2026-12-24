@@ -660,6 +660,7 @@ impl Format {
             half_points: self.size.map(half_points).transpose()?,
             latin_font: self.font.as_ref().map(font).transpose()?,
             east_asian_font: self.east_asian_font.as_ref().map(font).transpose()?,
+            ..CharFormat::default()
         })
     }
 }

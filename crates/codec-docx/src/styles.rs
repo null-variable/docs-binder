@@ -915,7 +915,7 @@ pub fn char_format(
         };
         if !matches!(
             local,
-            "b" | "i" | "u" | "strike" | "dstrike" | "color" | "sz"
+            "b" | "i" | "u" | "strike" | "dstrike" | "color" | "spacing" | "w" | "sz"
         ) {
             continue;
         }
@@ -932,6 +932,10 @@ pub fn char_format(
                     hex if hex.len() == 6 => u32::from_str_radix(hex, 16).ok(),
                     _ => None,
                 });
+            }
+            "spacing" => format.letter_spacing = value.and_then(|v| v.parse().ok()),
+            "w" => {
+                format.stretch = value.and_then(|v| v.trim_end_matches('%').parse().ok());
             }
             // The range Word allows.
             _ => {
@@ -1077,4 +1081,25 @@ pub fn run_properties(
         return Ok(children);
     }
     Ok(format!("<{w}rPr>{children}</{w}rPr>"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_character_width_and_spacing() {
+        let read = |properties: &str| {
+            let xml = format!("<w:rPr>{properties}</w:rPr>");
+            let root = xml::parse(&xml).unwrap();
+            let format = char_format(&xml, "w:", &root, &Theme::default()).unwrap();
+            (format.letter_spacing, format.stretch)
+        };
+        assert_eq!(
+            read(r#"<w:spacing w:val="-10"/><w:w w:val="80"/>"#),
+            (Some(-10), Some(80))
+        );
+        assert_eq!(read(r#"<w:w w:val="150%"/>"#), (None, Some(150)));
+        assert_eq!(read(r#"<w:spacing w:val="x"/><w:w/>"#), (None, None));
+    }
 }
