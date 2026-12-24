@@ -392,6 +392,8 @@ fn pieces(
                 }],
             });
         }
+        // The space after the paragraph starts below its text, so pictures may reach into it.
+        let end = y.saturating_add(space(format.space_after));
         for (top, height, item) in between {
             out.push(picture(top - y, height, item, false));
             y = y.max(top).saturating_add(height);
@@ -401,7 +403,7 @@ fn pieces(
             first.items.extend(over);
         }
         if let Some(last) = out.last_mut() {
-            last.after = space(format.space_after);
+            last.after = end.saturating_sub(y).max(0);
         }
     }
     out
@@ -1090,6 +1092,54 @@ mod tests {
             place((own, Spot::Center), offset, Wrap::Below(0, 20)),
             (1, (1000 + 3250, 2000), vec![500, 3100, 4400])
         );
+    }
+
+    #[test]
+    fn pictures_reach_into_the_space_after_a_paragraph() {
+        let next = |space_after| {
+            let mut p = text(1, "a");
+            p.format.space_after = Some(space_after);
+            p.inlines.push(Inline::Opaque {
+                source: 5..6,
+                kind: OpaqueKind::Object,
+            });
+            let image = Image {
+                id: 5,
+                width: 100,
+                height: 200,
+                crop: [0; 4],
+                float: Some(model::Float {
+                    x: (Origin::Paragraph, Spot::Start),
+                    y: (Origin::Paragraph, Spot::Offset(260)),
+                    wrap: Wrap::Below(0, 0),
+                }),
+                data: Arc::from([]),
+            };
+            let styles = Styles {
+                images: [(5, Arc::new(image))].into(),
+                last_section: Section {
+                    height: 3000,
+                    ..section()
+                },
+                ..Styles::default()
+            };
+            let blocks = vec![Block::Paragraph(p), Block::Paragraph(text(2, "b"))];
+            let document = Document {
+                version: 0,
+                blocks: blocks.into_iter().map(Arc::new).collect(),
+                styles: Arc::new(styles),
+            };
+            let mut fonts = Fonts::new(fontdb::Database::new());
+            let pages = pages(&document, &mut fonts, &mut Cache::default());
+            let second = pages[0].items.iter().find_map(|item| match item {
+                Item::Line { node, y, .. } if node.0 == 2 => Some(*y),
+                _ => None,
+            });
+            second.unwrap()
+        };
+        // The text ends at 1800 and the picture below it at 2800.
+        assert_eq!(next(100), 2800);
+        assert_eq!(next(300), 1800 + 1500);
     }
 
     #[test]
