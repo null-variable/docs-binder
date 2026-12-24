@@ -270,9 +270,11 @@ impl Shaped {
             _ => 0,
         };
         // The small text keeps the top or the bottom of the full size, so lines stay as high as they are.
+        // LibreOffice leaves the East Asian room out of the top.
         let small = |v: i32| v * SCRIPT_SIZE / 100;
+        let top = ascent - more;
         let (size, rise) = match format.script {
-            Some(Script::Super) => (small(size), ascent - small(ascent)),
+            Some(Script::Super) => (small(size), top - small(top)),
             Some(Script::Sub) => (small(size), small(descent) - descent),
             Some(Script::Normal) | None => (size, 0),
         };
