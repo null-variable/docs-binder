@@ -551,18 +551,16 @@ impl Shaped {
         let only = atoms.is_empty().then_some(&self.runs[empty]);
         let used = label.iter().chain(atoms).map(|a| &self.runs[a.run]);
         let used = used.chain(only);
-        let extents = used.clone().map(|run| (run.ascent, run.descent));
-        let (ascent, descent) = extents.fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
+        let highest = |a: (i32, i32), run: &Run| (a.0.max(run.ascent), a.1.max(run.descent));
+        let (ascent, descent) = used.clone().fold((0, 0), highest);
         let single = ascent + descent;
-        // Hangul multiplies the size of the text next to an image, not the image.
-        let text = |run: &Run| match run.image {
-            Some(_) => run.size,
-            None => run.ascent + run.descent,
+        // Hangul and LibreOffice multiply the height of the text, not that of images.
+        let text = used.clone().filter(|run| run.image.is_none());
+        let multiplied = match text.fold((0, 0), highest) {
+            (0, 0) => used.clone().map(|run| run.size).max().unwrap_or(0),
+            (ascent, descent) => ascent + descent,
         };
-        let multiplied = match self.profile {
-            Profile::Hwp => used.clone().map(text).max().unwrap_or(single).min(single),
-            Profile::Word => single,
-        };
+        let multiplied = multiplied.min(single);
         let height = match spacing {
             None => single,
             Some(LineSpacing::Multiple(v)) => {
@@ -943,6 +941,51 @@ mod tests {
         let height = |v| shaped.height(&[], &[], 0, Some(LineSpacing::Multiple(v)));
         assert_eq!(height(360), (1300, 2250, 750, 150));
         assert_eq!(height(240), (1300, 1500, 0, 0));
+    }
+
+    #[test]
+    fn line_spacing_does_not_multiply_images() {
+        let image = Image {
+            id: 5,
+            width: 2000,
+            height: 2000,
+            crop: [0; 4],
+            data: Arc::from([]),
+        };
+        let height = |text: &str, profile| {
+            let p = Paragraph {
+                id: NodeId(1),
+                style: None,
+                inlines: vec![
+                    Inline::Text {
+                        text: text.into(),
+                        format: RunFormat::default(),
+                    },
+                    Inline::Opaque {
+                        source: 5..6,
+                        kind: OpaqueKind::Object,
+                    },
+                ],
+                source: 0..9,
+                parent: 0,
+                ends_section: false,
+                format: ParagraphFormat {
+                    line_spacing: Some(LineSpacing::Multiple(480)),
+                    ..ParagraphFormat::default()
+                },
+            };
+            let styles = Styles {
+                profile,
+                images: [(5, Arc::new(image.clone()))].into(),
+                ..Styles::default()
+            };
+            let mut fonts = Fonts::new(fontdb::Database::new());
+            paragraph(&p, &styles, 60000, false, None, &mut fonts)[0].height
+        };
+        // The image is 10000 high and the text has a size of 1000.
+        assert_eq!(height("", Profile::Word), 11000);
+        assert_eq!(height("a", Profile::Word), 10300 + 1300);
+        assert_eq!(height("a", Profile::Hwp), 11000);
     }
 
     #[test]
