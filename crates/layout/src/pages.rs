@@ -1,6 +1,9 @@
 //! Divides a document into pages.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use model::{
     Block, Border, CellAlign, Document, Image, Inline, Label, NodeId, Origin, Paragraph, Profile,
@@ -200,13 +203,18 @@ struct Beside {
     section: Option<Section>,
     /// Where new pages start, as `y` goes on counting.
     starts: Vec<i32>,
+    /// Room for pictures of paragraphs further down, by the id of the picture.
+    ahead: Vec<(usize, Area)>,
 }
 
 impl Beside {
     /// Adds the pictures of a paragraph or piece that starts at `y`.
-    // shortcut: text above the paragraph a picture belongs to does not make room for it, lay the page out again when a document shows it
     fn add(&mut self, items: &[Item], y: i32) {
-        for item in items.iter().filter(|i| matches!(i, Item::Picture { .. })) {
+        for item in items {
+            let Item::Picture { image, .. } = item else {
+                continue;
+            };
+            self.ahead.retain(|(id, _)| *id != image.id);
             let item = item.clone();
             // A picture takes room only on the page of its paragraph.
             let start = self.starts.iter().rev().find(|start| **start <= y);
@@ -347,9 +355,36 @@ impl Cache {
 
 // shortcut: all pages are filled again after an edit, stop at the first unchanged page when that is too slow
 pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<Page> {
-    let styles = &document.styles;
     cache.start(document);
-    let mut flow = Flow::new(styles.last_section);
+    // shortcut: tables and pictures in cells are left out, add them when a document shows text or a table under a picture
+    let mut owners = HashMap::new();
+    for block in &document.blocks {
+        if let Block::Paragraph(p) = &**block {
+            owners.extend(floats(p, &document.styles).map(|image| (image.id, p.id)));
+        }
+    }
+    let mut ahead = Vec::new();
+    let mut flow = flow(document, fonts, cache, &ahead);
+    // Text that makes room for a picture further down can move that picture, too.
+    for _ in 0..4 {
+        let found = flow.reaching_up(&owners, &ahead);
+        if found == ahead {
+            break;
+        }
+        ahead = found;
+        flow = self::flow(document, fonts, cache, &ahead);
+    }
+    cache.finish();
+    for page in &mut flow.pages {
+        page.items.sort_by_key(Item::layer);
+    }
+    flow.pages
+}
+
+/// Fills the pages once. Text keeps off the pictures `ahead` before their paragraphs are reached.
+fn flow(document: &Document, fonts: &mut Fonts, cache: &mut Cache, ahead: &[Taken]) -> Flow {
+    let styles = &document.styles;
+    let mut flow = Flow::new(styles.last_section, ahead.to_vec());
     let mut is_first = true;
     let mut last = None;
     let ends_section = |b: &Arc<Block>| matches!(&**b, Block::Paragraph(p) if p.ends_section);
@@ -360,7 +395,7 @@ pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<P
         };
         let section = *section.unwrap_or(&styles.last_section);
         if is_first {
-            flow = Flow::new(section);
+            flow = Flow::new(section, ahead.to_vec());
             is_first = false;
         } else {
             flow.enter(section);
@@ -398,11 +433,7 @@ pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<P
         }
         flow.text(&blocks[from..], 0, styles, fonts, cache);
     }
-    cache.finish();
-    for page in &mut flow.pages {
-        page.items.sort_by_key(Item::layer);
-    }
-    flow.pages
+    flow
 }
 
 /// Lays out blocks below each other, starting at the left edge.
@@ -480,7 +511,9 @@ fn pieces(
         }
         let top = beside.y.saturating_add(space(format.space_before));
         beside.add(&over, top);
-        let areas = beside.areas.iter().filter(|a| a.bottom > top);
+        let ahead = beside.ahead.iter().map(|(_, area)| area);
+        let areas = beside.areas.iter().chain(ahead);
+        let areas = areas.filter(|a| a.bottom > top);
         let areas = areas.map(|a| Area {
             top: a.top.saturating_sub(top),
             bottom: a.bottom.saturating_sub(top),
@@ -863,8 +896,14 @@ fn fill(
     (backgrounds, items, height, is_split.then_some(left))
 }
 
+/// Room that a picture takes: the page, the id of the picture and the area, measured like those of `Flow`.
+type Taken = (usize, usize, Area);
+
 struct Flow {
     pages: Vec<Page>,
+    /// Pictures that are not drawn yet, where they were when the pages were filled before.
+    ahead: Vec<Taken>,
+    drawn: Vec<Taken>,
     section: Section,
     y: i32,
     /// Room that pictures on this page take, from the left edge of the text and the top of the page.
@@ -878,9 +917,11 @@ struct Flow {
 }
 
 impl Flow {
-    fn new(section: Section) -> Self {
+    fn new(section: Section, ahead: Vec<Taken>) -> Self {
         let mut flow = Self {
             pages: Vec::new(),
+            ahead,
+            drawn: Vec::new(),
             section,
             y: 0,
             areas: Vec::new(),
@@ -929,17 +970,48 @@ impl Flow {
 
     fn draw(&mut self, items: Vec<Item>) {
         let (x, y) = (self.section.left as i32 * TWIP, self.y);
+        let number = self.pages.len().saturating_sub(1);
         if let Some(page) = self.pages.last_mut() {
             for item in items {
                 let item = item.moved(x, y).settled(&self.section);
-                self.areas.extend(item.areas().into_iter().map(|a| Area {
-                    left: a.left.saturating_sub(x),
-                    right: a.right.saturating_sub(x),
-                    ..a
-                }));
+                if let Item::Picture { image, .. } = &item {
+                    self.ahead.retain(|(_, id, _)| *id != image.id);
+                    for a in item.areas() {
+                        let area = Area {
+                            left: a.left.saturating_sub(x),
+                            right: a.right.saturating_sub(x),
+                            ..a
+                        };
+                        self.areas.push(area);
+                        self.drawn.push((number, image.id, area));
+                    }
+                }
                 page.items.push(item);
             }
         }
+    }
+
+    /// The pictures that text above their paragraph, given by `owners`, has to make room for.
+    /// Those `ahead` stay, as the text keeps off them already.
+    fn reaching_up(&self, owners: &HashMap<usize, NodeId>, ahead: &[Taken]) -> Vec<Taken> {
+        let reaches = |(page, id, area): &Taken| {
+            let Some(owner) = owners.get(id) else {
+                return false;
+            };
+            let lines = self.pages[*page]
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Line { node, y, line, .. } => Some((node, *y, line.height)),
+                    _ => None,
+                });
+            let mut above = lines.take_while(|(node, ..)| *node != owner);
+            above.any(|(_, y, height)| y < area.bottom && y.saturating_add(height) > area.top)
+        };
+        let found = self.drawn.iter().filter(|taken| reaches(taken));
+        let ids: HashSet<usize> = found.chain(ahead).map(|(_, id, _)| *id).collect();
+        let taken = self.drawn.iter().filter(|(_, id, _)| ids.contains(id));
+        taken.copied().collect()
     }
 
     /// Lays out paragraphs and places them. `next` is the height that has to follow the last one if
@@ -966,7 +1038,7 @@ impl Flow {
                 y.saturating_add(if *is_overflow { pieces[*i].before } else { 0 })
             });
             let new: Vec<_> = new.collect();
-            if beside.areas.is_empty() || new == starts {
+            if beside.areas.is_empty() && self.ahead.is_empty() || new == starts {
                 return self.place(pieces, &found);
             }
             starts = new;
@@ -989,7 +1061,28 @@ impl Flow {
             areas.iter_mut().for_each(|a| a.bottom = a.bottom.min(*end));
             areas.retain(|a| a.top < a.bottom);
         }
+        // Pages count on from the one the text begins on.
+        let current = self.pages.len() - usize::from(!self.is_ended);
+        let top = self.section.top as i32 * TWIP;
+        let ahead = self.ahead.iter().filter_map(|(page, id, a)| {
+            let after = page.checked_sub(current)?;
+            let start = match after {
+                0 => None,
+                _ => Some(*starts.get(after - 1)?),
+            };
+            let down = start.map_or(0, |start| start - top);
+            let from = a.top.saturating_add(down).max(start.unwrap_or(i32::MIN));
+            let to = a.bottom.saturating_add(down);
+            let to = to.min(starts.get(after).copied().unwrap_or(i32::MAX));
+            let area = Area {
+                top: from,
+                bottom: to,
+                ..*a
+            };
+            (from < to).then_some((*id, area))
+        });
         Beside {
+            ahead: ahead.collect(),
             areas,
             y,
             section: Some(self.section),
@@ -1474,6 +1567,69 @@ mod tests {
         };
         assert_eq!(starts(&pages[0]), [4000; 3]);
         assert!(starts(&pages[1]).iter().all(|x| *x == 0));
+    }
+
+    #[test]
+    fn text_above_makes_room_for_pictures_of_later_paragraphs() {
+        // The first page has room for three lines. The picture is as high as the first one.
+        let starts = |before: usize| {
+            let first = text(1, &"aaa ".repeat(before));
+            let mut second = text(2, "b");
+            second.inlines.push(Inline::Opaque {
+                source: 5..6,
+                kind: OpaqueKind::Object,
+            });
+            let image = Image {
+                id: 5,
+                width: 800,
+                height: 260,
+                crop: [0; 4],
+                contour: Vec::new(),
+                float: Some(model::Float {
+                    x: (Origin::Margins, Spot::Start),
+                    y: (Origin::Margins, Spot::Start),
+                    wrap: Wrap::Around([0; 4]),
+                }),
+                data: Arc::from([]),
+            };
+            let blocks = [first, second].map(|mut p| {
+                p.format.widow_control = Some(false);
+                Arc::new(Block::Paragraph(p))
+            });
+            let document = Document {
+                version: 0,
+                blocks: blocks.to_vec(),
+                styles: Arc::new(Styles {
+                    images: [(5, Arc::new(image))].into(),
+                    last_section: Section {
+                        width: 4000,
+                        height: 1000,
+                        left: 200,
+                        right: 200,
+                        top: 100,
+                        bottom: 100,
+                        ..section()
+                    },
+                    ..Styles::default()
+                }),
+            };
+            let mut fonts = Fonts::new(fontdb::Database::new());
+            let pages = pages(&document, &mut fonts, &mut Cache::default());
+            let lines = |page: &Page| -> Vec<(u64, i32)> {
+                let lines = page.items.iter().filter_map(|item| match item {
+                    Item::Line { node, line, .. } => Some((node.0, line.x(line.range.start))),
+                    _ => None,
+                });
+                lines.collect()
+            };
+            pages.iter().map(lines).collect::<Vec<_>>()
+        };
+        assert_eq!(starts(10), [[(1, 4000), (1, 0), (2, 0)]]);
+        // The picture is on the second page, so only the text there makes room.
+        assert_eq!(
+            starts(36),
+            [vec![(1, 0); 3], vec![(1, 4000), (1, 0), (2, 0)]]
+        );
     }
 
     #[test]
