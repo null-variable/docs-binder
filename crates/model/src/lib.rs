@@ -364,7 +364,7 @@ pub struct Styles {
     /// the edge of the page.
     pub running_aligns: BTreeMap<usize, CellAlign>,
     /// Fields by the start of the object that opens them.
-    // shortcut: only headers and footers show the current number, text shows the saved one, count there when an edit moves such a field
+    // shortcut: text of Word documents shows the saved number, count there when an edit moves such a field
     pub fields: BTreeMap<usize, Field>,
     /// Objects that are page breaks, by the start of their source.
     pub page_breaks: BTreeSet<usize>,
@@ -626,6 +626,16 @@ pub enum EditError {
     Separated,
 }
 
+impl Field {
+    /// `style` is that of the section.
+    pub fn show(self, (page, style): (u32, NumberStyle), count: usize) -> String {
+        match self {
+            Self::Page(own) => own.unwrap_or(style).show(page),
+            Self::PageCount => count.to_string(),
+        }
+    }
+}
+
 impl Document {
     /// The document with these numbers in its fields, for display.
     pub fn with_fields(&self, (page, style): (u32, NumberStyle), count: usize) -> Self {
@@ -675,12 +685,8 @@ impl Document {
                         None => break,
                     }
                 }
-                let text = match field {
-                    Field::Page(own) => own.unwrap_or(style).show(page),
-                    Field::PageCount => count.to_string(),
-                };
                 inlines.push(Inline::Text {
-                    text,
+                    text: field.show((page, style), count),
                     format: format.unwrap_or_default(),
                 });
             }

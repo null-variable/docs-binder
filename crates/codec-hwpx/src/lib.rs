@@ -447,11 +447,8 @@ impl Reader<'_> {
         Ok(())
     }
 
-    /// The page number or count that a control of a header or a footer shows.
-    fn field(&mut self, number: &Element) -> Result<Option<Field>, HwpxError> {
-        if !self.is_running {
-            return Ok(None);
-        }
+    /// The page number or count that a control shows.
+    fn field(&self, number: &Element) -> Result<Option<Field>, HwpxError> {
         Ok(match number.attr(self.xml, "numType")?.as_deref() {
             Some("PAGE") => {
                 let format = child(number, "autoNumFormat");
@@ -730,6 +727,16 @@ impl Reader<'_> {
                         OpaqueKind::Hidden
                     }
                     "autoNum" => match self.field(&child.children[0])? {
+                        // In text it is one character that can be deleted but not edited.
+                        Some(field) if !self.is_running => {
+                            self.styles.fields.insert(source.start, field);
+                            // Gives the number the format of its run.
+                            out.push(Inline::Text {
+                                text: String::new(),
+                                format: format.clone(),
+                            });
+                            OpaqueKind::Object
+                        }
                         Some(field) => {
                             self.styles.fields.insert(source.start, field);
                             out.push(Inline::Opaque {
@@ -1344,6 +1351,27 @@ mod tests {
         for part in &first[1..4] {
             assert!(saved.xml.contains(part));
         }
+    }
+
+    #[test]
+    fn page_numbers_in_text_are_kept() {
+        let number = r#"<hp:ctrl><hp:autoNum num="1" numType="PAGE"><hp:autoNumFormat type="DIGIT"/></hp:autoNum></hp:ctrl>"#;
+        let body = p(&format!("{SETUP}<hp:t>a</hp:t>{number}<hp:t>b</hp:t>"));
+        let file = Hwpx::open(file(&[&body], "")).unwrap();
+        let mut d = file.document().clone();
+        assert_eq!(texts(&d), ["a\u{FFFC}b"]);
+        let fields: Vec<_> = d.styles.fields.values().copied().collect();
+        assert_eq!(fields, [Field::Page(Some(Default::default()))]);
+        let node = d.paragraphs()[0].id;
+        d.apply(Op::ReplaceText {
+            node,
+            range: 0..1,
+            text: "새".into(),
+        })
+        .unwrap();
+        let saved = Hwpx::open(file.save(&d).unwrap()).unwrap();
+        assert_eq!(texts(saved.document()), ["새\u{FFFC}b"]);
+        assert!(saved.xml.contains(number));
     }
 
     #[test]

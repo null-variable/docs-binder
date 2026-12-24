@@ -118,7 +118,7 @@ mod tests {
             &Styles::default(),
             40_000,
             false,
-            None,
+            layout::Numbers::default(),
             &[],
             &mut fonts,
         );

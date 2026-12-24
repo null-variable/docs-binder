@@ -193,17 +193,27 @@ struct Atom {
     glyphs: Vec<(u32, i32, i32)>,
 }
 
-/// Breaks the paragraph into lines that fit `width`, with `label` in front of the first one.
+/// What a paragraph shows that depends on the text around it.
+#[derive(Default, Clone, Copy)]
+pub struct Numbers<'a> {
+    /// In front of the first line.
+    pub label: Option<&'a Label>,
+    /// Shown in place of objects, by the start of their source.
+    pub fields: Option<&'a HashMap<usize, String>>,
+}
+
+/// Breaks the paragraph into lines that fit `width`.
 /// `on_fill` tells that it is in a filled cell. Lines keep off the `areas`.
 pub fn paragraph(
     p: &Paragraph,
     styles: &Styles,
     width: i32,
     on_fill: bool,
-    label: Option<&Label>,
+    numbers: Numbers,
     areas: &[Area],
     fonts: &mut Fonts,
 ) -> Vec<Line> {
+    let Numbers { label, fields } = numbers;
     let format = styles.layout(p);
     let shown = |format: CharFormat| CharFormat {
         color: format.color.filter(|c| on_fill || readable(*c)),
@@ -251,6 +261,14 @@ pub fn paragraph(
             } => {
                 let format = last.clone();
                 let format = format.unwrap_or_else(|| resolve(&RunFormat::default()));
+                if let Some(number) = fields.and_then(|f| f.get(&source.start)) {
+                    let first = shaped.atoms.len();
+                    shaped.text(number, at, &format, fonts);
+                    // All of it stands for the one character of the object.
+                    shaped.atoms[first..].iter_mut().for_each(|a| a.at = at);
+                    at += inline.len();
+                    continue;
+                }
                 let image = styles.images.get(&source.start);
                 if image.is_some_and(|image| image.float.is_some()) {
                     // It is drawn elsewhere and only the caret stops here, in a line as high as without it.
@@ -665,7 +683,10 @@ impl Shaped {
                 let mut leaders = Vec::new();
                 let mut opportunity = None;
                 while let Some(atom) = self.atoms.get(end) {
-                    if end > begin && breaks.binary_search(&atom.at).is_ok() {
+                    if end > begin
+                        && self.atoms[end - 1].at < atom.at
+                        && breaks.binary_search(&atom.at).is_ok()
+                    {
                         opportunity = Some(end);
                     }
                     let advance = match atom.kind {
@@ -726,6 +747,8 @@ impl Shaped {
                 (None, Align::Left | Align::Justify) => left,
             };
             let stops = atoms.iter().zip(&placed).map(|(a, (x, _))| (a.at, *x));
+            let mut stops: Vec<_> = stops.collect();
+            stops.dedup_by_key(|(at, _)| *at);
             lines.push(Line {
                 range: at(start)..at(end),
                 height,
@@ -736,7 +759,7 @@ impl Shaped {
                 ends_page,
                 label: text_of_label,
                 runs,
-                stops: stops.collect(),
+                stops,
                 end: end_x,
             });
             y = y.saturating_add(skip).saturating_add(height);
@@ -932,7 +955,16 @@ mod tests {
             format,
         };
         let mut fonts = Fonts::new(fontdb::Database::new());
-        paragraph(&p, &Styles::default(), width, false, None, &[], &mut fonts)
+        let numbers = Numbers::default();
+        paragraph(
+            &p,
+            &Styles::default(),
+            width,
+            false,
+            numbers,
+            &[],
+            &mut fonts,
+        )
     }
 
     fn cut<'a>(text: &'a str, lines: &[Line]) -> Vec<&'a str> {
@@ -1024,7 +1056,8 @@ mod tests {
         let starts = |area| {
             let mut fonts = Fonts::new(fontdb::Database::new());
             let styles = Styles::default();
-            let lines = paragraph(&p, &styles, 20000, false, None, &[area], &mut fonts);
+            let numbers = Numbers::default();
+            let lines = paragraph(&p, &styles, 20000, false, numbers, &[area], &mut fonts);
             let place = |l: &Line| (l.skip, l.x(l.range.start), l.range.len());
             lines.iter().map(place).collect::<Vec<_>>()
         };
@@ -1045,7 +1078,7 @@ mod tests {
             &Styles::default(),
             20000,
             false,
-            None,
+            Numbers::default(),
             &areas,
             &mut fonts,
         );
@@ -1109,7 +1142,8 @@ mod tests {
                 widest: false,
             };
             let mut fonts = Fonts::new(fontdb::Database::new());
-            let lines = paragraph(&p, &styles, 20000, false, None, &[area], &mut fonts);
+            let numbers = Numbers::default();
+            let lines = paragraph(&p, &styles, 20000, false, numbers, &[area], &mut fonts);
             lines[0].x(0)
         };
         // Text of 10 pt is 1300 high, and what line spacing adds below it does not count.
@@ -1264,7 +1298,11 @@ mod tests {
             };
             let mut fonts = Fonts::new(fontdb::Database::new());
             let styles = Styles::default();
-            let lines = paragraph(&p, &styles, 6000, false, Some(&label), &[], &mut fonts);
+            let numbers = Numbers {
+                label: Some(&label),
+                fields: None,
+            };
+            let lines = paragraph(&p, &styles, 6000, false, numbers, &[], &mut fonts);
             let starts = lines.iter().map(|l| l.x(l.range.start));
             (lines[0].runs[0].x, starts.collect::<Vec<_>>())
         };
@@ -1380,7 +1418,8 @@ mod tests {
                 ..Styles::default()
             };
             let mut fonts = Fonts::new(fontdb::Database::new());
-            paragraph(&p, &styles, 60000, false, None, &[], &mut fonts)[0].height
+            let numbers = Numbers::default();
+            paragraph(&p, &styles, 60000, false, numbers, &[], &mut fonts)[0].height
         };
         // The image is 10000 high and the text has a size of 1000.
         assert_eq!(height("", Profile::Word), 11000);

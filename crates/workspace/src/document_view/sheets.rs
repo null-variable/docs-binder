@@ -112,6 +112,7 @@ fn objects(document: &Document) -> HashMap<NodeId, Vec<usize>> {
                 kind: OpaqueKind::Object,
             } = inline
                 && !styles.page_breaks.contains(&source.start)
+                && !styles.fields.contains_key(&source.start)
                 && !is_drawn(&source.start)
             {
                 found.entry(p.id).or_default().push(at);

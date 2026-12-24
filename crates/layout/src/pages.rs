@@ -6,11 +6,11 @@ use std::{
 };
 
 use model::{
-    Block, Border, CellAlign, Document, Field, Image, Inline, Label, NodeId, NumberStyle, Origin,
-    Paragraph, Profile, Section, Spot, Styles, Table, Wrap,
+    Block, Border, CellAlign, Document, Field, Image, Inline, Label, NodeId, NumberStyle,
+    OpaqueKind, Origin, Paragraph, Profile, Section, Spot, Styles, Table, Wrap,
 };
 
-use crate::{Area, Line, TWIP, fonts::Fonts, length, paragraph};
+use crate::{Area, Line, Numbers, TWIP, fonts::Fonts, length, paragraph};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Page {
@@ -285,6 +285,8 @@ struct RowBox {
 struct Cached {
     block: Arc<Block>,
     label: Option<Label>,
+    /// The page numbers in it.
+    fields: Vec<String>,
     areas: Vec<Area>,
     lines: Vec<Arc<Line>>,
     round: u64,
@@ -299,6 +301,8 @@ pub struct Cache {
     paragraphs: HashMap<(NodeId, i32), Cached>,
     /// Of the document being laid out. An edit can change those of paragraphs further down.
     labels: HashMap<NodeId, Label>,
+    /// Page numbers in the text, by the start of their object. The next layout starts with them.
+    fields: HashMap<usize, String>,
     round: u64,
 }
 
@@ -332,20 +336,31 @@ impl Cache {
         let Block::Paragraph(p) = &**block else {
             return Vec::new();
         };
+        let fields = p.inlines.iter().filter_map(|inline| match inline {
+            Inline::Opaque { source, .. } => self.fields.get(&source.start).cloned(),
+            Inline::Text { .. } => None,
+        });
+        let fields: Vec<_> = fields.collect();
         if let Some(cached) = self.paragraphs.get_mut(&(p.id, width))
             && cached.block == *block
             && cached.label.as_ref() == self.labels.get(&p.id)
+            && cached.fields == fields
             && cached.areas == areas
         {
             cached.round = self.round;
             return cached.lines.clone();
         }
         let label = self.labels.get(&p.id);
-        let lines = paragraph(p, &self.styles, width, on_fill, label, &areas, fonts);
+        let numbers = Numbers {
+            label,
+            fields: Some(&self.fields),
+        };
+        let lines = paragraph(p, &self.styles, width, on_fill, numbers, &areas, fonts);
         let lines: Vec<_> = lines.into_iter().map(Arc::new).collect();
         let cached = Cached {
             block: block.clone(),
             label: label.cloned(),
+            fields,
             areas,
             lines: lines.clone(),
             round: self.round,
@@ -365,20 +380,18 @@ pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<P
             owners.extend(floats(p, &document.styles).map(|image| (image.id, p.id)));
         }
     }
-    let mut ahead = Vec::new();
     let mut running = RunningText::default();
-    let mut flow = flow(document, fonts, cache, &ahead, &mut running);
-    // Text that makes room for a picture further down can move that picture, too.
-    for _ in 0..4 {
-        let found = flow.reaching_up(&owners, &ahead);
-        if found == ahead {
+    let mut flow = numbered(document, fonts, cache, &owners, &mut running);
+    // Page numbers in the text are known only now, and their width can move the text again.
+    for _ in 0..3 {
+        let found = flow.fields(document);
+        if found == cache.fields {
             break;
         }
-        ahead = found;
-        flow = self::flow(document, fonts, cache, &ahead, &mut running);
+        cache.fields = found;
+        flow = numbered(document, fonts, cache, &owners, &mut running);
     }
     cache.finish();
-    flow.change_pages(document);
     let count = flow.pages.len();
     for (page, shown) in flow.pages.iter_mut().zip(&flow.shown) {
         page.items.sort_by_key(Item::layer);
@@ -388,6 +401,29 @@ pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<P
         page.items = items;
     }
     flow.pages
+}
+
+/// Fills the pages and numbers them. `owners` are the paragraphs of floating pictures.
+fn numbered(
+    document: &Document,
+    fonts: &mut Fonts,
+    cache: &mut Cache,
+    owners: &HashMap<usize, NodeId>,
+    running: &mut RunningText,
+) -> Flow {
+    let mut ahead = Vec::new();
+    let mut flow = flow(document, fonts, cache, &ahead, running);
+    // Text that makes room for a picture further down can move that picture, too.
+    for _ in 0..4 {
+        let found = flow.reaching_up(owners, &ahead);
+        if found == ahead {
+            break;
+        }
+        ahead = found;
+        flow = self::flow(document, fonts, cache, &ahead, running);
+    }
+    flow.change_pages(document);
+    flow
 }
 
 /// Which header and footer a page shows: those of the first page (0), of even (1) or of odd pages (2).
@@ -1227,6 +1263,47 @@ impl Flow {
         }
     }
 
+    /// What the page numbers in the text show, by the start of their object.
+    fn fields(&self, document: &Document) -> HashMap<usize, String> {
+        let styles = &document.styles;
+        let mut out = HashMap::new();
+        if styles.fields.is_empty() {
+            return out;
+        }
+        let mut places: HashMap<NodeId, Vec<(usize, usize, Field)>> = HashMap::new();
+        for p in document.paragraphs() {
+            let mut at = 0;
+            for inline in &p.inlines {
+                if let Inline::Opaque {
+                    source,
+                    kind: OpaqueKind::Object,
+                } = inline
+                    && let Some(field) = styles.fields.get(&source.start)
+                {
+                    let place = (at, source.start, *field);
+                    places.entry(p.id).or_default().push(place);
+                }
+                at += inline.len();
+            }
+        }
+        for (page, shown) in self.pages.iter().zip(&self.shown) {
+            for item in &page.items {
+                let Item::Line { node, line, .. } = item else {
+                    continue;
+                };
+                for (at, start, field) in places.get(node).into_iter().flatten() {
+                    if line.range.contains(at) {
+                        let number = (shown.number, shown.section.numbers);
+                        // Header rows are repeated, and the first copy counts.
+                        out.entry(*start)
+                            .or_insert_with(|| field.show(number, self.pages.len()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn new_page(&mut self, is_overflow: bool) {
         let shown = self.on_page(self.pages.len());
         self.section = shown.section;
@@ -1756,6 +1833,54 @@ mod tests {
             pages.iter().map(has_header).collect::<Vec<_>>(),
             [true, false]
         );
+    }
+
+    #[test]
+    fn text_shows_the_number_of_its_page() {
+        let field = |id, start: usize| {
+            let mut p = text(id, "");
+            p.inlines.push(Inline::Opaque {
+                source: start..start + 1,
+                kind: OpaqueKind::Object,
+            });
+            Arc::new(Block::Paragraph(p))
+        };
+        let mut document = Document {
+            version: 0,
+            blocks: vec![
+                Arc::new(Block::Paragraph(text(1, "a\na\na\na"))),
+                field(2, 50),
+                field(3, 60),
+            ],
+            styles: Arc::new(Styles {
+                fields: [(50, Field::Page(None)), (60, Field::PageCount)].into(),
+                last_section: Section {
+                    first_number: Some(99),
+                    ..section()
+                },
+                ..Styles::default()
+            }),
+        };
+        let mut fonts = Fonts::new(fontdb::Database::new());
+        let mut cache = Cache::default();
+        let mut widths = |document: &Document| -> Vec<(usize, i32)> {
+            let pages = pages(document, &mut fonts, &mut cache);
+            let pages = pages.iter().enumerate();
+            let lines = pages.flat_map(|(i, page)| page.items.iter().map(move |item| (i, item)));
+            lines
+                .filter_map(|(i, item)| match item {
+                    Item::Line { node, line, .. } if node.0 > 1 => {
+                        Some((i, line.x(line.range.end) - line.x(line.range.start)))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        // Page 100 of 2. Each digit is 500 wide.
+        assert_eq!(widths(&document), [(1, 1500), (1, 500)]);
+        // Without the text in front they are on page 99.
+        document.blocks.remove(0);
+        assert_eq!(widths(&document), [(0, 1000), (0, 500)]);
     }
 
     #[test]
