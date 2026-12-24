@@ -389,8 +389,10 @@ pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<P
     flow.pages
 }
 
-/// Which header and footer a page shows: those of the first page (0), of even (1) or of odd pages (2).
+/// Which header and footer a page shows: those of the first page (0), of even (1) or of odd pages (2),
+/// or those of even (3) or odd pages (4) without what the first page hides.
 type Kind = usize;
+const KINDS: usize = 5;
 
 #[derive(Clone, Copy)]
 struct Shown {
@@ -401,7 +403,10 @@ struct Shown {
 
 /// The header and the footer, as places in `Styles::running`.
 fn running(section: &Section, kind: Kind) -> [Option<usize>; 2] {
-    [section.headers, section.footers].map(|r| [r.first, r.even, r.odd][kind])
+    let [header, footer] =
+        [section.headers, section.footers].map(|r| [r.first, r.even, r.odd, r.even, r.odd][kind]);
+    let hides = section.hides_first.map(|hides| hides && kind > 2);
+    [header.filter(|_| !hides[0]), footer.filter(|_| !hides[1])]
 }
 
 fn text_width(s: &Section) -> i32 {
@@ -457,8 +462,8 @@ impl RunningText {
     }
 
     /// The section as it is on each kind of page, where high headers and footers take room from the text.
-    fn setups(&mut self, section: Section, styles: &Styles, fonts: &mut Fonts) -> [Section; 3] {
-        [0, 1, 2].map(|kind| {
+    fn setups(&mut self, section: Section, styles: &Styles, fonts: &mut Fonts) -> [Section; KINDS] {
+        std::array::from_fn(|kind| {
             let mut out = section;
             let sides = [
                 (&mut out.top, section.header),
@@ -1064,7 +1069,7 @@ struct Flow {
     ahead: Vec<Taken>,
     drawn: Vec<Taken>,
     /// The section on each kind of page.
-    setups: [Section; 3],
+    setups: [Section; KINDS],
     /// The first page of the section and its number.
     first: (usize, u32),
     /// What each page shows around its text.
@@ -1085,7 +1090,7 @@ struct Flow {
 }
 
 impl Flow {
-    fn new(setups: [Section; 3], ahead: Vec<Taken>) -> Self {
+    fn new(setups: [Section; KINDS], ahead: Vec<Taken>) -> Self {
         let mut flow = Self {
             pages: Vec::new(),
             ahead,
@@ -1109,10 +1114,12 @@ impl Flow {
     fn on_page(&self, page: usize) -> Shown {
         let (first, number) = self.first;
         let number = number.saturating_add(page.saturating_sub(first) as u32);
-        let kind = match page == first && self.setups[0].has_first {
-            true => 0,
-            false if number.is_multiple_of(2) => 1,
-            false => 2,
+        let is_first = page == first;
+        let by_number = if number.is_multiple_of(2) { 1 } else { 2 };
+        let kind = match self.setups[0] {
+            s if is_first && s.has_first => 0,
+            s if is_first && s.hides_first != [false; 2] => by_number + 2,
+            _ => by_number,
         };
         Shown {
             section: self.setups[kind],
@@ -1138,7 +1145,7 @@ impl Flow {
         self.is_overflow = is_overflow;
     }
 
-    fn enter(&mut self, setups: [Section; 3]) {
+    fn enter(&mut self, setups: [Section; KINDS]) {
         let section = &setups[0];
         let size = |s: &Section| (s.width, s.height);
         let goes_on = section.continuous && size(section) == size(&self.section);
@@ -1546,6 +1553,31 @@ mod tests {
     fn nodes(pages: &[Vec<(u64, i32)>]) -> Vec<Vec<u64>> {
         let page = |p: &Vec<(u64, i32)>| p.iter().map(|(node, _)| *node).collect();
         pages.iter().map(page).collect()
+    }
+
+    #[test]
+    fn a_first_page_that_hides_its_footer_keeps_the_header_of_its_number() {
+        let sides = |even, odd| model::Running {
+            first: None,
+            even: Some(even),
+            odd: Some(odd),
+        };
+        let hiding = Section {
+            headers: sides(0, 1),
+            footers: sides(2, 3),
+            hides_first: [false, true],
+            ..section()
+        };
+        let shown = |flow: &Flow, page| {
+            let shown = flow.on_page(page);
+            running(&shown.section, shown.kind)
+        };
+        let mut flow = Flow::new([section(); KINDS], Vec::new());
+        // The section goes on counting, so it starts on page 2.
+        flow.enter([hiding; KINDS]);
+        assert_eq!(shown(&flow, 1), [Some(0), None]);
+        assert_eq!(shown(&flow, 2), [Some(1), Some(3)]);
+        assert_eq!(shown(&flow, 3), [Some(0), Some(2)]);
     }
 
     #[test]

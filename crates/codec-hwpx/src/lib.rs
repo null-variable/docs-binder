@@ -179,7 +179,6 @@ impl Hwpx {
             },
             sources: Sources::default(),
             page: Section::default(),
-            hides_first: [false; 2],
             has_own: [[false; 2]; 2],
             running: Vec::new(),
             plain: Styles::default(),
@@ -277,8 +276,6 @@ struct Reader<'a> {
     sources: Sources,
     /// Page setup that was read last.
     page: Section,
-    /// The first page of the section shows no header or no footer.
-    hides_first: [bool; 2],
     /// Whether the section has set its header and its footer, each for even and odd pages.
     has_own: [[bool; 2]; 2],
     /// Headers and footers read so far.
@@ -322,31 +319,14 @@ impl Reader<'_> {
                 setup = self.setup.take();
             }
             if ends_section {
-                self.styles.sections.insert(start, self.finished_page());
+                self.styles.sections.insert(start, self.page);
             }
             blocks.extend(new);
         }
         if is_last {
-            self.styles.last_section = self.finished_page();
+            self.styles.last_section = self.page;
         }
         Ok(setup)
-    }
-
-    /// The page setup with what its first page shows, which is known at the end of the section.
-    fn finished_page(&self) -> Section {
-        let mut page = self.page;
-        // shortcut: a first page that goes on counting is taken as odd, look at its number when a document shows it
-        let is_even = page.first_number.is_some_and(|n| n.is_multiple_of(2));
-        let sides = [&mut page.headers, &mut page.footers];
-        for (running, hides) in sides.into_iter().zip(self.hides_first) {
-            running.first = match (hides, is_even) {
-                (true, _) => None,
-                (false, true) => running.even,
-                (false, false) => running.odd,
-            };
-        }
-        page.has_first = self.hides_first != [false; 2];
-        page
     }
 
     /// Reads a header (0) or a footer (1).
@@ -617,7 +597,7 @@ impl Reader<'_> {
                     };
                     let shown = self::child(child, "visibility");
                     for (i, name) in ["hideFirstHeader", "hideFirstFooter"].iter().enumerate() {
-                        self.hides_first[i] = number(self.xml, shown, name)? == Some(1);
+                        self.page.hides_first[i] = number(self.xml, shown, name)? == Some(1);
                     }
                     let outline = child.attr(self.xml, "outlineShapeIDRef")?;
                     self.outline = outline.unwrap_or_default();
@@ -1222,18 +1202,15 @@ mod tests {
         let some = |text: &str| Some(text.to_owned());
         let section = d.styles.sections.values().next().unwrap();
         assert_eq!(all(section.headers), [None, some("짝"), some("홀")]);
-        assert_eq!(
-            all(section.footers),
-            [some("iv/9"), some("iv/9"), some("iv/9")]
-        );
-        assert!(section.has_first);
+        assert_eq!(all(section.footers), [None, some("iv/9"), some("iv/9")]);
+        assert_eq!(section.hides_first, [true, false]);
         assert_eq!(section.first_number, Some(3));
         assert_eq!(section.numbers, model::NumberStyle::LowerRoman);
         assert_eq!((section.header, section.footer), (1133, 850));
         // The next section goes on with them.
         let last = d.styles.last_section;
-        assert_eq!(all(last.headers), [some("홀"), some("짝"), some("홀")]);
-        assert_eq!((last.has_first, last.first_number), (false, None));
+        assert_eq!(all(last.headers), [None, some("짝"), some("홀")]);
+        assert_eq!((last.hides_first, last.first_number), ([false; 2], None));
 
         let node = d.paragraphs()[0].id;
         d.apply(Op::ReplaceText {

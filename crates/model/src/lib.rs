@@ -192,6 +192,8 @@ pub struct Section {
     pub overlaps: [bool; 2],
     /// The first page has its own header and footer.
     pub has_first: bool,
+    /// The first page shows no header or no footer.
+    pub hides_first: [bool; 2],
     /// Number of the first page, unless it goes on counting.
     pub first_number: Option<u32>,
     pub numbers: NumberStyle,
@@ -229,6 +231,7 @@ impl Default for Section {
             footers: Running::default(),
             overlaps: [false; 2],
             has_first: false,
+            hides_first: [false; 2],
             first_number: None,
             numbers: NumberStyle::Decimal,
         }
