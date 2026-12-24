@@ -216,6 +216,9 @@ pub struct PageChange {
     pub hides: [bool; 3],
     /// Number of the page, from which the next ones go on counting.
     pub number: Option<u32>,
+    /// The headers, footers and page numbers from this page to the end of the section. The rest of
+    /// the setup stays as it is.
+    pub section: Option<Section>,
 }
 
 /// A number that depends on the page it is shown on.

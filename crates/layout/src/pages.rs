@@ -402,8 +402,8 @@ struct Shown {
     section: Section,
     kind: Kind,
     number: u32,
-    /// The section sets the number instead of going on counting.
-    is_restart: bool,
+    /// The section starts on the page.
+    is_first: bool,
     /// The header, the footer or the page number is left out.
     hides: [bool; 3],
 }
@@ -1133,7 +1133,7 @@ impl Flow {
             section: self.setups[kind],
             kind,
             number,
-            is_restart: is_first && section.first_number.is_some(),
+            is_first,
             hides: section.hides_first.map(|hides| hides && is_first),
         }
     }
@@ -1153,6 +1153,7 @@ impl Flow {
             }
         }
         let mut numbers = HashMap::new();
+        let mut sections = HashMap::new();
         for (node, change) in &styles.page_changes {
             let Some(page) = starts.get(node) else {
                 continue;
@@ -1163,10 +1164,26 @@ impl Flow {
             if let Some(number) = change.number {
                 numbers.insert(*page, number);
             }
+            if let Some(section) = change.section {
+                sections.insert(*page, section);
+            }
         }
         let mut last = None;
+        let mut around = None;
         for (i, shown) in self.shown.iter_mut().enumerate() {
-            let counted = last.filter(|_| !shown.is_restart);
+            around = around.filter(|_| !shown.is_first);
+            around = sections.get(&i).copied().or(around);
+            if let Some(from) = around {
+                shown.section = Section {
+                    headers: from.headers,
+                    footers: from.footers,
+                    page_numbers: from.page_numbers,
+                    numbers: from.numbers,
+                    ..shown.section
+                };
+            }
+            let is_restart = shown.is_first && shown.section.first_number.is_some();
+            let counted = last.filter(|_| !is_restart);
             let counted = counted.map(|n: u32| n.saturating_add(1));
             shown.number = numbers.get(&i).copied().or(counted).unwrap_or(shown.number);
             if shown.kind != 0 {
@@ -1621,6 +1638,11 @@ mod tests {
         let change = model::PageChange {
             hides: [true, false, true],
             number: Some(8),
+            section: Some(Section {
+                headers: sides(3, 3),
+                footers: sides(0, 0),
+                ..section()
+            }),
         };
         let document = Document {
             version: 0,
@@ -1654,7 +1676,7 @@ mod tests {
         };
         // Pages 2, 8 and 9.
         let shown: Vec<_> = pages.iter().map(lengths).collect();
-        assert_eq!(shown, [vec![2, 4], vec![1], vec![3, 1, 4]]);
+        assert_eq!(shown, [vec![2, 4], vec![1], vec![4, 1]]);
     }
 
     #[test]

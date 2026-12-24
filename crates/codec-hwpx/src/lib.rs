@@ -179,7 +179,6 @@ impl Hwpx {
             },
             sources: Sources::default(),
             page: Section::default(),
-            has_own: [[false; 2]; 2],
             running: Vec::new(),
             plain: Styles::default(),
             is_running: false,
@@ -277,8 +276,6 @@ struct Reader<'a> {
     sources: Sources,
     /// Page setup that was read last.
     page: Section,
-    /// Whether the section has set its header and its footer, each for even and odd pages.
-    has_own: [[bool; 2]; 2],
     /// Headers and footers read so far.
     running: Vec<Arc<Document>>,
     /// The styles without anything that belongs to a place in the text.
@@ -310,11 +307,14 @@ impl Reader<'_> {
         let paragraphs = root.children.iter().filter(|c| local(c) == "p");
         let paragraphs: Vec<_> = paragraphs.collect();
         let mut setup = None;
-        self.has_own = Default::default();
+        let mut page = self.page;
         for (i, p) in paragraphs.iter().enumerate() {
             let ends_section = !is_last && i + 1 == paragraphs.len();
             self.setup = None;
             let new = self.paragraph(p, root.content.start, ends_section)?;
+            if i == 0 {
+                page = self.page;
+            }
             let start = p.span.start;
             let is_kept =
                 |b: &Arc<Block>| matches!(&**b, Block::Paragraph(p) if p.source.start == start);
@@ -322,18 +322,17 @@ impl Reader<'_> {
                 setup = self.setup.take();
             }
             if ends_section {
-                self.styles.sections.insert(start, self.page);
+                self.styles.sections.insert(start, page);
             }
             blocks.extend(new);
         }
         if is_last {
-            self.styles.last_section = self.page;
+            self.styles.last_section = page;
         }
         Ok(setup)
     }
 
-    /// Reads a header (0) or a footer (1).
-    // shortcut: the first one of a section stands on all its pages, change it by page when a document has several
+    /// Reads a header (0) or a footer (1), which stands from its page on until another is set.
     // shortcut: headers stand at the top of their room and footers at the bottom, read `vertAlign` when a document sets another
     fn running(&mut self, e: &Element, side: usize) -> Result<(), HwpxError> {
         let Some(list) = child(e, "subList") else {
@@ -362,18 +361,17 @@ impl Reader<'_> {
             0 => &mut self.page.headers,
             _ => &mut self.page.footers,
         };
-        let own = &mut self.has_own[side];
-        if kind.as_deref() != Some("ODD") && !std::mem::replace(&mut own[0], true) {
+        if kind.as_deref() != Some("ODD") {
             running.even = Some(place);
         }
-        if kind.as_deref() != Some("EVEN") && !std::mem::replace(&mut own[1], true) {
+        if kind.as_deref() != Some("EVEN") {
             running.odd = Some(place);
         }
+        self.change.section = Some(self.page);
         Ok(())
     }
 
-    /// Reads the page number that stands on every page without a header or a footer.
-    // shortcut: the last one of a section stands on all its pages, change it by page when a document has several
+    /// Reads the page number that stands on pages without a header or a footer, from its page on.
     // shortcut: it stands where the header or the footer does, compare with Hangul when a sample shows its place
     fn page_number(&mut self, e: &Element) -> Result<(), HwpxError> {
         let place = e.attr(self.xml, "pos")?.unwrap_or_default();
@@ -385,7 +383,10 @@ impl Reader<'_> {
             "TOP_RIGHT" | "BOTTOM_RIGHT" => [Align::Right; 2],
             "OUTSIDE_TOP" | "OUTSIDE_BOTTOM" => [Align::Left, Align::Right],
             "INSIDE_TOP" | "INSIDE_BOTTOM" => [Align::Right, Align::Left],
-            _ => return Ok(()),
+            _ => {
+                self.change.section = Some(self.page);
+                return Ok(());
+            }
         };
         self.page.numbers = number_style(e.attr(self.xml, "formatType")?.as_deref());
         let side = e.attr(self.xml, "sideChar")?.unwrap_or_default();
@@ -433,6 +434,7 @@ impl Reader<'_> {
         let first = None;
         let is_bottom = place.contains("BOTTOM");
         self.page.page_numbers[usize::from(is_bottom)] = Running { first, even, odd };
+        self.change.section = Some(self.page);
         Ok(())
     }
 
@@ -443,7 +445,7 @@ impl Reader<'_> {
         }
         Ok(match number.attr(self.xml, "numType")?.as_deref() {
             Some("PAGE") => {
-                // shortcut: the last number decides the style for the section, keep it by field when a document mixes them
+                // shortcut: the last number decides the style for the page, keep it by field when a document mixes them
                 let format = child(number, "autoNumFormat");
                 let style = format.map(|f| f.attr(self.xml, "type")).transpose()?;
                 self.page.numbers = number_style(style.flatten().as_deref());
@@ -1329,6 +1331,34 @@ mod tests {
     }
 
     #[test]
+    fn headers_change_from_their_page_on() {
+        let header = |text: &str| {
+            let text = p(&format!("<hp:t>{text}</hp:t>"));
+            format!(
+                r#"<hp:ctrl><hp:header applyPageType="BOTH"><hp:subList>{text}</hp:subList></hp:header></hp:ctrl>"#
+            )
+        };
+        let number = r#"<hp:ctrl><hp:pageNum pos="BOTTOM_CENTER" formatType="DIGIT"/></hp:ctrl>"#;
+        let first = [
+            p(&format!("{SETUP}{}<hp:t>a</hp:t>", header("A"))),
+            p(&format!("{}{number}<hp:t>b</hp:t>", header("B"))),
+        ];
+        let second = p(&format!("{SETUP}<hp:t>c</hp:t>"));
+        let file = Hwpx::open(file(&[&first.concat(), &second], "")).unwrap();
+        let d = file.document();
+        let look = |s: &Section| {
+            let header = s.headers.odd.map(|place| texts(&d.styles.running[place]));
+            (header.unwrap().concat(), s.page_numbers[1].odd.is_some())
+        };
+        let section = d.styles.sections.values().next().unwrap();
+        assert_eq!(look(section), ("A".into(), false));
+        let change = d.styles.page_changes[&d.paragraphs()[1].id];
+        assert_eq!(look(&change.section.unwrap()), ("B".into(), true));
+        // The next section goes on with the last ones.
+        assert_eq!(look(&d.styles.last_section), ("B".into(), true));
+    }
+
+    #[test]
     fn reads_page_numbers() {
         let number = r#"<hp:ctrl><hp:pageNum pos="OUTSIDE_BOTTOM" formatType="ROMAN_SMALL" sideChar="-"/></hp:ctrl>"#;
         let first = p(&format!("{SETUP}{number}<hp:t>x</hp:t>"));
@@ -1373,7 +1403,11 @@ mod tests {
         let Block::Table(table) = &*d.blocks[1] else {
             panic!("no table");
         };
-        let change = |hides, number| PageChange { hides, number };
+        let change = |hides, number| PageChange {
+            hides,
+            number,
+            section: None,
+        };
         let changes = &d.styles.page_changes;
         let first = d.paragraphs()[0].id;
         assert_eq!(changes[&first], change([false; 3], Some(7)));
