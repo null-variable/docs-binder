@@ -11,9 +11,9 @@ use codec_opc::{
 };
 use header::{Formats, Header, local, number_style, opening, with_attribute};
 use model::{
-    Block, Cell, CellAlign, CellMargins, CharFormat, Document, Field, Float, Image, Inline,
+    Align, Block, Cell, CellAlign, CellMargins, CharFormat, Document, Field, Float, Image, Inline,
     ListItem, NodeId, OBJECT, OpaqueKind, Origin, PageChange, Paragraph, ParagraphFormat, Profile,
-    Row, RunFormat, Section, Spot, Styles, Table, Wrap,
+    Row, RunFormat, Running, Section, Spot, Styles, Table, Wrap,
 };
 use quick_xml::escape::partial_escape;
 
@@ -372,6 +372,70 @@ impl Reader<'_> {
         Ok(())
     }
 
+    /// Reads the page number that stands on every page without a header or a footer.
+    // shortcut: the last one of a section stands on all its pages, change it by page when a document has several
+    // shortcut: it stands where the header or the footer does, compare with Hangul when a sample shows its place
+    fn page_number(&mut self, e: &Element) -> Result<(), HwpxError> {
+        let place = e.attr(self.xml, "pos")?.unwrap_or_default();
+        self.page.page_numbers = Default::default();
+        // Even and odd pages.
+        let aligns = match place.as_str() {
+            "TOP_LEFT" | "BOTTOM_LEFT" => [Align::Left; 2],
+            "TOP_CENTER" | "BOTTOM_CENTER" => [Align::Center; 2],
+            "TOP_RIGHT" | "BOTTOM_RIGHT" => [Align::Right; 2],
+            "OUTSIDE_TOP" | "OUTSIDE_BOTTOM" => [Align::Left, Align::Right],
+            "INSIDE_TOP" | "INSIDE_BOTTOM" => [Align::Right, Align::Left],
+            _ => return Ok(()),
+        };
+        self.page.numbers = number_style(e.attr(self.xml, "formatType")?.as_deref());
+        let side = e.attr(self.xml, "sideChar")?.unwrap_or_default();
+        let (before, after) = match side.trim() {
+            "" => Default::default(),
+            side => (format!("{side} "), format!(" {side}")),
+        };
+        let source = e.span.clone();
+        let text = |text: String| Inline::Text {
+            text,
+            format: RunFormat::default(),
+        };
+        let mark = |kind| Inline::Opaque {
+            source: source.clone(),
+            kind,
+        };
+        let [even, odd] = aligns.map(|align| {
+            let paragraph = Paragraph {
+                id: self.id(),
+                style: self.header.page_number.clone(),
+                inlines: vec![
+                    text(before.clone()),
+                    mark(OpaqueKind::Open),
+                    text("1".into()),
+                    mark(OpaqueKind::Close),
+                    text(after.clone()),
+                ],
+                source: source.clone(),
+                parent: source.start,
+                ends_section: false,
+                format: ParagraphFormat {
+                    align: Some(align),
+                    ..ParagraphFormat::default()
+                },
+            };
+            let mut styles = self.plain.clone();
+            styles.fields.insert(source.start, Field::Page);
+            self.running.push(Arc::new(Document {
+                version: 0,
+                blocks: vec![Arc::new(Block::Paragraph(paragraph))],
+                styles: Arc::new(styles),
+            }));
+            Some(self.running.len() - 1)
+        });
+        let first = None;
+        let is_bottom = place.contains("BOTTOM");
+        self.page.page_numbers[usize::from(is_bottom)] = Running { first, even, odd };
+        Ok(())
+    }
+
     /// The page number or count that a control of a header or a footer shows.
     fn field(&mut self, number: &Element) -> Result<Option<Field>, HwpxError> {
         if !self.is_running {
@@ -605,11 +669,15 @@ impl Reader<'_> {
                     self.page = Section {
                         headers: self.page.headers,
                         footers: self.page.footers,
+                        page_numbers: self.page.page_numbers,
                         numbers: self.page.numbers,
                         ..page(self.xml, child)?
                     };
                     let shown = self::child(child, "visibility");
-                    for (i, name) in ["hideFirstHeader", "hideFirstFooter"].iter().enumerate() {
+                    for (i, name) in ["hideFirstHeader", "hideFirstFooter", "hideFirstPageNum"]
+                        .iter()
+                        .enumerate()
+                    {
                         self.page.hides_first[i] = number(self.xml, shown, name)? == Some(1);
                     }
                     let outline = child.attr(self.xml, "outlineShapeIDRef")?;
@@ -661,8 +729,15 @@ impl Reader<'_> {
                         }
                         None => OpaqueKind::Object,
                     },
+                    "pageNum" => {
+                        self.page_number(&child.children[0])?;
+                        OpaqueKind::Hidden
+                    }
                     "pageHiding" => {
-                        for (i, name) in ["hideHeader", "hideFooter"].iter().enumerate() {
+                        for (i, name) in ["hideHeader", "hideFooter", "hidePageNum"]
+                            .iter()
+                            .enumerate()
+                        {
                             let hides = number(self.xml, child.children.first(), name)?;
                             self.change.hides[i] |= hides == Some(1);
                         }
@@ -1127,7 +1202,7 @@ impl Writer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use model::{Align, Gap, LineSpacing, Op};
+    use model::{Gap, LineSpacing, Op};
     use std::io::{Cursor, Write};
     use zip::{ZipWriter, write::SimpleFileOptions};
 
@@ -1230,14 +1305,14 @@ mod tests {
         let section = d.styles.sections.values().next().unwrap();
         assert_eq!(all(section.headers), [None, some("짝"), some("홀")]);
         assert_eq!(all(section.footers), [None, some("iv/9"), some("iv/9")]);
-        assert_eq!(section.hides_first, [true, false]);
+        assert_eq!(section.hides_first, [true, false, false]);
         assert_eq!(section.first_number, Some(3));
         assert_eq!(section.numbers, model::NumberStyle::LowerRoman);
         assert_eq!((section.header, section.footer), (1133, 850));
         // The next section goes on with them.
         let last = d.styles.last_section;
         assert_eq!(all(last.headers), [None, some("짝"), some("홀")]);
-        assert_eq!((last.hides_first, last.first_number), ([false; 2], None));
+        assert_eq!((last.hides_first, last.first_number), ([false; 3], None));
 
         let node = d.paragraphs()[0].id;
         d.apply(Op::ReplaceText {
@@ -1251,6 +1326,32 @@ mod tests {
         for part in &first[1..4] {
             assert!(saved.xml.contains(part));
         }
+    }
+
+    #[test]
+    fn reads_page_numbers() {
+        let number = r#"<hp:ctrl><hp:pageNum pos="OUTSIDE_BOTTOM" formatType="ROMAN_SMALL" sideChar="-"/></hp:ctrl>"#;
+        let first = p(&format!("{SETUP}{number}<hp:t>x</hp:t>"));
+        let off = r#"<hp:ctrl><hp:pageNum pos="NONE"/></hp:ctrl>"#;
+        let last = p(&format!("{SETUP}{off}<hp:t>z</hp:t>"));
+        let second = p(&format!("{SETUP}<hp:t>y</hp:t>"));
+        let file = Hwpx::open(file(&[&first, &second, &last], "")).unwrap();
+        let styles = &file.document().styles;
+        let shown = |place: Option<usize>| {
+            let d = &styles.running[place?];
+            let align = d.styles.layout(d.paragraphs()[0]).align;
+            Some((texts(&d.with_fields("iv", "9")).concat(), align.unwrap()))
+        };
+        // The second section goes on with them, the last one turns them off.
+        assert_eq!(styles.sections.len(), 2);
+        for section in styles.sections.values() {
+            let [top, bottom] = section.page_numbers;
+            assert_eq!(top, Running::default());
+            assert_eq!(shown(bottom.even), Some(("- iv -".into(), Align::Left)));
+            assert_eq!(shown(bottom.odd), Some(("- iv -".into(), Align::Right)));
+            assert_eq!(section.numbers, model::NumberStyle::LowerRoman);
+        }
+        assert_eq!(styles.last_section.page_numbers, [Running::default(); 2]);
     }
 
     #[test]
@@ -1275,8 +1376,8 @@ mod tests {
         let change = |hides, number| PageChange { hides, number };
         let changes = &d.styles.page_changes;
         let first = d.paragraphs()[0].id;
-        assert_eq!(changes[&first], change([false; 2], Some(7)));
-        assert_eq!(changes[&table.id], change([true, false], None));
+        assert_eq!(changes[&first], change([false; 3], Some(7)));
+        assert_eq!(changes[&table.id], change([true, false, true], None));
     }
 
     #[test]

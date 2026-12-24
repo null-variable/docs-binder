@@ -192,8 +192,10 @@ pub struct Section {
     pub overlaps: [bool; 2],
     /// The first page has its own header and footer.
     pub has_first: bool,
-    /// The first page shows no header or no footer.
-    pub hides_first: [bool; 2],
+    /// Page numbers that stand next to the header and the footer, set apart from their text.
+    pub page_numbers: [Running; 2],
+    /// The first page shows no header, no footer or no page number.
+    pub hides_first: [bool; 3],
     /// Number of the first page, unless it goes on counting.
     pub first_number: Option<u32>,
     pub numbers: NumberStyle,
@@ -210,8 +212,8 @@ pub struct Running {
 /// What a block changes about the page it starts on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PageChange {
-    /// The page shows no header or no footer.
-    pub hides: [bool; 2],
+    /// The page shows no header, no footer or no page number.
+    pub hides: [bool; 3],
     /// Number of the page, from which the next ones go on counting.
     pub number: Option<u32>,
 }
@@ -240,7 +242,8 @@ impl Default for Section {
             footers: Running::default(),
             overlaps: [false; 2],
             has_first: false,
-            hides_first: [false; 2],
+            page_numbers: [Running::default(); 2],
+            hides_first: [false; 3],
             first_number: None,
             numbers: NumberStyle::Decimal,
         }

@@ -26,6 +26,8 @@ pub struct Header {
     pub lists: BTreeMap<u32, List>,
     /// Character format of each style.
     pub styles: BTreeMap<String, String>,
+    /// The style that Hangul gives page numbers.
+    pub page_number: Option<String>,
     /// Lines and background of table cells.
     pub fills: BTreeMap<String, (CellBorders, Option<u32>)>,
 }
@@ -129,7 +131,11 @@ impl Header {
             }
         }
         let mut styles = BTreeMap::new();
+        let mut page_number = None;
         for (id, e) in entries(&xml, &root, "styles")? {
+            if e.attr(&xml, "engName")?.as_deref() == Some("Page Number") {
+                page_number = Some(id.clone());
+            }
             if let Some(char) = e.attr(&xml, "charPrIDRef")? {
                 styles.insert(id, char);
             }
@@ -145,6 +151,7 @@ impl Header {
             list_ids,
             lists,
             styles,
+            page_number,
             fills,
             xml,
         })

@@ -404,8 +404,8 @@ struct Shown {
     number: u32,
     /// The section sets the number instead of going on counting.
     is_restart: bool,
-    /// The header or the footer is left out.
-    hides: [bool; 2],
+    /// The header, the footer or the page number is left out.
+    hides: [bool; 3],
 }
 
 /// The header and the footer, as places in `Styles::running`.
@@ -501,13 +501,15 @@ impl RunningText {
         let (width, height) = (s.width as i32 * TWIP, s.height as i32 * TWIP);
         let mut items = Vec::new();
         let mut lines = Vec::new();
-        for (i, place) in running(s, shown.kind).into_iter().enumerate() {
-            let Some(place) = place.filter(|_| !shown.hides[i]) else {
+        let numbers = s.page_numbers.map(|r| [r.first, r.even, r.odd][shown.kind]);
+        let places = running(s, shown.kind).into_iter().chain(numbers);
+        for (i, place) in places.enumerate() {
+            let Some(place) = place.filter(|_| !shown.hides[i.min(2)]) else {
                 continue;
             };
             let number = s.numbers.show(shown.number);
             let (found, room) = self.lay_out(place, text_width(s), number, count, styles, fonts);
-            let y = match i {
+            let y = match i % 2 {
                 0 => s.header as i32 * TWIP,
                 _ => (height - s.footer as i32 * TWIP).saturating_sub(room),
             };
@@ -1617,7 +1619,7 @@ mod tests {
             odd: Some(odd),
         };
         let change = model::PageChange {
-            hides: [true, false],
+            hides: [true, false, true],
             number: Some(8),
         };
         let document = Document {
@@ -1626,12 +1628,13 @@ mod tests {
                 .map(|id| Arc::new(Block::Paragraph(text(id, "a"))))
                 .collect(),
             styles: Arc::new(Styles {
-                running: vec![part("f"), part("ev"), part("odd")],
+                running: vec![part("f"), part("ev"), part("odd"), part("page")],
                 last_section: Section {
                     headers: sides(1, 2),
                     footers: sides(0, 0),
                     overlaps: [true; 2],
-                    hides_first: [false, true],
+                    page_numbers: [model::Running::default(), sides(3, 3)],
+                    hides_first: [false, true, false],
                     first_number: Some(2),
                     ..section()
                 },
@@ -1651,7 +1654,7 @@ mod tests {
         };
         // Pages 2, 8 and 9.
         let shown: Vec<_> = pages.iter().map(lengths).collect();
-        assert_eq!(shown, [vec![2], vec![1], vec![3, 1]]);
+        assert_eq!(shown, [vec![2, 4], vec![1], vec![3, 1, 4]]);
     }
 
     #[test]
