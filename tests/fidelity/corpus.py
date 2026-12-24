@@ -269,6 +269,7 @@ TYPES = f"""<Types xmlns="http://schemas.openxmlformats.org/package/2006/content
 <Default Extension="png" ContentType="image/png"/>
 <Override PartName="/word/document.xml" ContentType="{WORD}.document.main+xml"/>
 <Override PartName="/word/styles.xml" ContentType="{WORD}.styles+xml"/>
+<Override PartName="/word/settings.xml" ContentType="{WORD}.settings+xml"/>
 <Override PartName="/word/numbering.xml" ContentType="{WORD}.numbering+xml"/></Types>"""
 
 
@@ -287,8 +288,10 @@ for name, content in FILES.items():
     with zipfile.ZipFile(folder / f"{name}.docx", "w", zipfile.ZIP_DEFLATED) as file:
         file.writestr("[Content_Types].xml", TYPES)
         file.writestr("_rels/.rels", relations(officeDocument="word/document.xml"))
-        file.writestr("word/_rels/document.xml.rels", relations(styles="styles.xml", numbering="numbering.xml", image="image.png"))
+        file.writestr("word/_rels/document.xml.rels", relations(styles="styles.xml", settings="settings.xml", numbering="numbering.xml", image="image.png"))
         file.writestr("word/styles.xml", styles)
+        # Without it LibreOffice has default tabs of 709 twips instead of the 720 of the DOCX standard.
+        file.writestr("word/settings.xml", f'<w:settings xmlns:w="{W}"><w:defaultTabStop w:val="720"/></w:settings>')
         file.writestr("word/numbering.xml", NUMBERING)
         file.writestr("word/image.png", png(80, 40))
         file.writestr("word/document.xml", f'<w:document xmlns:w="{W}"><w:body>{body}{section(page)}</w:body></w:document>')
