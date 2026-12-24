@@ -332,6 +332,17 @@ pub struct Shape {
     pub text: Option<Arc<Document>>,
     pub align: CellAlign,
     pub margins: CellMargins,
+    /// What a group consists of, from back to front.
+    pub parts: Vec<Part>,
+}
+
+/// A picture or shape in a group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    /// Twips from the left and top edge of the group.
+    pub x: i32,
+    pub y: i32,
+    pub image: Arc<Image>,
 }
 
 /// A picture that stands in the text like a character, unless it floats.

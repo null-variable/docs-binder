@@ -140,7 +140,7 @@ fn brush(data: &[u8]) -> String {
     format!("<hc:fillBrush>{out}</hc:fillBrush>")
 }
 
-/// How a picture was moved, scaled and turned.
+/// How an object was moved, scaled and turned.
 fn matrices(data: &[u8]) -> String {
     let matrix = |name: &str, at: usize| {
         let mut out = format!("<hc:{name}");
@@ -155,12 +155,17 @@ fn matrices(data: &[u8]) -> String {
         }
         out + "/>"
     };
-    if data.len() < 52 + 3 * 48 {
+    let pairs = data.get(96..).unwrap_or_default().len() / 96;
+    let pairs = pairs.min(u16_at(data, 46).into());
+    if pairs == 0 {
         return String::new();
     }
-    let (moved, scaled) = (matrix("transMatrix", 52), matrix("scaMatrix", 100));
-    let turned = matrix("rotMatrix", 148);
-    format!("<hp:renderingInfo>{moved}{scaled}{turned}</hp:renderingInfo>")
+    let mut all = matrix("transMatrix", 48);
+    for at in (0..pairs).map(|i| 96 + 96 * i) {
+        all += &matrix("scaMatrix", at);
+        all += &matrix("rotMatrix", at + 48);
+    }
+    format!("<hp:renderingInfo>{all}</hp:renderingInfo>")
 }
 
 // shortcut: columns of different widths become equal ones, write their widths when the layout has columns
@@ -391,7 +396,7 @@ impl Converter {
             b"secd" => out.push_str(&page_setup(control)),
             b"cold" => out.push_str(&columns(data)),
             b"tbl " => self.table(control, out)?,
-            b"gso " => self.shape(control, out)?,
+            b"gso " => self.drawing(control, out)?,
             id @ (b"head" | b"foot") => {
                 let name = if id == b"head" { "header" } else { "footer" };
                 let pages = self::name(&["BOTH", "EVEN", "ODD"], flags & 3);
@@ -626,44 +631,101 @@ impl Converter {
         Ok(())
     }
 
-    // shortcut: groups, arcs and other objects are left out, write them when the HWPX codec reads them
-    fn shape(&mut self, control: &Record, out: &mut String) -> Result<(), HwpError> {
+    fn drawing(&mut self, control: &Record, out: &mut String) -> Result<(), HwpError> {
         let all = &control.children;
-        let found = all.iter().position(|r| r.tag == SHAPE).and_then(|at| {
-            let kind = match &control_id(all[at].data) {
-                b"$rec" => ("rect", 63),
-                b"$ell" => ("ellipse", 64),
-                b"$lin" => ("line", 62),
-                b"$pol" => ("polygon", 66),
-                b"$cur" => ("curve", 67),
-                _ => return None,
-            };
-            Some((at, kind.0, all[at].child(kind.1)?.data))
-        });
-        let Some((at, kind, points)) = found else {
-            return self.picture(control, out);
+        let Some(at) = all.iter().position(|r| r.tag == SHAPE) else {
+            self.left_out += 1;
+            return Ok(());
         };
-        let (shape, inner) = (all[at].data, &all[at].children);
-        let [width, height, now_width, now_height] = [20, 24, 28, 32].map(|at| u32_at(shape, at));
-        let [mirrored, upside_down] = [0, 1].map(|bit| flag(u32_at(shape, 36), bit));
+        let mut tail = placement(control.data);
+        self.caption(&all[..at], &mut tail)?;
+        // The id stands there twice, but only once in the parts of a group.
+        let data = all[at].data.get(4..).unwrap_or_default();
+        self.object(&all[at], data, 0, &wrap(control.data), &tail, out)
+    }
+
+    /// Writes a shape, a picture or a group between its attributes and its place.
+    // shortcut: other objects, such as OLE ones, are left out, write them when the HWPX codec reads them
+    fn object(
+        &mut self,
+        record: &Record,
+        data: &[u8],
+        level: u32,
+        attributes: &str,
+        tail: &str,
+        out: &mut String,
+    ) -> Result<(), HwpError> {
+        let (kind, tag) = match &control_id(data) {
+            b"$con" => ("container", SHAPE),
+            b"$rec" => ("rect", 63),
+            b"$ell" => ("ellipse", 64),
+            b"$lin" => ("line", 62),
+            b"$arc" => ("arc", 65),
+            b"$pol" => ("polygon", 66),
+            b"$cur" => ("curve", 67),
+            _ => ("pic", PICTURE),
+        };
+        let mut content = String::new();
+        let mut more = String::new();
+        if kind == "container" {
+            for part in record.children.iter().filter(|r| r.tag == tag) {
+                let attributes = r#"id="0" zOrder="0" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None""#;
+                self.object(part, part.data, level + 1, attributes, "", &mut content)?;
+            }
+        } else {
+            let own = record.child(tag).map(|r| r.data);
+            let is_written = match own {
+                Some(own) if kind == "pic" => self.picture(own, &mut content),
+                Some(own) => {
+                    self.shape(record, data, (kind, own), &mut content)?;
+                    true
+                }
+                None => false,
+            };
+            if !is_written {
+                self.left_out += 1;
+                return Ok(());
+            }
+            match kind {
+                "pic" => more.push_str(r#" reverse="0""#),
+                "arc" => {
+                    let kinds = ["NORMAL", "PIE", "CHORD"];
+                    let kind = name(&kinds, u8_at(own.unwrap_or_default(), 0).into());
+                    put(&mut more, format_args!(r#" type="{kind}""#));
+                }
+                _ => {}
+            }
+        }
+        let [x, y] = [4, 8].map(|at| i32_at(data, at));
+        let [width, height, now_width, now_height] = [16, 20, 24, 28].map(|at| u32_at(data, at));
+        let [mirrored, upside_down] = [0, 1].map(|bit| flag(u32_at(data, 32), bit));
+        let matrices = matrices(data);
         put(
             out,
             format_args!(
-                r#"<hp:{kind} {} numberingType="PICTURE" href="" groupLevel="0" instid="0"><hp:offset x="0" y="0"/><hp:orgSz width="{width}" height="{height}"/><hp:curSz width="{now_width}" height="{now_height}"/><hp:flip horizontal="{mirrored}" vertical="{upside_down}"/>{}"#,
-                wrap(control.data),
-                matrices(shape)
+                r#"<hp:{kind} {attributes} numberingType="PICTURE" href="" groupLevel="{level}" instid="0"{more}><hp:offset x="{x}" y="{y}"/><hp:orgSz width="{width}" height="{height}"/><hp:curSz width="{now_width}" height="{now_height}"/><hp:flip horizontal="{mirrored}" vertical="{upside_down}"/>{matrices}{content}{tail}</hp:{kind}>"#
             ),
         );
+        Ok(())
+    }
+
+    fn shape(
+        &mut self,
+        record: &Record,
+        data: &[u8],
+        (kind, points): (&str, &[u8]),
+        out: &mut String,
+    ) -> Result<(), HwpError> {
         // The line and the filling stand behind the matrices, of which there may be more pairs.
-        let look = 100 + 96 * usize::from(u16_at(shape, 50));
-        let style = line((u32_at(shape, look + 8) & 0x3F) as u8);
-        let (ink, thick) = (color(u32_at(shape, look)), u32_at(shape, look + 4));
+        let look = 96 + 96 * usize::from(u16_at(data, 46));
+        let style = line((u32_at(data, look + 8) & 0x3F) as u8);
+        let (ink, thick) = (color(u32_at(data, look)), u32_at(data, look + 4));
         put(
             out,
             format_args!(r#"<hp:lineShape color="{ink}" width="{thick}" style="{style}"/>"#),
         );
-        out.push_str(&brush(shape.get(look + 13..).unwrap_or_default()));
-        if let Some((list, paragraphs)) = lists(inner).first() {
+        out.push_str(&brush(data.get(look + 13..).unwrap_or_default()));
+        if let Some((list, paragraphs)) = lists(&record.children).first() {
             let last = u32_at(list.data, 16);
             put(
                 out,
@@ -676,6 +738,7 @@ impl Converter {
         let (skipped, most) = match kind {
             "rect" => (1, 4),
             "line" => (0, 2),
+            "arc" => (1, 3),
             "ellipse" => (0, 0),
             _ => (4, u32_at(points, 0) as usize),
         };
@@ -697,32 +760,23 @@ impl Converter {
                 let name = match (kind, i) {
                     ("line", 0) => "startPt".into(),
                     ("line", _) => "endPt".into(),
+                    ("arc", 0) => "center".into(),
+                    ("arc", i) => format!("ax{i}"),
                     ("rect", i) => format!("pt{i}"),
                     _ => "pt".into(),
                 };
                 put(out, format_args!(r#"<hc:{name} x="{x}" y="{y}"/>"#));
             }
         }
-        out.push_str(&placement(control.data));
-        self.caption(&all[..at], out)?;
-        put(out, format_args!("</hp:{kind}>"));
         Ok(())
     }
 
-    fn picture(&mut self, control: &Record, out: &mut String) -> Result<(), HwpError> {
-        let all = &control.children;
-        let shape = all.iter().position(|r| r.tag == SHAPE);
-        let found = shape.and_then(|at| Some((at, all[at].child(PICTURE)?)));
-        let image = found.and_then(|(at, picture)| {
-            let number = usize::from(u16_at(picture.data, 71)).checked_sub(1)?;
-            Some((at, picture.data, self.images.get(number)?.clone()?))
-        });
-        let Some((at, data, image)) = image else {
-            self.left_out += 1;
-            return Ok(());
+    /// Returns whether the file has the picture.
+    fn picture(&self, data: &[u8], out: &mut String) -> bool {
+        let number = usize::from(u16_at(data, 71)).checked_sub(1);
+        let Some(Some(image)) = number.and_then(|n| self.images.get(n)) else {
+            return false;
         };
-        let shape = all[at].data;
-        let [width, height, now_width, now_height] = [20, 24, 28, 32].map(|at| u32_at(shape, at));
         let [left, top, right, bottom] = [44, 48, 52, 56].map(|at| u32_at(data, at));
         // shortcut: pictures with effects are shown uncropped, read the effects to find the full size behind them
         let full = match u32_at(data, 78) {
@@ -736,19 +790,14 @@ impl Converter {
         let (bright, contrast) = (u8_at(data, 68) as i8, u8_at(data, 69) as i8);
         let effects = ["REAL_PIC", "GRAY_SCALE", "BLACK_WHITE"];
         let effect = name(&effects, u8_at(data, 70).into());
+        let margins = sides("inMargin", data, 60);
         put(
             out,
             format_args!(
-                r#"<hp:pic {} numberingType="PICTURE" href="" groupLevel="0" instid="0" reverse="0"><hp:offset x="0" y="0"/><hp:orgSz width="{width}" height="{height}"/><hp:curSz width="{now_width}" height="{now_height}"/>{}<hp:imgClip left="{left}" right="{right}" top="{top}" bottom="{bottom}"/>{}{full}<hc:img binaryItemIDRef="{image}" bright="{bright}" contrast="{contrast}" effect="{effect}" alpha="0"/>{}"#,
-                wrap(control.data),
-                matrices(shape),
-                sides("inMargin", data, 60),
-                placement(control.data)
+                r#"<hp:imgClip left="{left}" right="{right}" top="{top}" bottom="{bottom}"/>{margins}{full}<hc:img binaryItemIDRef="{image}" bright="{bright}" contrast="{contrast}" effect="{effect}" alpha="0"/>"#
             ),
         );
-        self.caption(&all[..at], out)?;
-        out.push_str("</hp:pic>");
-        Ok(())
+        true
     }
 }
 

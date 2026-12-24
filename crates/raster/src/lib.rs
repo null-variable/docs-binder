@@ -650,6 +650,7 @@ mod tests {
             text: None,
             align: model::CellAlign::Top,
             margins: Default::default(),
+            parts: Vec::new(),
         };
         let image = model::Image {
             id: 5,

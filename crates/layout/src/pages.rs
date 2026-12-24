@@ -679,14 +679,20 @@ fn stacked(document: &Document, width: i32, on_fill: bool, fonts: &mut Fonts) ->
     (items, height)
 }
 
-/// The text of a shape, from its top left corner.
+/// The text of a shape or the parts of a group, from its top left corner.
 pub(crate) fn shape_text(image: &Image, fonts: &mut Fonts) -> Vec<Item> {
-    let Some((shape, document)) = image
-        .shape
-        .as_ref()
-        .and_then(|s| Some((s, s.text.as_ref()?)))
-    else {
+    let Some(shape) = &image.shape else {
         return Vec::new();
+    };
+    let Some(document) = &shape.text else {
+        let place = |v: i32| v.clamp(-31680, 31680) * TWIP;
+        let parts = shape.parts.iter().map(|part| Item::Picture {
+            x: place(part.x),
+            y: place(part.y),
+            image: part.image.clone(),
+            text: shape_text(&part.image, fonts),
+        });
+        return parts.collect();
     };
     let [top, right, bottom, left] = {
         let m = &shape.margins;

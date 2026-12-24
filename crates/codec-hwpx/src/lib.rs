@@ -13,7 +13,8 @@ use header::{Formats, Header, color, local, number_style, opening, with_attribut
 use model::{
     Align, Block, Border, Cell, CellAlign, CellMargins, CharFormat, Document, Field, Float, Image,
     Inline, ListItem, NodeId, OBJECT, OpaqueKind, Origin, Outline, PageChange, Paragraph,
-    ParagraphFormat, Profile, Row, RunFormat, Running, Section, Shape, Spot, Styles, Table, Wrap,
+    ParagraphFormat, Part, Profile, Row, RunFormat, Running, Section, Shape, Spot, Styles, Table,
+    Wrap,
 };
 use quick_xml::escape::partial_escape;
 
@@ -86,6 +87,30 @@ fn shift(e: &mut Element, by: usize) {
 
 fn child<'e, 'x>(e: &'e Element<'x>, name: &str) -> Option<&'e Element<'x>> {
     e.children.iter().find(|c| local(c) == name)
+}
+
+/// Where an object floats, if it does, and its width and height in twips.
+type Frame = (Option<Float>, u32, u32);
+
+/// A quarter of an ellipse around the first point, from the second to the third.
+fn arc([center, from, to]: [(i32, i32); 3], kind: Option<&str>) -> Outline {
+    const STEPS: u32 = 32;
+    let at = |i: u32| {
+        let (sin, cos) = (f64::from(i) * std::f64::consts::FRAC_PI_2 / f64::from(STEPS)).sin_cos();
+        let place = |c: i32, a: i32, b: i32| {
+            let [c, a, b] = [c, a, b].map(f64::from);
+            (c + (a - c) * cos + (b - c) * sin).round() as i32
+        };
+        (place(center.0, from.0, to.0), place(center.1, from.1, to.1))
+    };
+    let mut points: Vec<_> = (0..=STEPS).map(at).collect();
+    if kind == Some("PIE") {
+        points.push(center);
+    }
+    Outline::Corners {
+        points,
+        is_closed: matches!(kind, Some("PIE" | "CHORD")),
+    }
 }
 
 fn number(xml: &str, e: Option<&Element>, name: &str) -> Result<Option<u32>, HwpxError> {
@@ -614,23 +639,123 @@ impl Reader<'_> {
         Ok(Some(Float { x, y, wrap }))
     }
 
-    /// The picture in a `pic`.
-    // shortcut: turned pictures are drawn upright, turn them when a document shows it
-    fn image(&self, pic: &Element) -> Result<Option<Image>, HwpxError> {
-        let number = |e: &str, name: &str| number(self.xml, child(pic, e), name);
-        let float = match number("pos", "treatAsChar")? {
+    /// The place and size of an object, if it is in a place that can be shown.
+    fn frame(&self, e: &Element) -> Result<Option<Frame>, HwpxError> {
+        let float = match number(self.xml, child(e, "pos"), "treatAsChar")? {
             Some(1) => None,
-            _ => match self.float(pic)? {
+            _ => match self.float(e)? {
                 Some(float) => Some(float),
                 None => return Ok(None),
             },
         };
+        let size = |name| number(self.xml, child(e, "sz"), name);
+        let size = size("width")?.zip(size("height")?);
+        Ok(size.map(|(width, height)| (float, width / TWIP, height / TWIP)))
+    }
+
+    /// What is drawn for an object, if that is known.
+    fn object(&mut self, e: &Element, frame: Frame) -> Result<Option<Image>, HwpxError> {
+        match local(e) {
+            "pic" => self.image(e, frame),
+            "container" => self.group(e, frame).map(Some),
+            "rect" | "ellipse" | "line" | "connectLine" | "polygon" | "curve" | "arc" => {
+                self.shape(e, frame).map(Some)
+            }
+            // shortcut: equations and other objects stay blank, read them when they can be drawn
+            _ => Ok(None),
+        }
+    }
+
+    fn group(&mut self, e: &Element, frame: Frame) -> Result<Image, HwpxError> {
+        let (float, width, height) = frame;
+        let mut parts = Vec::new();
+        self.parts(e, &mut parts)?;
+        Ok(Image {
+            id: e.span.start,
+            width,
+            height,
+            crop: [0; 4],
+            float,
+            contour: Vec::new(),
+            data: Arc::default(),
+            shape: Some(Shape {
+                outline: Outline::Corners {
+                    points: Vec::new(),
+                    is_closed: false,
+                },
+                fill: None,
+                line: None,
+                text: None,
+                align: CellAlign::Top,
+                margins: CellMargins::default(),
+                parts,
+            }),
+        })
+    }
+
+    // shortcut: groups in groups are taken to be placed from the outermost one, compare with Hangul when a document has some
+    fn parts(&mut self, group: &Element, out: &mut Vec<Part>) -> Result<(), HwpxError> {
+        for e in &group.children {
+            if local(e) == "container" {
+                self.parts(e, out)?;
+                continue;
+            }
+            let size = |name| number(self.xml, child(e, "orgSz"), name);
+            let (Some(width), Some(height)) = (size("width")?, size("height")?) else {
+                continue;
+            };
+            let [a, b, c, d, e2, f] = self.matrix(e)?;
+            let (w, h) = (f64::from(width), f64::from(height));
+            // The box around the four corners, which may be turned or mirrored.
+            let range = |x: f64, y: f64, start: f64| {
+                let start = start + x.min(0.) + y.min(0.);
+                (start, x.abs() + y.abs())
+            };
+            let (x, width) = range(a * w, b * h, c);
+            let (y, height) = range(d * w, e2 * h, f);
+            let twip = f64::from(TWIP);
+            let frame = (None, (width / twip) as u32, (height / twip) as u32);
+            if let Some(image) = self.object(e, frame)? {
+                out.push(Part {
+                    x: (x / twip) as i32,
+                    y: (y / twip) as i32,
+                    image: Arc::new(image),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// How a part of a group is moved, scaled and turned: the product of its matrices.
+    fn matrix(&self, e: &Element) -> Result<[f64; 6], HwpxError> {
+        let mut all = [1., 0., 0., 0., 1., 0.];
+        for m in child(e, "renderingInfo").map_or(&[][..], |i| &i.children) {
+            let mut v = [0.; 6];
+            for (v, name) in v.iter_mut().zip(["e1", "e2", "e3", "e4", "e5", "e6"]) {
+                let value = m.attr(self.xml, name)?;
+                *v = value.and_then(|v| v.parse().ok()).unwrap_or(0.);
+            }
+            let [a, b, c, d, e, f] = all;
+            all = [
+                a * v[0] + b * v[3],
+                a * v[1] + b * v[4],
+                a * v[2] + b * v[5] + c,
+                d * v[0] + e * v[3],
+                d * v[1] + e * v[4],
+                d * v[2] + e * v[5] + f,
+            ];
+        }
+        Ok(all)
+    }
+
+    /// The picture in a `pic`.
+    // shortcut: turned pictures are drawn upright, turn them when a document shows it
+    fn image(&self, pic: &Element, frame: Frame) -> Result<Option<Image>, HwpxError> {
+        let number = |e: &str, name: &str| number(self.xml, child(pic, e), name);
+        let (float, width, height) = frame;
         let id = child(pic, "img").map(|i| i.attr(self.xml, "binaryItemIDRef"));
         let data = id.transpose()?.flatten();
-        let data = data.and_then(|id| self.images.get(&id));
-        let (Some(data), Some(width), Some(height)) =
-            (data, number("sz", "width")?, number("sz", "height")?)
-        else {
+        let Some(data) = data.and_then(|id| self.images.get(&id)) else {
             return Ok(None);
         };
         let mut crop = [0; 4];
@@ -649,8 +774,8 @@ impl Reader<'_> {
         Ok(Some(Image {
             id: pic.span.start,
             shape: None,
-            width: width / TWIP,
-            height: height / TWIP,
+            width,
+            height,
             crop,
             // shortcut: the file has no outline, trace the clear parts of the picture when a document with TIGHT shows it
             contour: Vec::new(),
@@ -659,21 +784,11 @@ impl Reader<'_> {
         }))
     }
 
-    /// A drawn shape, if it is in a place that can be shown.
+    /// A drawn shape.
     // shortcut: turned shapes, round corners, arrows, shadows and dashes are left out and curves are straight between their points, draw them when they can be compared with Hangul
-    fn shape(&mut self, e: &Element) -> Result<Option<Image>, HwpxError> {
+    fn shape(&mut self, e: &Element, frame: Frame) -> Result<Image, HwpxError> {
         let xml = self.xml;
-        let float = match number(xml, child(e, "pos"), "treatAsChar")? {
-            Some(1) => None,
-            _ => match self.float(e)? {
-                Some(float) => Some(float),
-                None => return Ok(None),
-            },
-        };
-        let size = |name| number(xml, child(e, "sz"), name);
-        let (Some(width), Some(height)) = (size("width")?, size("height")?) else {
-            return Ok(None);
-        };
+        let (float, width, height) = frame;
         // Points are measured in the size the shape was drawn with.
         let part = |p: &Element, name: &str, side: &str| -> Result<i32, HwpxError> {
             let whole = number(xml, child(e, "orgSz"), side)?.unwrap_or(0).max(1);
@@ -691,6 +806,15 @@ impl Reader<'_> {
         let kind = local(e);
         let outline = if kind == "ellipse" {
             Outline::Ellipse
+        } else if kind == "arc" {
+            let mut ends = [(0, 0); 3];
+            for (end, name) in ends.iter_mut().zip(["center", "ax1", "ax2"]) {
+                if let Some(p) = child(e, name) {
+                    *end = (part(p, "x", "width")?, part(p, "y", "height")?);
+                }
+            }
+            let kind = e.attr(xml, "type")?;
+            arc(ends, kind.as_deref())
         } else {
             let mut points = Vec::new();
             for p in &e.children {
@@ -756,10 +880,10 @@ impl Reader<'_> {
         };
         // shortcut: page numbers in shapes show 1, count them when a document has some
         let text = list.map(|l| self.separate(l)).transpose()?;
-        Ok(Some(Image {
+        Ok(Image {
             id: e.span.start,
-            width: width / TWIP,
-            height: height / TWIP,
+            width,
+            height,
             crop: [0; 4],
             float,
             contour: Vec::new(),
@@ -771,8 +895,9 @@ impl Reader<'_> {
                 text: text.map(Arc::new),
                 align,
                 margins,
+                parts: Vec::new(),
             }),
-        }))
+        })
     }
 
     fn run(
@@ -899,20 +1024,14 @@ impl Reader<'_> {
                     "footNote" | "endNote" => OpaqueKind::Object,
                     _ => OpaqueKind::Hidden,
                 },
-                "pic" => {
-                    if let Some(image) = self.image(child)? {
+                _ => {
+                    if let Some(frame) = self.frame(child)?
+                        && let Some(image) = self.object(child, frame)?
+                    {
                         self.styles.images.insert(source.start, Arc::new(image));
                     }
                     OpaqueKind::Object
                 }
-                "rect" | "ellipse" | "line" | "connectLine" | "polygon" | "curve" => {
-                    if let Some(shape) = self.shape(child)? {
-                        self.styles.images.insert(source.start, Arc::new(shape));
-                    }
-                    OpaqueKind::Object
-                }
-                // shortcut: groups, arcs, equations and other objects stay blank, read them when they can be drawn
-                _ => OpaqueKind::Object,
             };
             self.sources.owners.insert(source.start, (start, false));
             out.push(Inline::Opaque { source, kind });
@@ -1659,6 +1778,45 @@ mod tests {
         d.apply(Op::ReplaceText { node, range, text }).unwrap();
         let saved = Hwpx::open(file.save(&d).unwrap()).unwrap();
         assert!(saved.xml.contains("바깥") && saved.xml.contains(&inner));
+    }
+
+    #[test]
+    fn reads_arcs_and_groups() {
+        let pos = r#"<hp:sz width="5000" height="2500"/><hp:pos treatAsChar="1"/>"#;
+        let arc = |kind: &str, pos: &str| {
+            format!(
+                r#"<hp:arc type="{kind}"><hp:orgSz width="1000" height="500"/><hc:center x="0" y="0"/><hc:ax1 x="0" y="500"/><hc:ax2 x="1000" y="0"/>{pos}</hp:arc>"#
+            )
+        };
+        let matrices = r#"<hp:renderingInfo><hc:transMatrix e1="1" e3="500" e5="1" e6="100"/><hc:scaMatrix e1="2" e5="1"/><hc:rotMatrix e1="1" e5="1"/><hc:scaMatrix e1="0.5" e5="3"/><hc:rotMatrix e1="0" e2="-1" e4="1" e5="0"/></hp:renderingInfo>"#;
+        let pic = format!(
+            r#"<hp:pic><hp:orgSz width="1000" height="500"/>{matrices}<hc:img binaryItemIDRef="a"/></hp:pic>"#
+        );
+        let inner = format!("<hp:container>{}</hp:container>", arc("PIE", ""));
+        let group = format!("<hp:container>{pic}{inner}{pos}</hp:container>");
+        let body = p(&[arc("NORMAL", pos), arc("PIE", pos), group].concat());
+        let file = Hwpx::open(file(&[&body], "")).unwrap();
+        let images: Vec<_> = file.document().styles.images.values().collect();
+        assert_eq!(images.len(), 3);
+        let shapes: Vec<_> = images.iter().map(|i| i.shape.as_ref().unwrap()).collect();
+        let corners = |shape: &Shape| match &shape.outline {
+            Outline::Corners { points, is_closed } => (points.clone(), *is_closed),
+            Outline::Ellipse => panic!("not an arc"),
+        };
+        let (points, is_closed) = corners(shapes[0]);
+        assert_eq!((points[0], points[32]), ((0, 21600), (21600, 0)));
+        // Halfway at 45 degrees.
+        assert_eq!((points[16], is_closed), ((15274, 15274), false));
+        let (points, is_closed) = corners(shapes[1]);
+        assert_eq!((points[33], is_closed), ((0, 0), true));
+
+        let parts = &shapes[2].parts;
+        let place = |p: &Part| (p.x, p.y, p.image.width, p.image.height);
+        // Turned by 90 degrees, it reaches 500 to the left of its place.
+        assert_eq!(place(&parts[0]), (0, 20, 100, 600));
+        assert_eq!(&*parts[0].image.data, b"data");
+        assert_eq!(place(&parts[1]), (0, 0, 200, 100));
+        assert_eq!(parts.len(), 2);
     }
 
     #[test]

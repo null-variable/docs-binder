@@ -437,6 +437,56 @@ mod tests {
     }
 
     #[test]
+    fn groups_arrive_with_their_parts() {
+        let object = [11, 0, 0, 0, 0, 0, 0, 11];
+        let place = [&control(b"gso ")[..], &ints(&[1, 0, 0, 5000, 2500, 0])].concat();
+        let place = [place, shorts(&[0; 4]), ints(&[7, 0]), shorts(&[0])].concat();
+        let matrix = |x: f64, dx: f64, dy: f64| -> Vec<u8> {
+            let values = [x, 0., dx, 0., 1., dy];
+            values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let one = matrix(1., 0., 0.);
+        let sizes = |w, h, pairs| [ints(&[w, h, w, h, 0]), vec![0; 10], shorts(&[pairs])].concat();
+        let id = control(b"$con");
+        let whole = sizes(5000, 2500, 1);
+        let group = [&id[..], &id, &[0; 12], &whole, &one, &one, &one].concat();
+        let start = [&control(b"$arc")[..], &ints(&[500, 100]), &shorts(&[1, 1])].concat();
+        // The second pair makes it twice as wide.
+        let moved = [matrix(1., 500., 100.), one.clone(), one.clone()].concat();
+        let scaled = [matrix(2., 0., 0.), one].concat();
+        let look = [ints(&[0, 33, 1]), vec![0], ints(&[0])].concat();
+        let part = [start, sizes(1000, 500, 2), moved, scaled, look].concat();
+        let arc = [vec![1], ints(&[0, 0, 0, 500, 1000, 0])].concat();
+        let body = [
+            paragraph(0, &[&object[..], &[13]].concat(), &[0, 0]),
+            record(55, 1, &place),
+            record(60, 2, &group),
+            record(60, 3, &part),
+            record(65, 4, &arc),
+        ]
+        .concat();
+        let converted = to_hwpx(&file(0, &info(), &body)).unwrap();
+        assert_eq!(converted.left_out, 0);
+        let hwpx = Hwpx::open(converted.hwpx).unwrap();
+        let group = hwpx.document().styles.images.values().next().unwrap();
+        assert_eq!((group.width, group.height), (1000, 500));
+        let parts = &group.shape.as_ref().unwrap().parts;
+        assert_eq!(parts.len(), 1);
+        let image = &parts[0].image;
+        let place = (parts[0].x, parts[0].y, image.width, image.height);
+        assert_eq!(place, (100, 20, 400, 100));
+        let model::Outline::Corners { points, is_closed } = &image.shape.as_ref().unwrap().outline
+        else {
+            panic!("not an arc");
+        };
+        assert_eq!((points[0], points[32]), ((0, 21600), (21600, 0)));
+        assert!(is_closed);
+        for end in 0..body.len() {
+            let _ = to_hwpx(&file(0, &info(), &body[..end]));
+        }
+    }
+
+    #[test]
     fn damaged_and_protected_files_are_refused() {
         let open = |flags| to_hwpx(&file(flags, &info(), &body())).err();
         assert!(matches!(open(2), Some(HwpError::Encrypted)));
