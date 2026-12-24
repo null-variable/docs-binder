@@ -74,6 +74,13 @@ jobs:
           docker run --rm -v "$PWD/target/fidelity/corpus:/work" office
           # Just below the worst page, the second of `report`. Raise it when that one gets closer.
           cargo run -q -p fidelity --locked -- target/fidelity/corpus 0.80
+      - name: Keep the documents and reference PDFs
+        if: runner.os == 'Linux' && !cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: layout-references
+          path: target/fidelity/corpus
+          retention-days: 7
       - name: Compare calculated values with LibreOffice
         if: runner.os == 'Linux'
         run: |
