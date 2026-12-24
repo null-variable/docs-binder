@@ -6,8 +6,8 @@ use std::{
 };
 
 use model::{
-    Block, Border, CellAlign, Document, Field, Image, Inline, Label, NodeId, Origin, Paragraph,
-    Profile, Section, Spot, Styles, Table, Wrap,
+    Block, Border, CellAlign, Document, Field, Image, Inline, Label, NodeId, NumberStyle, Origin,
+    Paragraph, Profile, Section, Spot, Styles, Table, Wrap,
 };
 
 use crate::{Area, Line, TWIP, fonts::Fonts, length, paragraph};
@@ -418,7 +418,7 @@ fn text_width(s: &Section) -> i32 {
 }
 
 /// Place in `Styles::running`, width, and the page number and count if they are shown.
-type RunningKey = (usize, i32, Option<String>, Option<usize>);
+type RunningKey = (usize, i32, Option<(u32, NumberStyle)>, Option<usize>);
 
 /// Headers and footers laid out so far with their heights.
 #[derive(Default)]
@@ -430,7 +430,7 @@ impl RunningText {
         &mut self,
         place: usize,
         width: i32,
-        number: String,
+        number: (u32, NumberStyle),
         count: usize,
         styles: &Styles,
         fonts: &mut Fonts,
@@ -438,15 +438,17 @@ impl RunningText {
         let Some(document) = styles.running.get(place) else {
             return Default::default();
         };
-        let has = |field| document.styles.fields.values().any(|f| *f == field);
+        let mut fields = document.styles.fields.values();
+        let has_page = fields.clone().any(|f| matches!(f, Field::Page(_)));
+        let has_count = fields.any(|f| *f == Field::PageCount);
         let key = (
             place,
             width,
-            has(Field::Page).then(|| number.clone()),
-            has(Field::PageCount).then_some(count),
+            has_page.then_some(number),
+            has_count.then_some(count),
         );
         let laid_out = self.0.entry(key).or_insert_with(|| {
-            let document = document.with_fields(&number, &count.to_string());
+            let document = document.with_fields(number, count);
             let mut cache = Cache::default();
             cache.start(&document);
             let mut beside = Beside::default();
@@ -477,7 +479,8 @@ impl RunningText {
             for ((margin, edge), (place, overlaps)) in sides.into_iter().zip(places) {
                 if let (Some(place), false) = (place, overlaps) {
                     let width = text_width(&section);
-                    let (_, height) = self.lay_out(place, width, "1".into(), 1, styles, fonts);
+                    let (_, height) =
+                        self.lay_out(place, width, (1, section.numbers), 1, styles, fonts);
                     let height = height.max(0) as u32;
                     *margin = (*margin).max(edge.saturating_add(height.div_ceil(TWIP as u32)));
                 }
@@ -507,11 +510,23 @@ impl RunningText {
             let Some(place) = place.filter(|_| !shown.hides[i.min(2)]) else {
                 continue;
             };
-            let number = s.numbers.show(shown.number);
+            let number = (shown.number, s.numbers);
             let (found, room) = self.lay_out(place, text_width(s), number, count, styles, fonts);
-            let y = match i % 2 {
-                0 => s.header as i32 * TWIP,
-                _ => (height - s.footer as i32 * TWIP).saturating_sub(room),
+            // The room between the edge and the text, and where it is used if nothing is said.
+            let (top, bottom, align) = match i % 2 {
+                0 => (s.header, s.top, CellAlign::Top),
+                _ => (
+                    s.height.saturating_sub(s.bottom),
+                    s.height.saturating_sub(s.footer),
+                    CellAlign::Bottom,
+                ),
+            };
+            let (top, bottom) = (top as i32 * TWIP, bottom as i32 * TWIP);
+            let align = styles.running_aligns.get(&place).copied().unwrap_or(align);
+            let y = match align {
+                CellAlign::Top => top,
+                CellAlign::Center => top + (bottom - top).saturating_sub(room) / 2,
+                CellAlign::Bottom => bottom.saturating_sub(room),
             };
             for item in found {
                 match item.moved(s.left as i32 * TWIP, y).settled(s) {
@@ -1198,7 +1213,6 @@ impl Flow {
                     headers: from.headers,
                     footers: from.footers,
                     page_numbers: from.page_numbers,
-                    numbers: from.numbers,
                     ..shown.section
                 };
             }
@@ -1745,6 +1759,49 @@ mod tests {
     }
 
     #[test]
+    fn headers_are_aligned_in_their_room() {
+        let top_of = |align: Option<CellAlign>| {
+            let header = Document {
+                version: 0,
+                blocks: vec![Arc::new(Block::Paragraph(text(1, "a")))],
+                styles: Arc::default(),
+            };
+            let document = Document {
+                version: 0,
+                blocks: vec![Arc::new(Block::Paragraph(text(1, "a")))],
+                styles: Arc::new(Styles {
+                    running: vec![Arc::new(header)],
+                    running_aligns: align.map(|align| (0, align)).into_iter().collect(),
+                    last_section: Section {
+                        height: 5000,
+                        header: 50,
+                        top: 1050,
+                        headers: model::Running {
+                            first: None,
+                            even: Some(0),
+                            odd: Some(0),
+                        },
+                        overlaps: [true; 2],
+                        ..section()
+                    },
+                    ..Styles::default()
+                }),
+            };
+            let mut fonts = Fonts::new(fontdb::Database::new());
+            let pages = pages(&document, &mut fonts, &mut Cache::default());
+            let Item::Box { lines, .. } = &pages[0].items[0] else {
+                panic!("no header");
+            };
+            lines[0].1
+        };
+        // The room goes from 250 to 5250 and the line is 1300 high.
+        assert_eq!(top_of(None), 250);
+        assert_eq!(top_of(Some(CellAlign::Top)), 250);
+        assert_eq!(top_of(Some(CellAlign::Center)), 2100);
+        assert_eq!(top_of(Some(CellAlign::Bottom)), 3950);
+    }
+
+    #[test]
     fn headers_take_room_and_show_the_page() {
         let mark = |at, kind| Inline::Opaque {
             source: at..at + 1,
@@ -1771,7 +1828,7 @@ mod tests {
             styles: Arc::new(Styles {
                 running: vec![
                     part(text(1, "a\na"), [].into()),
-                    part(numbered, [(5, Field::Page)].into()),
+                    part(numbered, [(5, Field::Page(None))].into()),
                 ],
                 last_section: Section {
                     header: 50,

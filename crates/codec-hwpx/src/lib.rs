@@ -333,7 +333,6 @@ impl Reader<'_> {
     }
 
     /// Reads a header (0) or a footer (1), which stands from its page on until another is set.
-    // shortcut: headers stand at the top of their room and footers at the bottom, read `vertAlign` when a document sets another
     fn running(&mut self, e: &Element, side: usize) -> Result<(), HwpxError> {
         let Some(list) = child(e, "subList") else {
             return Ok(());
@@ -352,6 +351,15 @@ impl Reader<'_> {
         self.is_running = was_running;
         let styles = std::mem::replace(&mut self.styles, text);
         let place = self.running.len();
+        let align = match list.attr(self.xml, "vertAlign")?.as_deref() {
+            Some("TOP") => Some(CellAlign::Top),
+            Some("CENTER") => Some(CellAlign::Center),
+            Some("BOTTOM") => Some(CellAlign::Bottom),
+            _ => None,
+        };
+        if let Some(align) = align {
+            self.styles.running_aligns.insert(place, align);
+        }
         self.running.push(Arc::new(Document {
             version: 0,
             blocks,
@@ -388,7 +396,7 @@ impl Reader<'_> {
                 return Ok(());
             }
         };
-        self.page.numbers = number_style(e.attr(self.xml, "formatType")?.as_deref());
+        let numbers = number_style(e.attr(self.xml, "formatType")?.as_deref());
         let side = e.attr(self.xml, "sideChar")?.unwrap_or_default();
         let (before, after) = match side.trim() {
             "" => Default::default(),
@@ -423,7 +431,8 @@ impl Reader<'_> {
                 },
             };
             let mut styles = self.plain.clone();
-            styles.fields.insert(source.start, Field::Page);
+            let field = Field::Page(Some(numbers));
+            styles.fields.insert(source.start, field);
             self.running.push(Arc::new(Document {
                 version: 0,
                 blocks: vec![Arc::new(Block::Paragraph(paragraph))],
@@ -445,11 +454,10 @@ impl Reader<'_> {
         }
         Ok(match number.attr(self.xml, "numType")?.as_deref() {
             Some("PAGE") => {
-                // shortcut: the last number decides the style for the page, keep it by field when a document mixes them
                 let format = child(number, "autoNumFormat");
                 let style = format.map(|f| f.attr(self.xml, "type")).transpose()?;
-                self.page.numbers = number_style(style.flatten().as_deref());
-                Some(Field::Page)
+                let style = number_style(style.flatten().as_deref());
+                Some(Field::Page(Some(style)))
             }
             Some("TOTAL_PAGE") => Some(Field::PageCount),
             _ => None,
@@ -679,7 +687,6 @@ impl Reader<'_> {
                         headers: self.page.headers,
                         footers: self.page.footers,
                         page_numbers: self.page.page_numbers,
-                        numbers: self.page.numbers,
                         ..page(self.xml, child)?
                     };
                     let shown = self::child(child, "visibility");
@@ -1296,7 +1303,8 @@ mod tests {
         let first = [
             setup.as_str(),
             &running("header", "EVEN", "<hp:t>짝</hp:t>"),
-            &running("header", "ODD", "<hp:t>홀</hp:t>"),
+            &running("header", "ODD", "<hp:t>홀</hp:t>")
+                .replace("<hp:subList>", r#"<hp:subList vertAlign="CENTER">"#),
             &running("footer", "BOTH", &numbers),
             "<hp:t>x</hp:t>",
         ];
@@ -1307,7 +1315,7 @@ mod tests {
 
         let shown = |place: Option<usize>| {
             let document = &d.styles.running[place?];
-            Some(texts(&document.with_fields("iv", "9")).concat())
+            Some(texts(&document.with_fields((4, Default::default()), 9)).concat())
         };
         let all = |r: model::Running| [r.first, r.even, r.odd].map(shown);
         let some = |text: &str| Some(text.to_owned());
@@ -1316,7 +1324,8 @@ mod tests {
         assert_eq!(all(section.footers), [None, some("iv/9"), some("iv/9")]);
         assert_eq!(section.hides_first, [true, false, false]);
         assert_eq!(section.first_number, Some(3));
-        assert_eq!(section.numbers, model::NumberStyle::LowerRoman);
+        let aligns: Vec<_> = d.styles.running_aligns.iter().collect();
+        assert_eq!(aligns, [(&1, &CellAlign::Center)]);
         assert_eq!((section.header, section.footer), (1133, 850));
         // The next section goes on with them.
         let last = d.styles.last_section;
@@ -1389,7 +1398,10 @@ mod tests {
         let shown = |place: Option<usize>| {
             let d = &styles.running[place?];
             let align = d.styles.layout(d.paragraphs()[0]).align;
-            Some((texts(&d.with_fields("iv", "9")).concat(), align.unwrap()))
+            Some((
+                texts(&d.with_fields((4, Default::default()), 9)).concat(),
+                align.unwrap(),
+            ))
         };
         // The second section goes on with them, the last one turns them off.
         assert_eq!(styles.sections.len(), 2);
@@ -1398,7 +1410,6 @@ mod tests {
             assert_eq!(top, Running::default());
             assert_eq!(shown(bottom.even), Some(("- iv -".into(), Align::Left)));
             assert_eq!(shown(bottom.odd), Some(("- iv -".into(), Align::Right)));
-            assert_eq!(section.numbers, model::NumberStyle::LowerRoman);
         }
         assert_eq!(styles.last_section.page_numbers, [Running::default(); 2]);
     }

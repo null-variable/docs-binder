@@ -290,7 +290,7 @@ struct BlockReader<'a> {
 fn field(instruction: &str) -> Option<Field> {
     let name = instruction.split_whitespace().next()?;
     match name.to_ascii_uppercase().as_str() {
-        "PAGE" => Some(Field::Page),
+        "PAGE" => Some(Field::Page(None)),
         "NUMPAGES" => Some(Field::PageCount),
         _ => None,
     }
@@ -1651,7 +1651,7 @@ mod tests {
         assert_eq!(last.numbers, model::NumberStyle::LowerRoman);
         let fields = styles.running.iter().map(|d| d.styles.fields.values());
         let fields: Vec<_> = fields.flatten().copied().collect();
-        assert_eq!(fields, [Field::Page, Field::PageCount]);
+        assert_eq!(fields, [Field::Page(None), Field::PageCount]);
         assert_eq!(texts(&styles.running[1]), ["7"]);
     }
 

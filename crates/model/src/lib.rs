@@ -224,7 +224,8 @@ pub struct PageChange {
 /// A number that depends on the page it is shown on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
-    Page,
+    /// In its own style, or in that of the section.
+    Page(Option<NumberStyle>),
     PageCount,
 }
 
@@ -359,6 +360,9 @@ pub struct Styles {
     pub last_section: Section,
     /// Headers and footers. Each has its own styles, as the places in its source are its own.
     pub running: Vec<Arc<Document>>,
+    /// Where headers and footers stand in their room, by their place in `running`. Others stand at
+    /// the edge of the page.
+    pub running_aligns: BTreeMap<usize, CellAlign>,
     /// Fields by the start of the object that opens them.
     // shortcut: only headers and footers show the current number, text shows the saved one, count there when an edit moves such a field
     pub fields: BTreeMap<usize, Field>,
@@ -624,7 +628,7 @@ pub enum EditError {
 
 impl Document {
     /// The document with these numbers in its fields, for display.
-    pub fn with_fields(&self, page: &str, count: &str) -> Self {
+    pub fn with_fields(&self, (page, style): (u32, NumberStyle), count: usize) -> Self {
         fn walk(blocks: &mut [Arc<Block>], show: &impl Fn(&mut Paragraph)) {
             for block in blocks {
                 match Arc::make_mut(block) {
@@ -672,11 +676,11 @@ impl Document {
                     }
                 }
                 let text = match field {
-                    Field::Page => page,
-                    Field::PageCount => count,
+                    Field::Page(own) => own.unwrap_or(style).show(page),
+                    Field::PageCount => count.to_string(),
                 };
                 inlines.push(Inline::Text {
-                    text: text.into(),
+                    text,
                     format: format.unwrap_or_default(),
                 });
             }
