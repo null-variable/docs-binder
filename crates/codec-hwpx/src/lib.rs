@@ -9,11 +9,11 @@ use codec_opc::{
     OpcError, Package,
     xml::{self, Element, XmlError},
 };
-use header::{Formats, Header, local, opening, with_attribute};
+use header::{Formats, Header, local, number_style, opening, with_attribute};
 use model::{
-    Block, Cell, CellAlign, CellMargins, CharFormat, Document, Float, Image, Inline, ListItem,
-    NodeId, OBJECT, OpaqueKind, Origin, Paragraph, ParagraphFormat, Profile, Row, RunFormat,
-    Section, Spot, Styles, Table, Wrap,
+    Block, Cell, CellAlign, CellMargins, CharFormat, Document, Field, Float, Image, Inline,
+    ListItem, NodeId, OBJECT, OpaqueKind, Origin, Paragraph, ParagraphFormat, Profile, Row,
+    RunFormat, Section, Spot, Styles, Table, Wrap,
 };
 use quick_xml::escape::partial_escape;
 
@@ -179,6 +179,11 @@ impl Hwpx {
             },
             sources: Sources::default(),
             page: Section::default(),
+            hides_first: [false; 2],
+            has_own: [[false; 2]; 2],
+            running: Vec::new(),
+            plain: Styles::default(),
+            is_running: false,
             outline: String::new(),
             setup: None,
             images,
@@ -189,6 +194,7 @@ impl Hwpx {
                 reader.styles.paragraphs.insert(id.clone(), format.clone());
             }
         }
+        reader.plain = reader.styles.clone();
         let mut blocks = Vec::new();
         let count = sections.len();
         for (i, section) in sections.iter_mut().enumerate() {
@@ -199,6 +205,7 @@ impl Hwpx {
             shift(&mut root, section.range.start);
             section.setup = reader.section(&root, i + 1 == count, &mut blocks)?;
         }
+        reader.styles.running = reader.running;
         let original = Document {
             version: 0,
             blocks,
@@ -270,6 +277,16 @@ struct Reader<'a> {
     sources: Sources,
     /// Page setup that was read last.
     page: Section,
+    /// The first page of the section shows no header or no footer.
+    hides_first: [bool; 2],
+    /// Whether the section has set its header and its footer, each for even and odd pages.
+    has_own: [[bool; 2]; 2],
+    /// Headers and footers read so far.
+    running: Vec<Arc<Document>>,
+    /// The styles without anything that belongs to a place in the text.
+    plain: Styles,
+    /// A header or a footer is being read.
+    is_running: bool,
     /// The numbering that outlines of the section use.
     outline: String,
     setup: Option<Range<usize>>,
@@ -293,6 +310,7 @@ impl Reader<'_> {
         let paragraphs = root.children.iter().filter(|c| local(c) == "p");
         let paragraphs: Vec<_> = paragraphs.collect();
         let mut setup = None;
+        self.has_own = Default::default();
         for (i, p) in paragraphs.iter().enumerate() {
             let ends_section = !is_last && i + 1 == paragraphs.len();
             self.setup = None;
@@ -304,14 +322,89 @@ impl Reader<'_> {
                 setup = self.setup.take();
             }
             if ends_section {
-                self.styles.sections.insert(start, self.page);
+                self.styles.sections.insert(start, self.finished_page());
             }
             blocks.extend(new);
         }
         if is_last {
-            self.styles.last_section = self.page;
+            self.styles.last_section = self.finished_page();
         }
         Ok(setup)
+    }
+
+    /// The page setup with what its first page shows, which is known at the end of the section.
+    fn finished_page(&self) -> Section {
+        let mut page = self.page;
+        // shortcut: a first page that goes on counting is taken as odd, look at its number when a document shows it
+        let is_even = page.first_number.is_some_and(|n| n.is_multiple_of(2));
+        let sides = [&mut page.headers, &mut page.footers];
+        for (running, hides) in sides.into_iter().zip(self.hides_first) {
+            running.first = match (hides, is_even) {
+                (true, _) => None,
+                (false, true) => running.even,
+                (false, false) => running.odd,
+            };
+        }
+        page.has_first = self.hides_first != [false; 2];
+        page
+    }
+
+    /// Reads a header (0) or a footer (1).
+    // shortcut: the first one of a section stands on all its pages, change it by page when a document has several
+    // shortcut: headers stand at the top of their room and footers at the bottom, read `vertAlign` when a document sets another
+    fn running(&mut self, e: &Element, side: usize) -> Result<(), HwpxError> {
+        let Some(list) = child(e, "subList") else {
+            return Ok(());
+        };
+        let kind = e.attr(self.xml, "applyPageType")?;
+        let plain = Styles {
+            default_tab: self.styles.default_tab,
+            ..self.plain.clone()
+        };
+        let text = std::mem::replace(&mut self.styles, plain);
+        let was_running = std::mem::replace(&mut self.is_running, true);
+        let mut blocks = Vec::new();
+        for p in list.children.iter().filter(|c| local(c) == "p") {
+            blocks.extend(self.paragraph(p, list.content.start, false)?);
+        }
+        self.is_running = was_running;
+        let styles = std::mem::replace(&mut self.styles, text);
+        let place = self.running.len();
+        self.running.push(Arc::new(Document {
+            version: 0,
+            blocks,
+            styles: Arc::new(styles),
+        }));
+        let running = match side {
+            0 => &mut self.page.headers,
+            _ => &mut self.page.footers,
+        };
+        let own = &mut self.has_own[side];
+        if kind.as_deref() != Some("ODD") && !std::mem::replace(&mut own[0], true) {
+            running.even = Some(place);
+        }
+        if kind.as_deref() != Some("EVEN") && !std::mem::replace(&mut own[1], true) {
+            running.odd = Some(place);
+        }
+        Ok(())
+    }
+
+    /// The page number or count that a control of a header or a footer shows.
+    fn field(&mut self, number: &Element) -> Result<Option<Field>, HwpxError> {
+        if !self.is_running {
+            return Ok(None);
+        }
+        Ok(match number.attr(self.xml, "numType")?.as_deref() {
+            Some("PAGE") => {
+                // shortcut: the last number decides the style for the section, keep it by field when a document mixes them
+                let format = child(number, "autoNumFormat");
+                let style = format.map(|f| f.attr(self.xml, "type")).transpose()?;
+                self.page.numbers = number_style(style.flatten().as_deref());
+                Some(Field::Page)
+            }
+            Some("TOTAL_PAGE") => Some(Field::PageCount),
+            _ => None,
+        })
     }
 
     /// A paragraph and the tables in it. One that holds nothing but tables is left out.
@@ -515,7 +608,17 @@ impl Reader<'_> {
                     continue;
                 }
                 "secPr" => {
-                    self.page = page(self.xml, child)?;
+                    // Headers and footers go on until others are set.
+                    self.page = Section {
+                        headers: self.page.headers,
+                        footers: self.page.footers,
+                        numbers: self.page.numbers,
+                        ..page(self.xml, child)?
+                    };
+                    let shown = self::child(child, "visibility");
+                    for (i, name) in ["hideFirstHeader", "hideFirstFooter"].iter().enumerate() {
+                        self.hides_first[i] = number(self.xml, shown, name)? == Some(1);
+                    }
                     let outline = child.attr(self.xml, "outlineShapeIDRef")?;
                     self.outline = outline.unwrap_or_default();
                     // `tabStop` is for older readers and twice as long.
@@ -541,7 +644,31 @@ impl Reader<'_> {
                 "ctrl" => match child.children.first().map_or("", local) {
                     "fieldBegin" => OpaqueKind::Open,
                     "fieldEnd" => OpaqueKind::Close,
-                    "autoNum" | "footNote" | "endNote" => OpaqueKind::Object,
+                    "header" => {
+                        self.running(&child.children[0], 0)?;
+                        OpaqueKind::Hidden
+                    }
+                    "footer" => {
+                        self.running(&child.children[0], 1)?;
+                        OpaqueKind::Hidden
+                    }
+                    "autoNum" => match self.field(&child.children[0])? {
+                        Some(field) => {
+                            self.styles.fields.insert(source.start, field);
+                            out.push(Inline::Opaque {
+                                source: source.clone(),
+                                kind: OpaqueKind::Open,
+                            });
+                            // Gives the number the format of its run.
+                            out.push(Inline::Text {
+                                text: "1".into(),
+                                format: format.clone(),
+                            });
+                            OpaqueKind::Close
+                        }
+                        None => OpaqueKind::Object,
+                    },
+                    "footNote" | "endNote" => OpaqueKind::Object,
                     _ => OpaqueKind::Hidden,
                 },
                 "pic" => {
@@ -795,9 +922,15 @@ fn page(xml: &str, e: &Element) -> Result<Section, HwpxError> {
     if page.attr(xml, "landscape")?.as_deref() == Some("NARROWLY") {
         std::mem::swap(&mut width, &mut height);
     }
+    let first_number = number(xml, child(e, "startNum"), "page")?;
     Ok(Section {
         width,
         height,
+        header: twips(margin, "top")?,
+        footer: twips(margin, "bottom")?,
+        overlaps: [true; 2],
+        // Zero goes on counting.
+        first_number: first_number.filter(|n| *n > 0),
         // Text starts below the header, which has its own room.
         top: twips(margin, "top")? + twips(margin, "header")?,
         right: twips(margin, "right")?,
@@ -1049,6 +1182,71 @@ mod tests {
 
     fn texts(d: &Document) -> Vec<String> {
         d.paragraphs().iter().map(|p| p.text()).collect()
+    }
+
+    #[test]
+    fn reads_headers_and_footers() {
+        let running = |name: &str, pages: &str, content: &str| {
+            let text = p(content);
+            format!(
+                r#"<hp:ctrl><hp:{name} id="1" applyPageType="{pages}"><hp:subList>{text}</hp:subList></hp:{name}></hp:ctrl>"#
+            )
+        };
+        let number = |kind: &str| {
+            format!(
+                r#"<hp:ctrl><hp:autoNum num="1" numType="{kind}"><hp:autoNumFormat type="ROMAN_SMALL"/></hp:autoNum></hp:ctrl>"#
+            )
+        };
+        let setup = SETUP.replace(
+            "</hp:secPr>",
+            r#"<hp:startNum page="3"/><hp:visibility hideFirstHeader="1" hideFirstFooter="0"/></hp:secPr>"#,
+        );
+        let numbers = format!("{}<hp:t>/</hp:t>{}", number("PAGE"), number("TOTAL_PAGE"));
+        let first = [
+            setup.as_str(),
+            &running("header", "EVEN", "<hp:t>짝</hp:t>"),
+            &running("header", "ODD", "<hp:t>홀</hp:t>"),
+            &running("footer", "BOTH", &numbers),
+            "<hp:t>x</hp:t>",
+        ];
+        let second = p(&format!("{SETUP}<hp:t>y</hp:t>"));
+        let file = Hwpx::open(file(&[&p(&first.concat()), &second], "")).unwrap();
+        let mut d = file.document().clone();
+        assert_eq!(texts(&d), ["x", "y"]);
+
+        let shown = |place: Option<usize>| {
+            let document = &d.styles.running[place?];
+            Some(texts(&document.with_fields("iv", "9")).concat())
+        };
+        let all = |r: model::Running| [r.first, r.even, r.odd].map(shown);
+        let some = |text: &str| Some(text.to_owned());
+        let section = d.styles.sections.values().next().unwrap();
+        assert_eq!(all(section.headers), [None, some("짝"), some("홀")]);
+        assert_eq!(
+            all(section.footers),
+            [some("iv/9"), some("iv/9"), some("iv/9")]
+        );
+        assert!(section.has_first);
+        assert_eq!(section.first_number, Some(3));
+        assert_eq!(section.numbers, model::NumberStyle::LowerRoman);
+        assert_eq!((section.header, section.footer), (1133, 850));
+        // The next section goes on with them.
+        let last = d.styles.last_section;
+        assert_eq!(all(last.headers), [some("홀"), some("짝"), some("홀")]);
+        assert_eq!((last.has_first, last.first_number), (false, None));
+
+        let node = d.paragraphs()[0].id;
+        d.apply(Op::ReplaceText {
+            node,
+            range: 0..1,
+            text: "새".into(),
+        })
+        .unwrap();
+        let saved = Hwpx::open(file.save(&d).unwrap()).unwrap();
+        assert_eq!(texts(saved.document()), ["새", "y"]);
+        for part in &first[1..4] {
+            assert!(saved.xml.contains(part));
+        }
     }
 
     #[test]

@@ -191,18 +191,7 @@ fn levels(
             Some("HWPUNIT") => Gap::Length(offset / TWIP as u32),
             _ => Gap::Percent(offset),
         };
-        // shortcut: other styles such as `CIRCLED_LATIN_SMALL` or `IDEOGRAPH` show digits, add them when a document uses them
-        let numbers = match head.attr(xml, "numFormat")?.as_deref() {
-            Some("CIRCLED_DIGIT") => NumberStyle::Circled,
-            Some("ROMAN_CAPITAL") => NumberStyle::UpperRoman,
-            Some("ROMAN_SMALL") => NumberStyle::LowerRoman,
-            Some("LATIN_CAPITAL") => NumberStyle::UpperLetter,
-            Some("LATIN_SMALL") => NumberStyle::LowerLetter,
-            Some("HANGUL_SYLLABLE") => NumberStyle::Syllable,
-            Some("CIRCLED_HANGUL_SYLLABLE") => NumberStyle::CircledSyllable,
-            Some("HANGUL_JAMO") => NumberStyle::Consonant,
-            _ => NumberStyle::Decimal,
-        };
+        let numbers = number_style(head.attr(xml, "numFormat")?.as_deref());
         let format = head.attr(xml, "charPrIDRef")?;
         levels.push(ListLevel {
             start: value("start")?.unwrap_or(1),
@@ -221,6 +210,21 @@ fn levels(
         });
     }
     Ok(levels)
+}
+
+// shortcut: other styles such as `CIRCLED_LATIN_SMALL` or `IDEOGRAPH` show digits, add them when a document uses them
+pub fn number_style(name: Option<&str>) -> NumberStyle {
+    match name {
+        Some("CIRCLED_DIGIT") => NumberStyle::Circled,
+        Some("ROMAN_CAPITAL") => NumberStyle::UpperRoman,
+        Some("ROMAN_SMALL") => NumberStyle::LowerRoman,
+        Some("LATIN_CAPITAL") => NumberStyle::UpperLetter,
+        Some("LATIN_SMALL") => NumberStyle::LowerLetter,
+        Some("HANGUL_SYLLABLE") => NumberStyle::Syllable,
+        Some("CIRCLED_HANGUL_SYLLABLE") => NumberStyle::CircledSyllable,
+        Some("HANGUL_JAMO") => NumberStyle::Consonant,
+        _ => NumberStyle::Decimal,
+    }
 }
 
 fn color(value: &str) -> Option<u32> {
