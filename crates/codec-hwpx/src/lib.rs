@@ -385,7 +385,6 @@ impl Reader<'_> {
     }
 
     /// The place of a floating picture, if it is one that can be shown.
-    // shortcut: text goes on below a picture instead of next to it, and pictures that push text away from a place on the page keep the room of one character, let lines go around them when they are narrower than the page
     fn float(&self, pic: &Element) -> Result<Option<Float>, HwpxError> {
         let Some(pos) = child(pic, "pos") else {
             return Ok(None);
@@ -418,8 +417,18 @@ impl Reader<'_> {
         let wrap = match (pic.attr(self.xml, "textWrap")?.as_deref(), y.0) {
             (Some("BEHIND_TEXT"), _) => Wrap::Behind,
             (Some("IN_FRONT_OF_TEXT"), _) => Wrap::InFront,
-            (_, Origin::Paragraph) => Wrap::Below(room(margin("top")?), room(margin("bottom")?)),
-            _ => return Ok(None),
+            (kind, origin) => {
+                let (above, below) = (room(margin("top")?), room(margin("bottom")?));
+                if matches!(kind, Some("SQUARE" | "TIGHT" | "THROUGH")) {
+                    let (right, left) = (room(margin("right")?), room(margin("left")?));
+                    Wrap::Around([above, right, below, left])
+                } else if origin == Origin::Paragraph {
+                    Wrap::Below(above, below)
+                } else {
+                    // As wide as any page, so that no text goes next to it.
+                    Wrap::Around([above, 31680, below, 31680])
+                }
+            }
         };
         Ok(Some(Float { x, y, wrap }))
     }
@@ -1031,15 +1040,15 @@ mod tests {
     fn reads_floating_images() {
         let pic = |wrap: &str, from: &str| {
             format!(
-                r#"<hp:pic textWrap="{wrap}"><hc:img binaryItemIDRef="a"/><hp:sz width="5000" height="2500"/><hp:pos treatAsChar="0" vertRelTo="{from}" horzRelTo="COLUMN" vertAlign="TOP" horzAlign="CENTER" vertOffset="4294967196" horzOffset="0"/><hp:outMargin left="0" right="0" top="50" bottom="100"/></hp:pic>"#
+                r#"<hp:pic textWrap="{wrap}"><hc:img binaryItemIDRef="a"/><hp:sz width="5000" height="2500"/><hp:pos treatAsChar="0" vertRelTo="{from}" horzRelTo="COLUMN" vertAlign="TOP" horzAlign="CENTER" vertOffset="4294967196" horzOffset="0"/><hp:outMargin left="150" right="200" top="50" bottom="100"/></hp:pic>"#
             )
         };
         let pictures = [
             pic("BEHIND_TEXT", "PAPER"),
             pic("IN_FRONT_OF_TEXT", "PARA"),
             pic("TOP_AND_BOTTOM", "PARA"),
-            // Not shown yet.
             pic("SQUARE", "PAPER"),
+            pic("TOP_AND_BOTTOM", "PAPER"),
         ];
         let file = Hwpx::open(file(&[&p(&pictures.concat())], "")).unwrap();
         let images = file.document().styles.images.values();
@@ -1055,6 +1064,8 @@ mod tests {
                 float(Origin::Page, Wrap::Behind),
                 float(Origin::Paragraph, Wrap::InFront),
                 float(Origin::Paragraph, Wrap::Below(10, 20)),
+                float(Origin::Page, Wrap::Around([10, 40, 20, 30])),
+                float(Origin::Page, Wrap::Around([10, 31680, 20, 31680])),
             ]
         );
     }

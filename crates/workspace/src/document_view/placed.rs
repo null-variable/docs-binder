@@ -119,6 +119,7 @@ mod tests {
             40_000,
             false,
             None,
+            &[],
             &mut fonts,
         );
         let lines: Vec<_> = lines.into_iter().map(Arc::new).collect();

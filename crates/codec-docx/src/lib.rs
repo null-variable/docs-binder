@@ -474,7 +474,6 @@ impl<'a> BlockReader<'a> {
     }
 
     /// The place of a floating picture, if it is one that can be shown.
-    // shortcut: text goes on below a picture instead of next to it, and pictures that push text away from a place on the page keep the room of one character, let lines go around them when they are narrower than the page
     fn float(&self, anchor: &Element) -> Result<Option<Float>, DocxError> {
         let side = |name: &str| -> Result<Option<(Origin, Spot)>, DocxError> {
             let Some(position) = part(anchor, name) else {
@@ -508,8 +507,18 @@ impl<'a> BlockReader<'a> {
         let wrap = match (part(anchor, "wrapNone"), y.0) {
             (Some(_), _) if matches!(behind.as_deref(), Some("1" | "true")) => Wrap::Behind,
             (Some(_), _) => Wrap::InFront,
-            (None, Origin::Paragraph) => Wrap::Below(room("distT")?, room("distB")?),
-            (None, _) => return Ok(None),
+            _ => {
+                let (above, below) = (room("distT")?, room("distB")?);
+                let is_beside = ["wrapSquare", "wrapTight", "wrapThrough"];
+                if is_beside.iter().any(|name| part(anchor, name).is_some()) {
+                    Wrap::Around([above, room("distR")?, below, room("distL")?])
+                } else if y.0 == Origin::Paragraph {
+                    Wrap::Below(above, below)
+                } else {
+                    // As wide as any page, so that no text goes next to it.
+                    Wrap::Around([above, 31680, below, 31680])
+                }
+            }
         };
         Ok(Some(Float { x, y, wrap }))
     }
@@ -1117,15 +1126,16 @@ mod tests {
     fn reads_floating_images() {
         let anchor = |behind: u8, from: &str, wrap: &str| {
             format!(
-                r#"<w:r><w:drawing><wp:anchor behindDoc="{behind}" distT="6350" distB="12700"><wp:positionH relativeFrom="margin"><wp:align>right</wp:align></wp:positionH><wp:positionV relativeFrom="{from}"><wp:posOffset>-12700</wp:posOffset></wp:positionV><wp:extent cx="914400" cy="457200"/><wp:{wrap}/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="i"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>"#
+                r#"<w:r><w:drawing><wp:anchor behindDoc="{behind}" distT="6350" distB="12700" distL="19050" distR="25400"><wp:positionH relativeFrom="margin"><wp:align>right</wp:align></wp:positionH><wp:positionV relativeFrom="{from}"><wp:posOffset>-12700</wp:posOffset></wp:positionV><wp:extent cx="914400" cy="457200"/><wp:{wrap}/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="i"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>"#
             )
         };
         let runs = [
             anchor(1, "page", "wrapNone"),
             anchor(0, "paragraph", "wrapNone"),
             anchor(0, "paragraph", "wrapSquare"),
+            anchor(0, "paragraph", "wrapTopAndBottom"),
+            anchor(0, "page", "wrapTopAndBottom"),
             // Not shown yet.
-            anchor(0, "page", "wrapSquare"),
             anchor(0, "line", "wrapNone"),
         ];
         let document = format!(
@@ -1154,7 +1164,9 @@ mod tests {
             [
                 float(Origin::Page, Wrap::Behind),
                 float(Origin::Paragraph, Wrap::InFront),
+                float(Origin::Paragraph, Wrap::Around([10, 40, 20, 30])),
                 float(Origin::Paragraph, Wrap::Below(10, 20)),
+                float(Origin::Page, Wrap::Around([10, 31680, 20, 31680])),
             ]
         );
     }

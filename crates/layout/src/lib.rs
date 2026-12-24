@@ -25,6 +25,50 @@ const SCRIPT_SIZE: i32 = 58;
 // shortcut: tab stops of the document are not read, use them when a document shows it
 const TAB: i32 = 720 * TWIP;
 
+/// The least room next to a picture that gets text, an inch as in Word.
+const LEAST_ROOM: i32 = 7200;
+
+/// Room that text keeps free, from the corner of the paragraph's area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Area {
+    pub left: i32,
+    pub right: i32,
+    pub top: i32,
+    pub bottom: i32,
+}
+
+/// How far a line at `y` has to move down to find room, and where that room starts and ends.
+// shortcut: a line goes on one side of a picture only, split it when a document has text on both sides
+fn room(areas: &[Area], y: i32, height: i32, width: i32) -> (i32, i32, i32) {
+    let mut top = y;
+    loop {
+        let end = top.saturating_add(height);
+        let mut near: Vec<_> = areas
+            .iter()
+            .filter(|a| a.top < end && a.bottom > top && a.left < width && a.right > 0)
+            .collect();
+        let Some(next) = near.iter().map(|a| a.bottom).min() else {
+            return (top - y, 0, width);
+        };
+        near.sort_by_key(|a| a.left);
+        let (mut x, mut widest) = (0, (0, 0));
+        for (left, right) in near
+            .iter()
+            .map(|a| (a.left, a.right))
+            .chain([(width, width)])
+        {
+            if left - x > widest.1 - widest.0 {
+                widest = (x, left);
+            }
+            x = x.max(right);
+        }
+        if widest.1 - widest.0 >= LEAST_ROOM {
+            return (top - y, widest.0, widest.1);
+        }
+        top = next;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Line {
     /// Byte offsets in the text of the paragraph.
@@ -36,6 +80,8 @@ pub struct Line {
     pub spare: i32,
     /// Part of `spare` that the last line of a table cell does not get.
     cut: i32,
+    /// Room above the line that a picture takes.
+    skip: i32,
     /// What follows goes on a new page.
     pub ends_page: bool,
     /// Text of the number or bullet in front, whose glyphs come first in `runs`.
@@ -139,13 +185,14 @@ struct Atom {
 }
 
 /// Breaks the paragraph into lines that fit `width`, with `label` in front of the first one.
-/// `on_fill` tells that it is in a filled cell.
+/// `on_fill` tells that it is in a filled cell. Lines keep off the `areas`.
 pub fn paragraph(
     p: &Paragraph,
     styles: &Styles,
     width: i32,
     on_fill: bool,
     label: Option<&Label>,
+    areas: &[Area],
     fonts: &mut Fonts,
 ) -> Vec<Line> {
     let format = styles.layout(p);
@@ -246,7 +293,7 @@ pub fn paragraph(
         (run.ascent, run.descent) = fonts.face(id).plain_extents(run.size);
         run.more = 0;
     }
-    shaped.lines(&text, &format, width, empty)
+    shaped.lines(&text, &format, width, empty, areas)
 }
 
 /// The size of an image in layout units, at most the 22 inches of other lengths.
@@ -448,19 +495,36 @@ impl Shaped {
         }
     }
 
-    fn lines(&self, text: &str, format: &ParagraphFormat, width: i32, empty: usize) -> Vec<Line> {
+    fn lines(
+        &self,
+        text: &str,
+        format: &ParagraphFormat,
+        width: i32,
+        empty: usize,
+        areas: &[Area],
+    ) -> Vec<Line> {
         let twips = |v: Option<u32>| v.unwrap_or(0) as i32 * TWIP;
         let mut indent = twips(format.indent_left);
         let first = (format.first_line.unwrap_or(0) * TWIP).max(-indent);
-        let edge = width - twips(format.indent_right);
+        let right = width - twips(format.indent_right);
         let breaks = breaks(text, format.break_words == Some(true));
         let at = |i: usize| self.atoms.get(i).map_or(text.len(), |a| a.at);
 
         let mut lines: Vec<Line> = Vec::new();
         let mut start = 0;
+        let mut y = 0i32;
         loop {
             let label = self.label.as_ref().filter(|_| lines.is_empty());
-            let mut left = indent + if lines.is_empty() { first } else { 0 };
+            let (skip, from, to) = if areas.is_empty() {
+                (0, 0, width)
+            } else {
+                // The height is not known before the line is filled, its first character has to do.
+                let next = &self.atoms[start..self.atoms.len().min(start + 1)];
+                let height = self.height(&[], next, empty, format.line_spacing).1;
+                room(areas, y, height, width)
+            };
+            let edge = right.min(to);
+            let mut left = (indent + if lines.is_empty() { first } else { 0 }).max(from);
             let mut labelled: Vec<(i32, i32)> = Vec::new();
             if let Some(label) = label {
                 left -= label.before;
@@ -538,12 +602,14 @@ impl Shaped {
                 baseline,
                 spare,
                 cut,
+                skip,
                 ends_page,
                 label: text_of_label,
                 runs,
                 stops: stops.collect(),
                 end: end_x,
             });
+            y = y.saturating_add(skip).saturating_add(height);
             start = end;
             // A line break at the very end is followed by an empty line, a page break is not.
             if start == self.atoms.len() && (!is_broken || ends_page) {
@@ -736,7 +802,7 @@ mod tests {
             format,
         };
         let mut fonts = Fonts::new(fontdb::Database::new());
-        paragraph(&p, &Styles::default(), width, false, None, &mut fonts)
+        paragraph(&p, &Styles::default(), width, false, None, &[], &mut fonts)
     }
 
     fn cut<'a>(text: &'a str, lines: &[Line]) -> Vec<&'a str> {
@@ -773,6 +839,50 @@ mod tests {
             cut(text, &lines(text, 4000, in_words)),
             ["가나 다", "라마 abc"]
         );
+    }
+
+    #[test]
+    fn lines_go_next_to_pictures_or_below_them() {
+        let area = |left, right| Area {
+            left,
+            right,
+            top: 0,
+            bottom: 1500,
+        };
+        // Lines are 1300 high, so the second one still touches the picture.
+        assert_eq!(
+            room(&[area(0, 10000)], 1300, 1300, 20000),
+            (0, 10000, 20000)
+        );
+        assert_eq!(room(&[area(12000, 20000)], 0, 1300, 20000), (0, 0, 12000));
+        assert_eq!(room(&[area(0, 10000)], 1500, 1300, 20000), (0, 0, 20000));
+        // Too little room is left on either side.
+        assert_eq!(room(&[area(5000, 15000)], 0, 1300, 20000), (1500, 0, 20000));
+
+        let p = Paragraph {
+            id: NodeId(1),
+            style: None,
+            inlines: vec![Inline::Text {
+                text: "aaaa ".repeat(16),
+                format: RunFormat::default(),
+            }],
+            source: 0..0,
+            parent: 0,
+            ends_section: false,
+            format: ParagraphFormat::default(),
+        };
+        let starts = |area| {
+            let mut fonts = Fonts::new(fontdb::Database::new());
+            let styles = Styles::default();
+            let lines = paragraph(&p, &styles, 20000, false, None, &[area], &mut fonts);
+            let place = |l: &Line| (l.skip, l.x(l.range.start), l.range.len());
+            lines.iter().map(place).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            starts(area(0, 10000)),
+            [(0, 10000, 20), (0, 10000, 20), (0, 0, 40)]
+        );
+        assert_eq!(starts(area(0, 15000)), [(1500, 0, 40), (0, 0, 40)]);
     }
 
     #[test]
@@ -880,7 +990,7 @@ mod tests {
             };
             let mut fonts = Fonts::new(fontdb::Database::new());
             let styles = Styles::default();
-            let lines = paragraph(&p, &styles, 6000, false, Some(&label), &mut fonts);
+            let lines = paragraph(&p, &styles, 6000, false, Some(&label), &[], &mut fonts);
             let starts = lines.iter().map(|l| l.x(l.range.start));
             (lines[0].runs[0].x, starts.collect::<Vec<_>>())
         };
@@ -995,7 +1105,7 @@ mod tests {
                 ..Styles::default()
             };
             let mut fonts = Fonts::new(fontdb::Database::new());
-            paragraph(&p, &styles, 60000, false, None, &mut fonts)[0].height
+            paragraph(&p, &styles, 60000, false, None, &[], &mut fonts)[0].height
         };
         // The image is 10000 high and the text has a size of 1000.
         assert_eq!(height("", Profile::Word), 11000);

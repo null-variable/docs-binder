@@ -212,7 +212,7 @@ impl Grid<'_> {
                 align,
                 ..ParagraphFormat::default()
             };
-            shaped.lines(text, &paragraph, width, empty)
+            shaped.lines(text, &paragraph, width, empty, &[])
         };
         let align = style.align.unwrap_or(match cell.value {
             Value::Number(_) => Align::Right,

@@ -7,7 +7,7 @@ use model::{
     Section, Spot, Styles, Table, Wrap,
 };
 
-use crate::{Line, TWIP, fonts::Fonts, length, paragraph};
+use crate::{Area, Line, TWIP, fonts::Fonts, length, paragraph};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Page {
@@ -79,6 +79,23 @@ impl Item {
         self
     }
 
+    /// The room that text next to a picture keeps free.
+    fn area(&self) -> Option<Area> {
+        let Self::Picture { x, y, image } = self else {
+            return None;
+        };
+        let Wrap::Around(sides) = image.float?.wrap else {
+            return None;
+        };
+        let [above, right, below, left] = sides.map(length);
+        Some(Area {
+            left: x.saturating_sub(left),
+            right: x.saturating_add(length(image.width) + right),
+            top: y.saturating_sub(above),
+            bottom: y.saturating_add(length(image.height) + below),
+        })
+    }
+
     /// Pictures behind the text are drawn first and those in front of it last.
     fn layer(&self) -> u8 {
         let float = match self {
@@ -87,7 +104,7 @@ impl Item {
         };
         match float.map(|f| f.wrap) {
             Some(Wrap::Behind) => 0,
-            Some(Wrap::Below(..)) | None => 1,
+            Some(Wrap::Below(..) | Wrap::Around(_)) | None => 1,
             Some(Wrap::InFront) => 2,
         }
     }
@@ -131,6 +148,47 @@ struct Piece {
     ends_page: bool,
 }
 
+/// What text that is laid out next has to keep off.
+#[derive(Default)]
+struct Beside {
+    /// From the left edge of the text, and from where `y` counts.
+    areas: Vec<Area>,
+    y: i32,
+    /// Not known in cells, whose place on the page is not known either.
+    section: Option<Section>,
+}
+
+impl Beside {
+    /// Adds the pictures of a paragraph or piece that starts at `y`.
+    // shortcut: text above the paragraph a picture belongs to does not make room for it, lay the page out again when a document shows it
+    fn add(&mut self, items: &[Item], y: i32) {
+        for item in items.iter().filter(|item| item.area().is_some()) {
+            let item = item.clone();
+            let item = match &self.section {
+                Some(s) => {
+                    let left = s.left as i32 * TWIP;
+                    item.moved(left, y).settled(s).moved(-left, 0)
+                }
+                None => match &item {
+                    Item::Picture { image, .. }
+                        if image.float.is_some_and(|f| f.y.0 != Origin::Paragraph) =>
+                    {
+                        continue;
+                    }
+                    _ => item.moved(0, y),
+                },
+            };
+            self.areas.extend(item.area());
+        }
+    }
+}
+
+/// Height of pieces below each other.
+fn total(pieces: &[Piece]) -> i32 {
+    let each = pieces.iter().flat_map(|p| [p.before, p.height, p.after]);
+    each.fold(0i32, i32::saturating_add)
+}
+
 #[derive(Clone)]
 struct CellBox {
     x: i32,
@@ -165,6 +223,7 @@ struct RowBox {
 struct Cached {
     block: Arc<Block>,
     label: Option<Label>,
+    areas: Vec<Area>,
     lines: Vec<Arc<Line>>,
     round: u64,
 }
@@ -205,6 +264,7 @@ impl Cache {
         block: &Arc<Block>,
         width: i32,
         on_fill: bool,
+        areas: Vec<Area>,
         fonts: &mut Fonts,
     ) -> Vec<Arc<Line>> {
         let Block::Paragraph(p) = &**block else {
@@ -213,16 +273,18 @@ impl Cache {
         if let Some(cached) = self.paragraphs.get_mut(&(p.id, width))
             && cached.block == *block
             && cached.label.as_ref() == self.labels.get(&p.id)
+            && cached.areas == areas
         {
             cached.round = self.round;
             return cached.lines.clone();
         }
         let label = self.labels.get(&p.id);
-        let lines = paragraph(p, &self.styles, width, on_fill, label, fonts);
+        let lines = paragraph(p, &self.styles, width, on_fill, label, &areas, fonts);
         let lines: Vec<_> = lines.into_iter().map(Arc::new).collect();
         let cached = Cached {
             block: block.clone(),
             label: label.cloned(),
+            areas,
             lines: lines.clone(),
             round: self.round,
         };
@@ -266,7 +328,16 @@ pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<P
                         flow.is_ended |= !flow.at_top();
                     }
                     let block = std::slice::from_ref(block);
-                    held.extend(pieces(block, styles, width, false, fonts, cache));
+                    let mut beside = flow.beside(&held);
+                    held.extend(pieces(
+                        block,
+                        styles,
+                        width,
+                        false,
+                        &mut beside,
+                        fonts,
+                        cache,
+                    ));
                     if !held.last().is_some_and(|piece| piece.keeps) {
                         flow.place(std::mem::take(&mut held), 0);
                     }
@@ -275,6 +346,7 @@ pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<P
                     let rows = rows(t, styles, width, false, fonts, cache);
                     let start = rows.first().map_or(0, least_start);
                     flow.place(std::mem::take(&mut held), start);
+                    flow.pass_pictures(start);
                     flow.table(rows);
                 }
             }
@@ -294,11 +366,15 @@ fn pieces(
     styles: &Styles,
     width: i32,
     on_fill: bool,
+    beside: &mut Beside,
     fonts: &mut Fonts,
     cache: &mut Cache,
 ) -> Vec<Piece> {
-    let mut out = Vec::new();
+    let mut out: Vec<Piece> = Vec::new();
+    let mut done = 0;
     for block in blocks {
+        beside.y = beside.y.saturating_add(total(&out[done..]));
+        done = out.len();
         let p = match &**block {
             Block::Paragraph(p) => p,
             Block::Table(t) => {
@@ -332,8 +408,6 @@ fn pieces(
         let space = |v: Option<u32>| v.unwrap_or(0) as i32 * TWIP;
         let no_widows = format.widow_control;
         let no_widows = no_widows.unwrap_or(styles.profile == Profile::Word);
-        let lines = cache.lines(block, width, on_fill, fonts);
-        let count = lines.len();
         let start = out.len();
         // Pictures next to the paragraph: those over the text, and those the text makes room for.
         let mut over = Vec::new();
@@ -354,23 +428,34 @@ fn pieces(
                     let height = above + length(image.height) + below;
                     between.push((top - above, height, item(above)));
                 }
-                Wrap::InFront | Wrap::Behind => over.push(item(top)),
+                Wrap::InFront | Wrap::Behind | Wrap::Around(_) => over.push(item(top)),
             }
         }
+        let top = beside.y.saturating_add(space(format.space_before));
+        beside.add(&over, top);
+        let areas = beside.areas.iter().filter(|a| a.bottom > top);
+        let areas = areas.map(|a| Area {
+            top: a.top.saturating_sub(top),
+            bottom: a.bottom.saturating_sub(top),
+            ..*a
+        });
+        let lines = cache.lines(block, width, on_fill, areas.collect(), fonts);
+        let count = lines.len();
         between.sort_by_key(|(top, ..)| *top);
         let mut between = between.into_iter().peekable();
         // Bottom of what is placed, from the top of the paragraph.
         let mut y = 0i32;
         for (i, line) in lines.into_iter().enumerate() {
-            let end = |y: i32| y.saturating_add(line.height);
-            while let Some((top, height, item)) = between.next_if(|(top, ..)| *top < end(y)) {
-                out.push(picture(top - y, height, item, true));
-                y = y.max(top).saturating_add(height);
+            let height = line.height.saturating_add(line.skip);
+            let end = |y: i32| y.saturating_add(height);
+            while let Some((top, size, item)) = between.next_if(|(top, ..)| *top < end(y)) {
+                out.push(picture(top - y, size, item, true));
+                y = y.max(top).saturating_add(size);
             }
             y = end(y);
             out.push(Piece {
                 before: 0,
-                height: line.height,
+                height,
                 spare: line.spare,
                 cut: line.cut,
                 after: 0,
@@ -387,7 +472,7 @@ fn pieces(
                 items: vec![Item::Line {
                     node: p.id,
                     x: 0,
-                    y: 0,
+                    y: line.skip,
                     line,
                 }],
             });
@@ -406,6 +491,7 @@ fn pieces(
             last.after = end.saturating_sub(y).max(0);
         }
     }
+    beside.y = beside.y.saturating_add(total(&out[done..]));
     out
 }
 
@@ -494,7 +580,15 @@ fn rows(
             let margins = &cell.margins;
             let room = width - side(margins.left) - side(margins.right);
             let on_fill = on_fill || cell.fill.is_some();
-            let mut pieces = pieces(blocks, styles, room.max(0), on_fill, fonts, cache);
+            let mut beside = Beside::default();
+            let room = room.max(0);
+            let mut pieces = pieces(blocks, styles, room, on_fill, &mut beside, fonts, cache);
+            // A cell is as high as the pictures in it.
+            let bottom = beside.areas.iter().map(|a| a.bottom).max();
+            if let (Some(bottom), Some(last)) = (bottom, pieces.last_mut()) {
+                let more = bottom.saturating_sub(beside.y).max(0);
+                last.height = last.height.saturating_add(more);
+            }
             if let Some(first) = pieces.first_mut() {
                 first.before = first.before.saturating_add(side(margins.top));
             }
@@ -726,6 +820,8 @@ struct Flow {
     pages: Vec<Page>,
     section: Section,
     y: i32,
+    /// Room that pictures on this page take, from the left edge of the text and the top of the page.
+    areas: Vec<Area>,
     /// Where the content of the page starts, below repeated header rows.
     start: i32,
     /// The next piece goes on a new page.
@@ -740,6 +836,7 @@ impl Flow {
             pages: Vec::new(),
             section,
             y: 0,
+            areas: Vec::new(),
             start: 0,
             is_ended: false,
             is_overflow: false,
@@ -756,6 +853,7 @@ impl Flow {
         });
         self.y = self.section.top as i32 * TWIP;
         self.start = self.y;
+        self.areas.clear();
         self.is_ended = false;
         self.is_overflow = is_overflow;
     }
@@ -785,10 +883,47 @@ impl Flow {
     fn draw(&mut self, items: Vec<Item>) {
         let (x, y) = (self.section.left as i32 * TWIP, self.y);
         if let Some(page) = self.pages.last_mut() {
-            let moved = items.into_iter().map(|item| item.moved(x, y));
-            page.items
-                .extend(moved.map(|item| item.settled(&self.section)));
+            for item in items {
+                let item = item.moved(x, y).settled(&self.section);
+                self.areas.extend(item.area().map(|a| Area {
+                    left: a.left.saturating_sub(x),
+                    right: a.right.saturating_sub(x),
+                    ..a
+                }));
+                page.items.push(item);
+            }
         }
+    }
+
+    /// What a paragraph after the pieces in `held`, which are not placed yet, has to keep off.
+    // shortcut: a paragraph that then moves to the next page keeps its lines, break them again when a document shows it
+    fn beside(&self, held: &[Piece]) -> Beside {
+        let mut beside = Beside {
+            areas: self.areas.clone(),
+            y: self.y,
+            section: Some(self.section),
+        };
+        if self.is_ended {
+            beside.areas.clear();
+            beside.y = self.section.top as i32 * TWIP;
+        }
+        for piece in held {
+            let y = beside.y.saturating_add(piece.before);
+            beside.add(&piece.items, y);
+            beside.y = y.saturating_add(piece.height).saturating_add(piece.after);
+        }
+        beside
+    }
+
+    /// Moves below the pictures that something `height` high, as wide as the text, would touch.
+    fn pass_pictures(&mut self, height: i32) {
+        if self.is_ended {
+            return;
+        }
+        let width = self.text_width();
+        self.y = self
+            .y
+            .saturating_add(crate::room(&self.areas, self.y, height.max(1), width).0);
     }
 
     /// Draws behind everything on the page, as text of a merged cell reaches into the rows below.
@@ -817,6 +952,14 @@ impl Flow {
             let room = self.bottom() - self.y;
             let page = self.bottom() - self.section.top as i32 * TWIP;
             let mut needed = height(&pieces[i..=i]);
+            // A picture next to the text moves on with its paragraph if it would leave the page.
+            let own = |item: &&Item| matches!(item, Item::Picture { image, .. } if image.float.is_some_and(|f| f.y.0 == Origin::Paragraph));
+            let areas = pieces[i].items.iter().filter(own).filter_map(Item::area);
+            let reach = areas.map(|a| a.bottom).max().unwrap_or(0);
+            let reach = reach.saturating_add(pieces[i].before);
+            if reach <= page {
+                needed = needed.max(reach);
+            }
             // Pieces that stay together move on together, unless even a whole page is too small.
             for (end, keeps) in ends.iter_mut().zip([false, true]) {
                 if i < *end {

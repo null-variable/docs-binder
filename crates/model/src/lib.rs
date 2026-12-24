@@ -210,6 +210,8 @@ pub enum Wrap {
     Behind,
     /// Text goes on below, with this room above and below the picture in twips.
     Below(u32, u32),
+    /// Text goes on next to it, with this room above, to the right, below and to the left in twips.
+    Around([u32; 4]),
 }
 
 /// Place of a picture that does not stand in the text.
