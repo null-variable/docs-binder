@@ -80,23 +80,41 @@ impl Item {
     }
 
     /// The room that text next to a picture keeps free.
-    fn area(&self) -> Option<Area> {
+    fn areas(&self) -> Vec<Area> {
         let Self::Picture { x, y, image } = self else {
-            return None;
+            return Vec::new();
         };
-        let (sides, widest) = match image.float?.wrap {
-            Wrap::Around(sides) => (sides, false),
-            Wrap::AroundWidest(sides) => (sides, true),
-            Wrap::InFront | Wrap::Behind | Wrap::Below(..) => return None,
+        let (sides, widest) = match image.float.map(|f| f.wrap) {
+            Some(Wrap::Around(sides)) => (sides, false),
+            Some(Wrap::AroundWidest(sides)) => (sides, true),
+            Some(Wrap::InFront | Wrap::Behind | Wrap::Below(..)) | None => return Vec::new(),
         };
         let [above, right, below, left] = sides.map(length);
-        Some(Area {
-            left: x.saturating_sub(left),
-            right: x.saturating_add(length(image.width) + right),
-            top: y.saturating_sub(above),
-            bottom: y.saturating_add(length(image.height) + below),
+        let (width, height) = (length(image.width), length(image.height));
+        let area = |from: i32, to: i32, top: i32, bottom: i32| Area {
+            left: x.saturating_add(from - left),
+            right: x.saturating_add(to + right),
+            top: y.saturating_add(top),
+            bottom: y.saturating_add(bottom),
             widest,
-        })
+        };
+        if image.contour.is_empty() {
+            return vec![area(0, width, -above, height + below)];
+        }
+        let scaled = |size: i32, v: i32| (i64::from(size) * i64::from(v) / 21600) as i32;
+        let points = image.contour.iter();
+        let points: Vec<_> = points
+            .map(|(x, y)| (scaled(width, *x), scaled(height, *y)))
+            .collect();
+        let top = points.iter().map(|p| p.1).min().unwrap_or(0);
+        let bottom = points.iter().map(|p| p.1).max().unwrap_or(0);
+        // shortcut: text does not go into hollows between the outermost edges, let it when a document with wrapThrough shows it
+        let strips = (top..bottom).step_by(STRIP as usize).filter_map(|start| {
+            let end = (start + STRIP).min(bottom);
+            let (from, to) = extent(&points, start, end)?;
+            Some(area(from, to, start, end))
+        });
+        strips.collect()
     }
 
     /// Pictures behind the text are drawn first and those in front of it last.
@@ -111,6 +129,27 @@ impl Item {
             Some(Wrap::InFront) => 2,
         }
     }
+}
+
+/// Height of the strips a contour is cut into, a point.
+const STRIP: i32 = 100;
+
+/// The leftmost and rightmost place of the outline between two heights.
+fn extent(points: &[(i32, i32)], top: i32, bottom: i32) -> Option<(i32, i32)> {
+    let edges = points.iter().zip(points.iter().cycle().skip(1));
+    let near = edges.filter(|(a, b)| a.1.min(b.1) < bottom && a.1.max(b.1) > top);
+    let ends = near.flat_map(|(a, b)| {
+        if a.1 == b.1 {
+            return [a.0, b.0];
+        }
+        [top, bottom].map(|y| {
+            let y = y.clamp(a.1.min(b.1), a.1.max(b.1));
+            let (dx, dy) = (i64::from(b.0 - a.0), i64::from(b.1 - a.1));
+            a.0 + (dx * i64::from(y - a.1) / dy) as i32
+        })
+    });
+    let ends: Vec<i32> = ends.collect();
+    Some((*ends.iter().min()?, *ends.iter().max()?))
 }
 
 /// Where something of this size starts in an area.
@@ -165,7 +204,7 @@ impl Beside {
     /// Adds the pictures of a paragraph or piece that starts at `y`.
     // shortcut: text above the paragraph a picture belongs to does not make room for it, lay the page out again when a document shows it
     fn add(&mut self, items: &[Item], y: i32) {
-        for item in items.iter().filter(|item| item.area().is_some()) {
+        for item in items.iter().filter(|i| matches!(i, Item::Picture { .. })) {
             let item = item.clone();
             let item = match &self.section {
                 Some(s) => {
@@ -181,7 +220,7 @@ impl Beside {
                     _ => item.moved(0, y),
                 },
             };
-            self.areas.extend(item.area());
+            self.areas.extend(item.areas());
         }
     }
 }
@@ -890,7 +929,7 @@ impl Flow {
         if let Some(page) = self.pages.last_mut() {
             for item in items {
                 let item = item.moved(x, y).settled(&self.section);
-                self.areas.extend(item.area().map(|a| Area {
+                self.areas.extend(item.areas().into_iter().map(|a| Area {
                     left: a.left.saturating_sub(x),
                     right: a.right.saturating_sub(x),
                     ..a
@@ -959,7 +998,7 @@ impl Flow {
             let mut needed = height(&pieces[i..=i]);
             // A picture next to the text moves on with its paragraph if it would leave the page.
             let own = |item: &&Item| matches!(item, Item::Picture { image, .. } if image.float.is_some_and(|f| f.y.0 == Origin::Paragraph));
-            let areas = pieces[i].items.iter().filter(own).filter_map(Item::area);
+            let areas = pieces[i].items.iter().filter(own).flat_map(Item::areas);
             let reach = areas.map(|a| a.bottom).max().unwrap_or(0);
             let reach = reach.saturating_add(pieces[i].before);
             if reach <= page {
@@ -1188,6 +1227,7 @@ mod tests {
                 width: 100,
                 height: 200,
                 crop: [0; 4],
+                contour: Vec::new(),
                 float: Some(Float { x, y, wrap }),
                 data: Arc::from([]),
             };
@@ -1256,6 +1296,7 @@ mod tests {
                 width: 100,
                 height: 200,
                 crop: [0; 4],
+                contour: Vec::new(),
                 float: Some(model::Float {
                     x: (Origin::Paragraph, Spot::Start),
                     y: (Origin::Paragraph, Spot::Offset(260)),
@@ -1288,6 +1329,39 @@ mod tests {
         // The text ends at 1800 and the picture below it at 2800.
         assert_eq!(next(100), 2800);
         assert_eq!(next(300), 1800 + 1500);
+    }
+
+    #[test]
+    fn text_follows_the_contour_of_a_picture() {
+        let image = Image {
+            id: 5,
+            width: 2000,
+            height: 200,
+            crop: [0; 4],
+            float: Some(model::Float {
+                x: (Origin::Paragraph, Spot::Start),
+                y: (Origin::Paragraph, Spot::Start),
+                wrap: Wrap::Around([20, 40, 20, 0]),
+            }),
+            // The right angle is at the bottom left.
+            contour: vec![(0, 0), (21600, 21600), (0, 21600)],
+            data: Arc::from([]),
+        };
+        let picture = Item::Picture {
+            x: 0,
+            y: 500,
+            image: Arc::new(image),
+        };
+        // It is 10000 wide and 1000 high, with 200 free to the right.
+        let areas = picture.areas();
+        assert_eq!(areas.len(), 10);
+        let sides = |a: &Area| (a.left, a.right, a.top, a.bottom);
+        assert_eq!(sides(&areas[0]), (0, 1200, 500, 600));
+        assert_eq!(sides(&areas[9]), (0, 10200, 1400, 1500));
+        assert_eq!(
+            crate::room(&areas, 500, 250, 20000),
+            (0, vec![(3200, 20000)])
+        );
     }
 
     #[test]

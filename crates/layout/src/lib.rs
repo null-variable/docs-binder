@@ -1134,6 +1134,7 @@ mod tests {
             width: 2000,
             height: 2000,
             crop: [0; 4],
+            contour: Vec::new(),
             float: None,
             data: Arc::from([]),
         };

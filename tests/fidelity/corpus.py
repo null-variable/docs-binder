@@ -160,6 +160,13 @@ def floating(width, height, across, down, wrap, behind=0):
     return xml.replace("<wp:docPr", f"<wp:{wrap}/><wp:docPr")
 
 
+def tight(floated, points):
+    """Lets text follow an outline, its corners in 1/21600 of the picture."""
+    corners = "".join(f'<wp:{"lineTo" if i else "start"} x="{x}" y="{y}"/>' for i, (x, y) in enumerate(points + points[:1]))
+    kind = 'wp:wrapTight wrapText="bothSides"'
+    return floated.replace(f"<{kind}/>", f'<{kind}><wp:wrapPolygon edited="1">{corners}</wp:wrapPolygon></wp:wrapTight>')
+
+
 def picture(width, height, crop=""):
     """A picture in the text, its size in points."""
     w, h = width * 12700, height * 12700
@@ -216,6 +223,7 @@ FILES = {
     "floating-pictures": p(LATIN) + p(floating(120, 60, ("margin", "<wp:align>right</wp:align>"), ("page", offset(20)), "wrapNone") + r(KOREAN)) + p(floating(200, 80, ("column", offset(50)), ("paragraph", offset(0)), "wrapTopAndBottom") + r(LATIN)) + p(floating(100, 50, ("column", offset(0)), ("paragraph", offset(40)), "wrapTopAndBottom") + r(KOREAN)) + p(floating(150, 60, ("page", offset(200)), ("paragraph", offset(0)), "wrapNone", 1) + r(LATIN)) + p(MIXED),
     "pictures-beside-text": p(floating(150, 90, ("column", offset(0)), ("paragraph", offset(0)), 'wrapSquare wrapText="bothSides"') + r(LATIN * 4)) + p(KOREAN * 2) + p(floating(150, 90, ("margin", "<wp:align>right</wp:align>"), ("paragraph", offset(10)), 'wrapSquare wrapText="bothSides"') + r(KOREAN * 4)) + p(LATIN * 3),
     "pictures-text-on-both-sides": p(floating(100, 90, ("column", offset(170)), ("paragraph", offset(0)), 'wrapSquare wrapText="bothSides"') + r(LATIN * 4)) + p(floating(100, 90, ("column", offset(120)), ("paragraph", offset(0)), 'wrapSquare wrapText="largest"') + r(KOREAN * 4)) + p(MIXED),
+    "pictures-contour": p(tight(floating(160, 120, ("column", offset(0)), ("paragraph", offset(0)), 'wrapTight wrapText="bothSides"'), [(0, 0), (21600, 21600), (0, 21600)]) + r(LATIN * 5)) + p(tight(floating(160, 120, ("column", offset(140)), ("paragraph", offset(0)), 'wrapTight wrapText="bothSides"'), [(10800, 0), (21600, 10800), (10800, 21600), (0, 10800)]) + r(KOREAN * 5)) + p(MIXED),
     "pictures-text-on-one-side": p(floating(100, 90, ("column", offset(200)), ("paragraph", offset(0)), 'wrapSquare wrapText="right"') + r(LATIN * 4)) + p(floating(100, 90, ("column", offset(150)), ("paragraph", offset(0)), 'wrapSquare wrapText="left"') + r(KOREAN * 4)) + p(MIXED),
     "letter": (paragraphs(LATIN, 20), LETTER),
     "landscape": (paragraphs(KOREAN, 20), WIDE),

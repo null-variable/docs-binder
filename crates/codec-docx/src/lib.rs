@@ -534,6 +534,33 @@ impl<'a> BlockReader<'a> {
         Ok(Some(Float { x, y, wrap }))
     }
 
+    /// The outline that text next to a floating picture follows, empty if it keeps off the whole box.
+    fn contour(&self, anchor: &Element) -> Result<Vec<(i32, i32)>, DocxError> {
+        let kinds = ["wrapTight", "wrapThrough"];
+        let kind = kinds.iter().find_map(|name| part(anchor, name));
+        let Some(polygon) = kind.and_then(|kind| part(kind, "wrapPolygon")) else {
+            return Ok(Vec::new());
+        };
+        let mut points = Vec::new();
+        for point in &polygon.children {
+            let side = |name| -> Result<Option<i32>, DocxError> {
+                let value = point.attr(self.xml, name)?;
+                // A contour may reach a little past the picture, but not over the whole page.
+                Ok(value
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .map(|v| v.clamp(-21600, 43200)))
+            };
+            if let (Some(x), Some(y)) = (side("x")?, side("y")?) {
+                points.push((x, y));
+            }
+        }
+        // Without any height there is nothing to follow.
+        if points.iter().all(|p| p.1 == points[0].1) {
+            points.clear();
+        }
+        Ok(points)
+    }
+
     /// The picture in a `drawing`.
     fn image(&self, drawing: &Element) -> Result<Option<Image>, DocxError> {
         let child = part;
@@ -570,6 +597,10 @@ impl<'a> BlockReader<'a> {
                 number(crop, "r")?,
                 number(crop, "b")?,
             ],
+            contour: match float {
+                Some(_) => self.contour(inline)?,
+                None => Vec::new(),
+            },
             float,
             data: data.clone(),
         }))
@@ -1145,7 +1176,10 @@ mod tests {
             anchor(0, "paragraph", "wrapNone"),
             anchor(0, "paragraph", "wrapSquare"),
             anchor(0, "paragraph", r#"wrapSquare wrapText="left""#),
-            anchor(0, "paragraph", r#"wrapTight wrapText="right""#),
+            anchor(0, "paragraph", r#"wrapTight wrapText="right""#).replace(
+                r#""right"/>"#,
+                r#""right"><wp:wrapPolygon><wp:start x="0" y="-50"/><wp:lineTo x="21600" y="21600"/><wp:lineTo x="0" y="99999"/></wp:wrapPolygon></wp:wrapTight>"#,
+            ),
             anchor(0, "paragraph", r#"wrapSquare wrapText="largest""#),
             anchor(0, "paragraph", "wrapTopAndBottom"),
             anchor(0, "page", "wrapTopAndBottom"),
@@ -1166,6 +1200,10 @@ mod tests {
             ("word/media/a.png", "data"),
         ]))
         .unwrap();
+        let contours = file.document().styles.images.values();
+        let contours: Vec<_> = contours.map(|image| image.contour.clone()).collect();
+        assert_eq!(contours[4], [(0, -50), (21600, 21600), (0, 43200)]);
+        assert!(contours[3].is_empty());
         let images = file.document().styles.images.values();
         let found: Vec<_> = images.map(|image| image.float.unwrap()).collect();
         let float = |origin, wrap| Float {

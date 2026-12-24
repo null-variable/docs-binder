@@ -477,6 +477,7 @@ mod tests {
                 width: 2880,
                 height: 2880,
                 crop: [50_000, 0, 0, 0],
+                contour: Vec::new(),
                 float: None,
                 data,
             };

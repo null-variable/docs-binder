@@ -235,12 +235,14 @@ pub struct Image {
     /// Parts cut off at the left, top, right and bottom, in 1/100,000 of the whole picture.
     pub crop: [u32; 4],
     pub float: Option<Float>,
+    /// Corners of the outline that text follows, in 1/21,600 of the shown size. Empty for the whole box.
+    pub contour: Vec<(i32, i32)>,
     /// The file as it is stored.
     pub data: Arc<[u8]>,
 }
 
 impl std::hash::Hash for Image {
-    /// Leaves out the data, which is large and belongs to the id.
+    /// Leaves out the data and the contour, which are large and belong to the id.
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         (self.id, self.width, self.height, self.crop, self.float).hash(state);
     }

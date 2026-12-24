@@ -481,6 +481,8 @@ impl Reader<'_> {
             width: width / TWIP,
             height: height / TWIP,
             crop,
+            // shortcut: the file has no outline, trace the clear parts of the picture when a document with TIGHT shows it
+            contour: Vec::new(),
             float,
             data: data.clone(),
         }))
