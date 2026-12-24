@@ -367,7 +367,7 @@ impl Reader<'_> {
             }
         }
         if let Some(format) = self.header.paragraphs.get(&format) {
-            self.styles.own_layouts.insert(start, *format);
+            self.styles.own_layouts.insert(start, format.clone());
         }
         let paragraph = Arc::new(Block::Paragraph(Paragraph {
             id,
@@ -863,7 +863,7 @@ impl Writer<'_> {
         let mut tag = opening(source, &element);
         if p.format != ParagraphFormat::default() {
             let from = element.attr(source, "paraPrIDRef")?.unwrap_or_default();
-            let id = self.formats.paragraph(&from, p.format)?;
+            let id = self.formats.paragraph(&from, p.format.clone())?;
             tag = with_attribute(&tag, "paraPrIDRef", &id);
         }
         if is_copy {

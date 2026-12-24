@@ -49,7 +49,8 @@ impl Docx {
         let numbering = read_numbering(&mut package, &part, &theme).unwrap_or_default();
         let sheet = read_styles(&mut package, &part, theme.clone(), &numbering);
         let styles_known = sheet.is_ok();
-        let sheet = sheet.unwrap_or_else(|_| StyleSheet::new(theme));
+        let mut sheet = sheet.unwrap_or_else(|_| StyleSheet::new(theme));
+        sheet.styles.default_tab = read_default_tab(&mut package, &part).unwrap_or_default();
         let images = read_images(&mut package, &part).unwrap_or_default();
         let original = read(&xml, sheet, numbering, images)?;
         Ok(Self {
@@ -136,6 +137,21 @@ fn read_numbering(
         Some(name) => Numbering::read(&package.part(&name)?, theme),
         None => Ok(Numbering::default()),
     }
+}
+
+/// Distance between tab stops, from the settings of the document.
+fn read_default_tab(package: &mut Package, part: &str) -> Result<Option<u32>, DocxError> {
+    let Some(name) = package.related(part, "/settings")? else {
+        return Ok(None);
+    };
+    let xml = package.part(&name)?;
+    let root = xml::parse(&xml)?;
+    let w = split(root.name).0;
+    let Some(e) = root.child(&format!("{w}defaultTabStop")) else {
+        return Ok(None);
+    };
+    Ok(e.attr(&xml, &format!("{w}val"))?
+        .and_then(|v| v.parse().ok()))
 }
 
 fn read_theme(package: &mut Package, part: &str) -> Result<Theme, DocxError> {
@@ -386,7 +402,7 @@ impl<'a> BlockReader<'a> {
         // shortcut: a paragraph that leaves the list of its style keeps the indents of the list, drop them when a document shows it
         if let Some((list, level)) = self.numbering.level(place) {
             if own.is_set() {
-                layout = level.layout.with(layout);
+                layout = level.layout.clone().with(layout);
             }
             let mark = properties.and_then(|p| p.child(&format!("{}rPr", self.w)));
             let format = match mark {
@@ -405,8 +421,8 @@ impl<'a> BlockReader<'a> {
         if let Some(cell) = &self.around {
             if cell.layout != ParagraphFormat::default() {
                 let style = self.sheet.own_layouts.get(style.as_deref().unwrap_or(""));
-                let style = style.copied().unwrap_or_default();
-                layout = cell.layout.with(style).with(layout);
+                let style = style.cloned().unwrap_or_default();
+                layout = cell.layout.clone().with(style).with(layout);
             }
             if cell.text != CharFormat::default() {
                 let text = self.sheet.in_table(style.as_deref(), cell.text.clone());
@@ -721,7 +737,7 @@ fn write_paragraph(
             _ => kept.push_str(&source[properties.span.clone()]),
         }
     }
-    out.push_str(&styles::paragraph_properties(w, &kept, p.format)?);
+    out.push_str(&styles::paragraph_properties(w, &kept, p.format.clone())?);
 
     for inline in &p.inlines {
         match inline {
@@ -915,16 +931,53 @@ mod tests {
             indent_right: Some(0),
             first_line: Some(200),
             line_spacing: Some(model::LineSpacing::Multiple(360)),
-            ..plain
+            ..plain.clone()
         };
         let own = ParagraphFormat {
             align: Some(model::Align::Justify),
             space_after: Some(0),
             first_line: Some(-100),
             line_spacing: Some(model::LineSpacing::Exactly(300)),
-            ..sub
+            ..sub.clone()
         };
         assert_eq!(layouts, [plain, sub, own]);
+    }
+
+    #[test]
+    fn reads_tab_stops() {
+        let styles = r#"<w:styles><w:style w:type="paragraph" w:styleId="Toc"><w:pPr><w:tabs>
+            <w:tab w:val="right" w:leader="dot" w:pos="9000"/><w:tab w:val="left" w:pos="400"/>
+        </w:tabs></w:pPr></w:style></w:styles>"#;
+        let document = r#"<w:document><w:body><w:p><w:pPr><w:pStyle w:val="Toc"/><w:tabs>
+            <w:tab w:val="clear" w:pos="400"/><w:tab w:val="decimal" w:pos="800"/><w:tab w:val="left" w:pos="x"/>
+        </w:tabs></w:pPr></w:p></w:body></w:document>"#;
+        let file = Docx::open(zipped(&[
+            ("_rels/.rels", RELS),
+            ("word/document.xml", document),
+            (
+                "word/_rels/document.xml.rels",
+                r#"<Relationships><Relationship Type="x/styles" Target="styles.xml"/><Relationship Type="x/settings" Target="settings.xml"/></Relationships>"#,
+            ),
+            ("word/styles.xml", styles),
+            (
+                "word/settings.xml",
+                r#"<w:settings><w:defaultTabStop w:val="800"/></w:settings>"#,
+            ),
+        ]))
+        .unwrap();
+        let d = file.document();
+        assert_eq!(d.styles.default_tab, Some(800));
+        let tabs = d.styles.layout(d.paragraphs()[0]).tabs;
+        let tabs: Vec<_> = tabs.iter().map(|t| (t.at, t.align, t.leader)).collect();
+        use model::TabAlign::{Clear, Decimal, Right};
+        assert_eq!(
+            tabs,
+            [
+                (400, Clear, None),
+                (800, Decimal, None),
+                (9000, Right, Some('.'))
+            ]
+        );
     }
 
     #[test]

@@ -992,7 +992,7 @@ impl DocumentView {
             .filter(|(_, changes)| *changes != ParagraphFormat::default())
             .map(|(p, changes)| Op::FormatParagraph {
                 node: p.id,
-                format: p.format.with(changes),
+                format: p.format.clone().with(changes),
             })
             .collect();
         if ops.is_empty() {

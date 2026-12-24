@@ -98,9 +98,30 @@ pub enum LineSpacing {
     Exactly(u32),
 }
 
+/// What stands at a tab stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TabAlign {
+    Left,
+    Center,
+    Right,
+    /// The decimal point.
+    Decimal,
+    /// Takes away the stop that a style below has here.
+    Clear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabStop {
+    /// Twips from the left edge of the paragraph's area.
+    pub at: i32,
+    pub align: TabAlign,
+    /// Repeated in the room the tab takes.
+    pub leader: Option<char>,
+}
+
 /// Paragraph formatting. `None` leaves the value to the style below. Lengths are in twips,
 /// 1/20 of a point.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParagraphFormat {
     pub align: Option<Align>,
     pub space_before: Option<u32>,
@@ -119,12 +140,22 @@ pub struct ParagraphFormat {
     pub widow_control: Option<bool>,
     /// Lines may end inside of Korean words.
     pub break_words: Option<bool>,
+    /// By position. They add to those of the style below.
+    #[serde(default)]
+    pub tabs: Vec<TabStop>,
 }
 
 impl ParagraphFormat {
     /// This format with the values that `over` sets replaced.
     pub fn with(self, over: Self) -> Self {
+        let mut tabs = self.tabs;
+        if !over.tabs.is_empty() {
+            tabs.retain(|tab| over.tabs.iter().all(|o| o.at != tab.at));
+            tabs.extend(over.tabs);
+            tabs.sort_by_key(|tab| tab.at);
+        }
         Self {
+            tabs,
             align: over.align.or(self.align),
             space_before: over.space_before.or(self.space_before),
             space_after: over.space_after.or(self.space_after),
@@ -252,6 +283,8 @@ impl std::hash::Hash for Image {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Styles {
     pub profile: Profile,
+    /// Distance in twips between the tab stops that every paragraph has.
+    pub default_tab: Option<u32>,
     /// For paragraphs without a known style.
     pub default: CharFormat,
     pub paragraphs: BTreeMap<String, CharFormat>,
@@ -284,10 +317,10 @@ impl Styles {
     pub fn layout(&self, p: &Paragraph) -> ParagraphFormat {
         let base = p.style.as_ref().and_then(|s| self.layouts.get(s));
         let own = self.own_layouts.get(&p.source.start);
-        base.copied()
-            .unwrap_or(self.default_layout)
-            .with(own.copied().unwrap_or_default())
-            .with(p.format)
+        base.unwrap_or(&self.default_layout)
+            .clone()
+            .with(own.cloned().unwrap_or_default())
+            .with(p.format.clone())
     }
 
     /// The format of text in this paragraph.

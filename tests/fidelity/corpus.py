@@ -29,6 +29,8 @@ WIDE = '<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="10
 LETTER = '<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>'
 NARROW = '<w:pgSz w:w="8391" w:h="11906"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>'
 
+TAB = "<w:r><w:tab/></w:r>"
+
 
 def r(text, props=""):
     return f'<w:r><w:rPr>{props}</w:rPr><w:t xml:space="preserve">{text}</w:t></w:r>'
@@ -226,6 +228,7 @@ FILES = {
     "pictures-contour": p(tight(floating(160, 120, ("column", offset(0)), ("paragraph", offset(0)), 'wrapTight wrapText="bothSides"'), [(0, 0), (21600, 21600), (0, 21600)]) + r(LATIN * 5)) + p(tight(floating(160, 120, ("column", offset(140)), ("paragraph", offset(0)), 'wrapTight wrapText="bothSides"'), [(10800, 0), (21600, 10800), (10800, 21600), (0, 10800)]) + r(KOREAN * 5)) + p(MIXED),
     "pictures-below-earlier-text": p(LATIN * 4) + p(KOREAN * 2) + p(floating(150, 90, ("margin", offset(0)), ("margin", offset(30)), 'wrapSquare wrapText="bothSides"') + r(MIXED)) + p(LATIN),
     "pictures-text-on-one-side": p(floating(100, 90, ("column", offset(200)), ("paragraph", offset(0)), 'wrapSquare wrapText="right"') + r(LATIN * 4)) + p(floating(100, 90, ("column", offset(150)), ("paragraph", offset(0)), 'wrapSquare wrapText="left"') + r(KOREAN * 4)) + p(MIXED),
+    "tabs": "".join(p(r(a) + TAB + r(b) + TAB + r(c), '<w:tabs><w:tab w:val="center" w:pos="4000"/><w:tab w:val="decimal" w:pos="7000"/></w:tabs>') for a, b, c in [("Item", "부서", "1.25"), ("Longer item", "개발부 둘째 팀", "1200.5")]) + "".join(p(r(title) + TAB + r(page), '<w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9000"/></w:tabs>') for title, page in [("Introduction", "1"), ("추진 현황", "12"), ("Appendix", "108")]) + p(r("a") + TAB + r("default stops") + TAB + r("b")),
     "letter": (paragraphs(LATIN, 20), LETTER),
     "landscape": (paragraphs(KOREAN, 20), WIDE),
     "narrow-page": (paragraphs(MIXED, 20), NARROW),

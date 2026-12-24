@@ -6,13 +6,17 @@ pub mod grid;
 pub mod names;
 pub mod pages;
 
-use std::{ops::Range, sync::Arc};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    ops::Range,
+    sync::Arc,
+};
 
 use fonts::{FaceId, Fonts};
 use icu_segmenter::LineSegmenter;
 use model::{
     Align, CharFormat, Gap, Image, Inline, Label, LineSpacing, OpaqueKind, Paragraph,
-    ParagraphFormat, Profile, RunFormat, Script, Styles,
+    ParagraphFormat, Profile, RunFormat, Script, Styles, TabAlign, TabStop,
 };
 
 /// A twip in layout units.
@@ -21,8 +25,7 @@ pub const TWIP: i32 = 5;
 const HALF_POINT: i32 = 50;
 /// Size of superscripts and subscripts in percent of the text around them, as LibreOffice has it.
 const SCRIPT_SIZE: i32 = 58;
-/// Distance between tab stops.
-// shortcut: tab stops of the document are not read, use them when a document shows it
+/// Distance between tab stops when the document gives none.
 const TAB: i32 = 720 * TWIP;
 
 /// The least room next to a picture that gets text, an inch as in Word.
@@ -210,6 +213,7 @@ pub fn paragraph(
     let text = p.text();
     let mut shaped = Shaped {
         profile: styles.profile,
+        default_tab: styles.default_tab,
         ..Shaped::default()
     };
     if let Some(label) = label {
@@ -299,6 +303,7 @@ pub fn paragraph(
         (run.ascent, run.descent) = fonts.face(id).plain_extents(run.size);
         run.more = 0;
     }
+    shaped.shape_leaders(&format.tabs, fonts);
     shaped.lines(&text, &format, width, empty, areas)
 }
 
@@ -331,6 +336,9 @@ struct Shaped {
     runs: Vec<Run>,
     atoms: Vec<Atom>,
     label: Option<ShapedLabel>,
+    default_tab: Option<u32>,
+    /// Glyph and width of the characters that fill tabs, by the run of the tab.
+    leaders: HashMap<(usize, char), (u32, i32)>,
 }
 
 struct ShapedLabel {
@@ -501,6 +509,88 @@ impl Shaped {
         }
     }
 
+    fn shape_leaders(&mut self, tabs: &[TabStop], fonts: &mut Fonts) {
+        for leader in tabs.iter().filter_map(|tab| tab.leader) {
+            for atom in self.atoms.iter().filter(|a| a.kind == Kind::Tab) {
+                let run = &self.runs[atom.run];
+                let (Some(face), Entry::Vacant(place)) =
+                    (run.face, self.leaders.entry((atom.run, leader)))
+                else {
+                    continue;
+                };
+                let buffer = fonts
+                    .face(face)
+                    .shape(leader.encode_utf8(&mut [0; 4]), run.size);
+                let glyph = buffer.glyph_infos().first().map(|g| g.glyph_id);
+                let width = buffer.glyph_positions().first().map(|p| p.x_advance);
+                if let (Some(glyph), Some(width @ 1..)) = (glyph, width) {
+                    place.insert((glyph, width));
+                }
+            }
+        }
+    }
+
+    /// The tab stop after `x`. The left indent is one too, for a first line that hangs out.
+    fn stop(&self, tabs: &[TabStop], x: i32, indent: i32, edge: i32) -> TabStop {
+        let left = |at| TabStop {
+            at,
+            align: TabAlign::Left,
+            leader: None,
+        };
+        // Text at the end of a line may have its stop a little outside of the margin.
+        let set = tabs
+            .iter()
+            .filter_map(|tab| match (tab.align, tab.at * TWIP) {
+                (TabAlign::Clear, _) => None,
+                (TabAlign::Left, at) => (at <= edge).then_some(TabStop { at, ..*tab }),
+                (_, at) => Some(TabStop {
+                    at: at.min(edge),
+                    ..*tab
+                }),
+            });
+        let next = set.into_iter().find(|tab| tab.at > x).unwrap_or_else(|| {
+            let distance = self.default_tab.filter(|v| *v > 0).map_or(TAB, length);
+            left((x.div_euclid(distance) + 1) * distance)
+        });
+        match x < indent && indent < next.at {
+            true => left(indent),
+            false => next,
+        }
+    }
+
+    /// How much of the text after a tab stands in front of the stop.
+    fn before_stop(&self, text: &str, from: usize, align: TabAlign) -> i32 {
+        let ends = |a: &Atom| {
+            matches!(a.kind, Kind::Tab | Kind::Break | Kind::PageBreak)
+                || align == TabAlign::Decimal && text[a.at..].starts_with('.')
+        };
+        let atoms = self.atoms[from..].iter().take_while(|a| !ends(a));
+        let width = || atoms.fold(0i32, |sum, a| sum.saturating_add(a.advance));
+        match align {
+            TabAlign::Left | TabAlign::Clear => 0,
+            TabAlign::Center => width() / 2,
+            TabAlign::Right | TabAlign::Decimal => width(),
+        }
+    }
+
+    /// The characters that fill a tab. Those of all lines stand below each other.
+    fn leader(&self, tab: &Atom, leader: char, (x, advance): (i32, i32)) -> Vec<GlyphRun> {
+        let Some((glyph, width)) = self.leaders.get(&(tab.run, leader)) else {
+            return Vec::new();
+        };
+        let first = (x + width - 1).div_euclid(*width);
+        let end = (x + advance).div_euclid(*width);
+        let placed: Vec<_> = (first..end).map(|i| (i * width, *width)).collect();
+        let atoms = placed.iter().map(|_| Atom {
+            at: tab.at,
+            kind: Kind::Text,
+            run: tab.run,
+            advance: *width,
+            glyphs: vec![(*glyph, 0, 0)],
+        });
+        self.glyph_runs(&atoms.collect::<Vec<_>>(), &placed)
+    }
+
     fn lines(
         &self,
         text: &str,
@@ -544,8 +634,12 @@ impl Shaped {
                     left += atom.advance;
                 }
                 left = match label.gap {
-                    Gap::Tab if left < indent => indent,
-                    Gap::Tab => (left.div_euclid(TAB) + 1) * TAB,
+                    Gap::Tab if left < indent => {
+                        let mut set = format.tabs.iter().filter(|t| t.align != TabAlign::Clear);
+                        let set = set.find(|t| t.at * TWIP > left);
+                        set.map_or(indent, |t| indent.min(t.at * TWIP))
+                    }
+                    Gap::Tab => self.stop(&format.tabs, left, indent, edge).at,
                     Gap::Space | Gap::Nothing => left,
                     // At most a few times the size, and the 22 inches of other lengths.
                     Gap::Percent(v) => left + label.size / 100 * v.min(1000) as i32,
@@ -568,13 +662,19 @@ impl Shaped {
                 // Something has to go on the line, but a word is not cut while there is more room.
                 let has_to_fit = begin == start && i + 1 == parts.len();
                 let mut x = left;
+                let mut leaders = Vec::new();
                 let mut opportunity = None;
                 while let Some(atom) = self.atoms.get(end) {
                     if end > begin && breaks.binary_search(&atom.at).is_ok() {
                         opportunity = Some(end);
                     }
                     let advance = match atom.kind {
-                        Kind::Tab => (x.div_euclid(TAB) + 1) * TAB - x,
+                        Kind::Tab => {
+                            let stop = self.stop(&format.tabs, x, indent, edge);
+                            leaders.extend(stop.leader.map(|c| (end, c)));
+                            let before = self.before_stop(text, end + 1, stop.align);
+                            (stop.at - x).saturating_sub(before).max(0)
+                        }
                         Kind::Break | Kind::PageBreak => 0,
                         _ => atom.advance,
                     };
@@ -604,6 +704,9 @@ impl Shaped {
                     runs = self.glyph_runs(label.map_or(&[][..], |l| &l.atoms), &labelled);
                 }
                 runs.extend(self.glyph_runs(atoms, part));
+                for (i, leader) in leaders.into_iter().filter(|(i, _)| *i < end) {
+                    runs.extend(self.leader(&self.atoms[i], leader, part[i - begin]));
+                }
                 if is_last {
                     break;
                 }
@@ -1029,7 +1132,14 @@ mod tests {
         let text = "aa aa aa aa";
         let first = |align| {
             let align = Some(align);
-            let lines = lines(text, 5000, ParagraphFormat { align, ..format });
+            let lines = lines(
+                text,
+                5000,
+                ParagraphFormat {
+                    align,
+                    ..format.clone()
+                },
+            );
             assert_eq!(cut(text, &lines), ["aa aa ", "aa aa"]);
             let run = |l: &Line| (l.runs[0].x, l.runs[0].width);
             (run(&lines[0]), run(&lines[1]))
@@ -1050,6 +1160,39 @@ mod tests {
         assert_eq!((line.height, line.baseline), (1500, 1200));
         let tab = &lines("a\tb", 9000, ParagraphFormat::default())[0];
         assert_eq!(tab.runs[0].width, TAB + 500);
+    }
+
+    #[test]
+    fn tabs_go_to_the_stops_of_the_paragraph() {
+        let place = |text: &str, stops: &[(i32, TabAlign)], left, first| {
+            let stops = stops.iter().map(|(at, align)| TabStop {
+                at: *at,
+                align: *align,
+                leader: None,
+            });
+            let format = ParagraphFormat {
+                tabs: stops.collect(),
+                indent_left: Some(left),
+                first_line: Some(first),
+                ..ParagraphFormat::default()
+            };
+            let lines = lines(text, 10000, format);
+            assert_eq!(lines.len(), 1, "{text}");
+            lines[0].x(text.rfind('\t').unwrap() + 1)
+        };
+        use TabAlign::{Center, Clear, Decimal, Left, Right};
+        assert_eq!(place("a\tbc", &[(400, Left)], 0, 0), 2000);
+        assert_eq!(place("a\tbc", &[(1000, Center)], 0, 0), 4500);
+        assert_eq!(place("a\tbc", &[(1000, Right)], 0, 0), 4000);
+        assert_eq!(place("a\tb.cd", &[(1000, Decimal)], 0, 0), 4500);
+        // The text goes on where the tab has no room, and the default stops follow the last one.
+        assert_eq!(place("abc\tdefg", &[(400, Right)], 0, 0), 1500);
+        assert_eq!(place("a\tb\tc", &[(400, Left)], 0, 0), 3600);
+        assert_eq!(place("a\tb", &[(400, Clear)], 0, 0), 3600);
+        // A stop outside of the margin.
+        assert_eq!(place("a\tbc", &[(2100, Right)], 0, 0), 9000);
+        // The first line hangs out.
+        assert_eq!(place("a\tb", &[(900, Left)], 500, -500), 2500);
     }
 
     #[test]
@@ -1134,26 +1277,26 @@ mod tests {
         let text = "aaaa bbbb";
         let left = Align::Left;
         assert_eq!(
-            place(text, "1.", left, Gap::Tab, hanging),
+            place(text, "1.", left, Gap::Tab, hanging.clone()),
             (1000, vec![3000, 3000])
         );
         // A label past the indent goes on to the next tab stop.
         assert_eq!(
-            place("a", "10000.", left, Gap::Tab, hanging),
+            place("a", "10000.", left, Gap::Tab, hanging.clone()),
             (1000, vec![7200])
         );
         assert_eq!(
-            place("a", "1.", left, Gap::Space, hanging),
+            place("a", "1.", left, Gap::Space, hanging.clone()),
             (1000, vec![2500])
         );
         assert_eq!(
-            place("a", "1.", Align::Right, Gap::Nothing, hanging),
+            place("a", "1.", Align::Right, Gap::Nothing, hanging.clone()),
             (0, vec![1000])
         );
         // The other lines follow the text of the first.
         let plain = ParagraphFormat::default();
         assert_eq!(
-            place("aaaa bbbbb", "1.", left, Gap::Percent(50), plain),
+            place("aaaa bbbbb", "1.", left, Gap::Percent(50), plain.clone()),
             (0, vec![1500, 1500])
         );
         let centered = ParagraphFormat {
@@ -1162,11 +1305,11 @@ mod tests {
         };
         // Both move together.
         assert_eq!(
-            place("a", "1.", left, Gap::Nothing, centered),
+            place("a", "1.", left, Gap::Nothing, centered.clone()),
             (2250, vec![3250])
         );
         assert_eq!(
-            place("", "1.", left, Gap::Nothing, centered),
+            place("", "1.", left, Gap::Nothing, centered.clone()),
             (2500, vec![3500])
         );
     }

@@ -816,7 +816,7 @@ fn changes(
         }
         let changes = format.paragraph()?;
         if changes != ParagraphFormat::default() {
-            let set = document.paragraph(node).map(|p| p.format);
+            let set = document.paragraph(node).map(|p| p.format.clone());
             let format = set.unwrap_or_default().with(changes);
             add(document, Op::FormatParagraph { node, format })?;
         }

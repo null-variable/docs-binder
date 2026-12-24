@@ -1680,20 +1680,26 @@ mod tests {
         let plain = ParagraphFormat::default();
         let next = ParagraphFormat {
             keep_next: Some(true),
-            ..plain
+            ..plain.clone()
         };
         let whole = ParagraphFormat {
             keep_lines: Some(true),
-            ..plain
+            ..plain.clone()
         };
         let all = |blocks| nodes(&lines(blocks, Styles::default()));
-        let three = || block(1, "a\na\na", plain);
-        let heading = |format| vec![three(), block(2, "h", format), block(3, "b\nb", plain)];
-        assert_eq!(all(heading(plain)), [vec![1, 1, 1, 2], vec![3, 3]]);
-        assert_eq!(all(heading(next)), [vec![1, 1, 1], vec![2, 3, 3]]);
+        let three = || block(1, "a\na\na", plain.clone());
+        let heading = |format| {
+            vec![
+                three(),
+                block(2, "h", format),
+                block(3, "b\nb", plain.clone()),
+            ]
+        };
+        assert_eq!(all(heading(plain.clone())), [vec![1, 1, 1, 2], vec![3, 3]]);
+        assert_eq!(all(heading(next.clone())), [vec![1, 1, 1], vec![2, 3, 3]]);
 
         let cell = Cell {
-            blocks: vec![Arc::new(block(3, "c", plain))],
+            blocks: vec![Arc::new(block(3, "c", plain.clone()))],
             span: 1,
             continues: false,
             align: CellAlign::Top,
@@ -1709,29 +1715,35 @@ mod tests {
                 ..Row::default()
             }],
         });
-        let blocks = vec![three(), block(2, "h", next), table];
+        let blocks = vec![three(), block(2, "h", next.clone()), table];
         assert_eq!(all(blocks), [vec![1, 1, 1], vec![2, 3]]);
 
-        let long = |lines, format| vec![block(1, "a\na", plain), block(2, lines, format)];
+        let long = |lines, format| vec![block(1, "a\na", plain.clone()), block(2, lines, format)];
         let four = "b\nb\nb\nb";
-        assert_eq!(all(long(four, plain)), [vec![1, 1, 2, 2], vec![2, 2]]);
-        assert_eq!(all(long(four, whole)), [vec![1, 1], vec![2; 4]]);
+        assert_eq!(
+            all(long(four, plain.clone())),
+            [vec![1, 1, 2, 2], vec![2, 2]]
+        );
+        assert_eq!(all(long(four, whole.clone())), [vec![1, 1], vec![2; 4]]);
         // What needs more than a page is divided as usual.
         let five = "b\nb\nb\nb\nb";
-        assert_eq!(all(long(five, whole)), [vec![1, 1, 2, 2], vec![2; 3]]);
+        assert_eq!(
+            all(long(five, whole.clone())),
+            [vec![1, 1, 2, 2], vec![2; 3]]
+        );
 
         let alone = ParagraphFormat {
             widow_control: Some(false),
-            ..plain
+            ..plain.clone()
         };
         let blocks = |format| vec![three(), block(2, "b\nb", format)];
-        assert_eq!(all(blocks(plain)), [vec![1; 3], vec![2; 2]]);
-        assert_eq!(all(blocks(alone)), [vec![1, 1, 1, 2], vec![2]]);
+        assert_eq!(all(blocks(plain.clone())), [vec![1; 3], vec![2; 2]]);
+        assert_eq!(all(blocks(alone.clone())), [vec![1, 1, 1, 2], vec![2]]);
         let breaks = ParagraphFormat {
             page_break_before: Some(true),
-            ..plain
+            ..plain.clone()
         };
-        let blocks = vec![block(1, "a", breaks), block(2, "b", breaks)];
+        let blocks = vec![block(1, "a", breaks.clone()), block(2, "b", breaks.clone())];
         assert_eq!(all(blocks), [vec![1], vec![2]]);
     }
 

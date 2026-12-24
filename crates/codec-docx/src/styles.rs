@@ -7,7 +7,7 @@ use std::{
 
 use model::{
     Align, Border, CellAlign, CellBorders, CellMargins, CharFormat, LineSpacing, ParagraphFormat,
-    Script, Styles,
+    Script, Styles, TabAlign, TabStop,
 };
 use quick_xml::escape::escape;
 
@@ -511,14 +511,16 @@ impl StyleSheet {
         let layouts = |base: ParagraphFormat| -> BTreeMap<_, _> {
             let layouts = paragraphs.keys().map(|id| {
                 let mut place = ListPlace::default();
-                let layout = chain(&paragraphs, id).into_iter().fold(base, |all, s| {
-                    place = place.with(s.list);
-                    // A style wins over the list it names, but not over one named further down.
-                    let list = s.list.is_set().then_some(place);
-                    let level = list.and_then(|place| numbering.level(place));
-                    let list = level.map(|(_, l)| l.layout).unwrap_or_default();
-                    all.with(list).with(s.layout)
-                });
+                let layout = chain(&paragraphs, id)
+                    .into_iter()
+                    .fold(base.clone(), |all, s| {
+                        place = place.with(s.list);
+                        // A style wins over the list it names, but not over one named further down.
+                        let list = s.list.is_set().then_some(place);
+                        let level = list.and_then(|place| numbering.level(place));
+                        let list = level.map(|(_, l)| l.layout.clone()).unwrap_or_default();
+                        all.with(list).with(s.layout.clone())
+                    });
                 (id.clone(), layout)
             });
             layouts.collect()
@@ -537,10 +539,10 @@ impl StyleSheet {
             list_places.insert(String::new(), *own);
         }
         let mut own_layouts = layouts(ParagraphFormat::default());
-        let layouts = layouts(default_layout);
+        let layouts = layouts(default_layout.clone());
         // Paragraphs that name no style have the default one.
         if let Some(own) = default_id.as_ref().and_then(|id| own_layouts.get(id)) {
-            own_layouts.insert(String::new(), *own);
+            own_layouts.insert(String::new(), own.clone());
         }
         let tables: BTreeMap<_, _> = tables
             .keys()
@@ -568,7 +570,7 @@ impl StyleSheet {
             styles: Styles {
                 default_layout: default_id
                     .as_ref()
-                    .and_then(|id| layouts.get(id).copied())
+                    .and_then(|id| layouts.get(id).cloned())
                     .unwrap_or(default_layout),
                 layouts,
                 default: default_id
@@ -655,6 +657,7 @@ pub fn paragraph_format(
         Ok(Some(is_on(value.as_deref().unwrap_or("1"))))
     };
     Ok(ParagraphFormat {
+        tabs: tab_stops(xml, w, properties)?,
         align: value("jc", &["val"])?.map(|v| match v.as_str() {
             "center" => Align::Center,
             "right" | "end" => Align::Right,
@@ -678,6 +681,39 @@ pub fn paragraph_format(
         // shortcut: `wordWrap` is not read, use it when it is known what Word does with Korean text
         break_words: None,
     })
+}
+
+fn tab_stops(xml: &str, w: &str, properties: &Element) -> Result<Vec<TabStop>, DocxError> {
+    let mut stops: Vec<TabStop> = Vec::new();
+    let list = properties.child(&format!("{w}tabs"));
+    // At most the 64 stops Word allows.
+    for e in list.map_or(&[][..], |l| &l.children).iter().take(64) {
+        let value = |name: &str| e.attr(xml, &format!("{w}{name}"));
+        let Some(at) = value("pos")?.and_then(|v| v.parse::<i32>().ok()) else {
+            continue;
+        };
+        let align = match value("val")?.as_deref() {
+            Some("clear") => TabAlign::Clear,
+            Some("center") => TabAlign::Center,
+            Some("right" | "end") => TabAlign::Right,
+            Some("decimal") => TabAlign::Decimal,
+            // shortcut: the line of a `bar` is not drawn, add it when a document uses it
+            Some("bar") => continue,
+            _ => TabAlign::Left,
+        };
+        let leader = match value("leader")?.as_deref() {
+            Some("dot") => Some('.'),
+            Some("hyphen") => Some('-'),
+            Some("underscore" | "heavy") => Some('_'),
+            Some("middleDot") => Some('·'),
+            _ => None,
+        };
+        let at = at.clamp(-31680, 31680);
+        stops.retain(|stop| stop.at != at);
+        stops.push(TabStop { at, align, leader });
+    }
+    stops.sort_by_key(|stop| stop.at);
+    Ok(stops)
 }
 
 /// Page setup from a `sectPr` element.

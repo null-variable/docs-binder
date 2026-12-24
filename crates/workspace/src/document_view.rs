@@ -121,7 +121,7 @@ fn describe(document: &Document, op: &Op) -> Option<SharedString> {
             (part, values.into_iter().flatten().collect::<Vec<_>>())
         }
         Op::FormatParagraph { format, .. } => {
-            let old = document.paragraph(op.nodes()[0])?.format;
+            let old = &document.paragraph(op.nodes()[0])?.format;
             let points = |twips: u32| twips as f32 / 20.;
             let length = |name, new: Option<u32>, old| {
                 let new = new.filter(|_| new != old);

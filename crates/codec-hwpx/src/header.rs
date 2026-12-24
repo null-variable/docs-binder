@@ -384,6 +384,8 @@ fn paragraph_format(xml: &str, e: &Element) -> Result<ParagraphFormat, HwpxError
         widow_control: on("widowOrphan")?,
         // Files of Hangul break lines inside of words with `KEEP_WORD` and between them with `BREAK_WORD`.
         break_words: setting("breakNonLatinWord")?.map(|v| v == "KEEP_WORD"),
+        // shortcut: tab stops of Hangul are not read, add them when a document uses them
+        tabs: Vec::new(),
     })
 }
 
@@ -628,8 +630,8 @@ impl<'a> Formats<'a> {
             };
             edit(child(source, "align"), &[("horizontal", align)])?;
         }
-        let old = self.header.paragraphs.get(from).copied();
-        let new = old.unwrap_or_default().with(changes);
+        let old = self.header.paragraphs.get(from).cloned();
+        let new = old.unwrap_or_default().with(changes.clone());
         let left = new.indent_left.unwrap_or(0) as i32;
         // The file has no negative margins. Layout does not let the first line hang out further either.
         let first = new.first_line.unwrap_or(0).max(-left);
