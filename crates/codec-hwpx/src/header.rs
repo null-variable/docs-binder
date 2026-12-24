@@ -234,7 +234,7 @@ pub fn number_style(name: Option<&str>) -> NumberStyle {
     }
 }
 
-fn color(value: &str) -> Option<u32> {
+pub fn color(value: &str) -> Option<u32> {
     let color = u32::from_str_radix(value.strip_prefix('#')?, 16).ok()?;
     (color <= 0xFF_FFFF).then_some(color)
 }

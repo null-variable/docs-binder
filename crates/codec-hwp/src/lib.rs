@@ -389,6 +389,54 @@ mod tests {
     }
 
     #[test]
+    fn shapes_arrive_with_their_text() {
+        let object = [11, 0, 0, 0, 0, 0, 0, 11];
+        // In the text, 5000 by 2500.
+        let place = [&control(b"gso ")[..], &ints(&[1, 0, 0, 5000, 2500, 0])].concat();
+        let place = [place, shorts(&[0; 4]), ints(&[7, 0]), shorts(&[0])].concat();
+        let sizes = [ints(&[1000, 500, 5000, 2500, 0]), vec![0; 10], shorts(&[1])].concat();
+        let look = [ints(&[0x00FF_0000, 33, 1]), vec![0]].concat();
+        let fill = ints(&[1, 0x0000_00FF, u32::MAX, u32::MAX, 0]);
+        let id = control(b"$rec");
+        let shape = [&id[..], &id, &[0; 12], &sizes, &[0; 144], &look, &fill].concat();
+        let list = [
+            ints(&[1, 1 << 5]),
+            shorts(&[50, 100, 150, 200]),
+            ints(&[5000]),
+        ]
+        .concat();
+        let corners = [vec![0], ints(&[0, 0, 1000, 0, 1000, 500, 0, 500])].concat();
+        let letters: Vec<_> = "안\r".encode_utf16().collect();
+        let body = [
+            paragraph(0, &[&object[..], &[13]].concat(), &[0, 0]),
+            record(55, 1, &place),
+            record(60, 2, &shape),
+            record(56, 3, &list),
+            paragraph(3, &letters, &[0, 0]),
+            record(63, 3, &corners),
+        ]
+        .concat();
+        let converted = to_hwpx(&file(0, &info(), &body)).unwrap();
+        assert_eq!(converted.left_out, 0);
+        let hwpx = Hwpx::open(converted.hwpx).unwrap();
+        let image = hwpx.document().styles.images.values().next().unwrap();
+        assert_eq!((image.width, image.height), (1000, 500));
+        let shape = image.shape.as_ref().unwrap();
+        let points = vec![(0, 0), (21600, 0), (21600, 21600), (0, 21600)];
+        let is_closed = true;
+        assert_eq!(shape.outline, model::Outline::Corners { points, is_closed });
+        assert_eq!(shape.fill, Some(0xFF_0000));
+        let line = shape.line.unwrap();
+        assert_eq!((line.width, line.color), (33, 0xFF));
+        assert_eq!(shape.align, CellAlign::Center);
+        assert_eq!((shape.margins.left, shape.margins.bottom), (10, 40));
+        assert_eq!(shape.text.as_ref().unwrap().paragraphs()[0].text(), "안");
+        for end in 0..body.len() {
+            let _ = to_hwpx(&file(0, &info(), &body[..end]));
+        }
+    }
+
+    #[test]
     fn damaged_and_protected_files_are_refused() {
         let open = |flags| to_hwpx(&file(flags, &info(), &body())).err();
         assert!(matches!(open(2), Some(HwpError::Encrypted)));

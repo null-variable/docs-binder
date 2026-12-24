@@ -9,11 +9,11 @@ use codec_opc::{
     OpcError, Package,
     xml::{self, Element, XmlError},
 };
-use header::{Formats, Header, local, number_style, opening, with_attribute};
+use header::{Formats, Header, color, local, number_style, opening, with_attribute};
 use model::{
-    Align, Block, Cell, CellAlign, CellMargins, CharFormat, Document, Field, Float, Image, Inline,
-    ListItem, NodeId, OBJECT, OpaqueKind, Origin, PageChange, Paragraph, ParagraphFormat, Profile,
-    Row, RunFormat, Running, Section, Spot, Styles, Table, Wrap,
+    Align, Block, Border, Cell, CellAlign, CellMargins, CharFormat, Document, Field, Float, Image,
+    Inline, ListItem, NodeId, OBJECT, OpaqueKind, Origin, Outline, PageChange, Paragraph,
+    ParagraphFormat, Profile, Row, RunFormat, Running, Section, Shape, Spot, Styles, Table, Wrap,
 };
 use quick_xml::escape::partial_escape;
 
@@ -280,7 +280,7 @@ struct Reader<'a> {
     running: Vec<Arc<Document>>,
     /// The styles without anything that belongs to a place in the text.
     plain: Styles,
-    /// A header or a footer is being read.
+    /// A header, a footer or the text of a shape is being read.
     is_running: bool,
     /// What the paragraph that is being read changes about its page.
     change: PageChange,
@@ -332,12 +332,8 @@ impl Reader<'_> {
         Ok(setup)
     }
 
-    /// Reads a header (0) or a footer (1), which stands from its page on until another is set.
-    fn running(&mut self, e: &Element, side: usize) -> Result<(), HwpxError> {
-        let Some(list) = child(e, "subList") else {
-            return Ok(());
-        };
-        let kind = e.attr(self.xml, "applyPageType")?;
+    /// Reads paragraphs that are not part of the text into a document of their own.
+    fn separate(&mut self, list: &Element) -> Result<Document, HwpxError> {
         let plain = Styles {
             default_tab: self.styles.default_tab,
             ..self.plain.clone()
@@ -350,6 +346,20 @@ impl Reader<'_> {
         }
         self.is_running = was_running;
         let styles = std::mem::replace(&mut self.styles, text);
+        Ok(Document {
+            version: 0,
+            blocks,
+            styles: Arc::new(styles),
+        })
+    }
+
+    /// Reads a header (0) or a footer (1), which stands from its page on until another is set.
+    fn running(&mut self, e: &Element, side: usize) -> Result<(), HwpxError> {
+        let Some(list) = child(e, "subList") else {
+            return Ok(());
+        };
+        let kind = e.attr(self.xml, "applyPageType")?;
+        let text = self.separate(list)?;
         let place = self.running.len();
         let align = match list.attr(self.xml, "vertAlign")?.as_deref() {
             Some("TOP") => Some(CellAlign::Top),
@@ -360,11 +370,7 @@ impl Reader<'_> {
         if let Some(align) = align {
             self.styles.running_aligns.insert(place, align);
         }
-        self.running.push(Arc::new(Document {
-            version: 0,
-            blocks,
-            styles: Arc::new(styles),
-        }));
+        self.running.push(Arc::new(text));
         let running = match side {
             0 => &mut self.page.headers,
             _ => &mut self.page.footers,
@@ -642,6 +648,7 @@ impl Reader<'_> {
         }
         Ok(Some(Image {
             id: pic.span.start,
+            shape: None,
             width: width / TWIP,
             height: height / TWIP,
             crop,
@@ -649,6 +656,122 @@ impl Reader<'_> {
             contour: Vec::new(),
             float,
             data: data.clone(),
+        }))
+    }
+
+    /// A drawn shape, if it is in a place that can be shown.
+    // shortcut: turned shapes, round corners, arrows, shadows and dashes are left out and curves are straight between their points, draw them when they can be compared with Hangul
+    fn shape(&mut self, e: &Element) -> Result<Option<Image>, HwpxError> {
+        let xml = self.xml;
+        let float = match number(xml, child(e, "pos"), "treatAsChar")? {
+            Some(1) => None,
+            _ => match self.float(e)? {
+                Some(float) => Some(float),
+                None => return Ok(None),
+            },
+        };
+        let size = |name| number(xml, child(e, "sz"), name);
+        let (Some(width), Some(height)) = (size("width")?, size("height")?) else {
+            return Ok(None);
+        };
+        // Points are measured in the size the shape was drawn with.
+        let part = |p: &Element, name: &str, side: &str| -> Result<i32, HwpxError> {
+            let whole = number(xml, child(e, "orgSz"), side)?.unwrap_or(0).max(1);
+            let v = p.attr(xml, name)?.and_then(|v| v.parse::<i32>().ok());
+            let v = i64::from(v.unwrap_or(0)) * 21600 / i64::from(whole);
+            let flip = if side == "width" {
+                "horizontal"
+            } else {
+                "vertical"
+            };
+            let is_flipped = number(xml, child(e, "flip"), flip)? == Some(1);
+            let v = if is_flipped { 21600 - v } else { v };
+            Ok(v.clamp(-216_000, 216_000) as i32)
+        };
+        let kind = local(e);
+        let outline = if kind == "ellipse" {
+            Outline::Ellipse
+        } else {
+            let mut points = Vec::new();
+            for p in &e.children {
+                match local(p) {
+                    "pt" | "pt0" | "pt1" | "pt2" | "pt3" | "startPt" | "endPt" => {
+                        points.push((part(p, "x", "width")?, part(p, "y", "height")?));
+                    }
+                    "seg" => {
+                        if points.is_empty() {
+                            points.push((part(p, "x1", "width")?, part(p, "y1", "height")?));
+                        }
+                        points.push((part(p, "x2", "width")?, part(p, "y2", "height")?));
+                    }
+                    _ => {}
+                }
+            }
+            let is_closed = match kind {
+                "line" | "connectLine" => false,
+                "curve" => points.len() > 2 && points.first() == points.last(),
+                _ => true,
+            };
+            Outline::Corners { points, is_closed }
+        };
+        let shown = |e: Option<&Element>, name| -> Result<Option<u32>, HwpxError> {
+            let value = e.map(|e| e.attr(xml, name)).transpose()?.flatten();
+            Ok(value.and_then(|v| color(&v)))
+        };
+        let brush = child(e, "fillBrush");
+        let mut fill = shown(brush.and_then(|b| child(b, "winBrush")), "faceColor")?;
+        // shortcut: a gradient is filled with the color between its ends, draw it when a document needs it
+        if let Some(gradient) = brush.and_then(|b| child(b, "gradation")) {
+            let first = shown(gradient.children.first(), "value")?;
+            let last = shown(gradient.children.last(), "value")?;
+            fill = first.zip(last).map(|(a, b)| {
+                let [a, b] = [a, b].map(u32::to_be_bytes);
+                u32::from_be_bytes(std::array::from_fn(|i| a[i].midpoint(b[i])))
+            });
+        }
+        let line = match child(e, "lineShape") {
+            Some(line) if line.attr(xml, "style")?.as_deref() != Some("NONE") => Some(Border {
+                width: number(xml, Some(line), "width")?.unwrap_or(0).min(7200),
+                color: shown(Some(line), "color")?.unwrap_or(0),
+            }),
+            _ => None,
+        };
+        let text = child(e, "drawText");
+        let list = text.and_then(|t| child(t, "subList"));
+        let align = list.map(|l| l.attr(xml, "vertAlign")).transpose()?;
+        let align = match align.flatten().as_deref() {
+            Some("CENTER") => CellAlign::Center,
+            Some("BOTTOM") => CellAlign::Bottom,
+            _ => CellAlign::Top,
+        };
+        let margin = text.and_then(|t| child(t, "textMargin"));
+        let margin = |name| -> Result<u32, HwpxError> {
+            Ok((number(xml, margin, name)?.unwrap_or(0) / TWIP).min(31680))
+        };
+        let margins = CellMargins {
+            top: margin("top")?,
+            right: margin("right")?,
+            bottom: margin("bottom")?,
+            left: margin("left")?,
+        };
+        // shortcut: page numbers in shapes show 1, count them when a document has some
+        let text = list.map(|l| self.separate(l)).transpose()?;
+        Ok(Some(Image {
+            id: e.span.start,
+            width: width / TWIP,
+            height: height / TWIP,
+            crop: [0; 4],
+            float,
+            contour: Vec::new(),
+            data: Arc::default(),
+            shape: Some(Shape {
+                outline,
+                fill,
+                line,
+                text: text.map(Arc::new),
+                align,
+                margins,
+            }),
         }))
     }
 
@@ -782,7 +905,13 @@ impl Reader<'_> {
                     }
                     OpaqueKind::Object
                 }
-                // shortcut: text in shapes is not read, read it when shapes are drawn
+                "rect" | "ellipse" | "line" | "connectLine" | "polygon" | "curve" => {
+                    if let Some(shape) = self.shape(child)? {
+                        self.styles.images.insert(source.start, Arc::new(shape));
+                    }
+                    OpaqueKind::Object
+                }
+                // shortcut: groups, arcs, equations and other objects stay blank, read them when they can be drawn
                 _ => OpaqueKind::Object,
             };
             self.sources.owners.insert(source.start, (start, false));
@@ -1487,6 +1616,49 @@ mod tests {
         assert_eq!(images[0].crop, [25_000, 0, 0, 20_000]);
         assert_eq!(&*images[0].data, b"data");
         assert_eq!(texts(file.document()), [OBJECT.to_string().repeat(3)]);
+    }
+
+    #[test]
+    fn reads_shapes_and_keeps_their_text() {
+        let inner = p("<hp:t>안</hp:t>");
+        let pos = r#"<hp:sz width="5000" height="2500"/><hp:pos treatAsChar="1"/>"#;
+        let rect = format!(
+            r##"<hp:rect><hp:orgSz width="1000" height="500"/><hp:lineShape color="#0000FF" width="33" style="SOLID"/><hc:fillBrush><hc:winBrush faceColor="#FF0000"/></hc:fillBrush><hp:drawText><hp:subList vertAlign="CENTER">{inner}</hp:subList><hp:textMargin left="50" right="100" top="150" bottom="200"/></hp:drawText><hc:pt0 x="0" y="0"/><hc:pt1 x="1000" y="0"/><hc:pt2 x="1000" y="500"/><hc:pt3 x="0" y="500"/>{pos}</hp:rect>"##
+        );
+        let line = format!(
+            r#"<hp:line><hp:orgSz width="1000" height="0"/><hp:lineShape style="NONE"/><hc:startPt x="1000" y="0"/><hc:endPt x="0" y="0"/>{pos}</hp:line>"#
+        );
+        let body = p(&format!("<hp:t>밖</hp:t>{rect}{line}"));
+        let file = Hwpx::open(file(&[&body], "")).unwrap();
+        let mut d = file.document().clone();
+        let shapes: Vec<_> = d.styles.images.values().cloned().collect();
+        assert_eq!((shapes[0].width, shapes[0].height), (1000, 500));
+        let [rect, line] = [0, 1].map(|i| shapes[i].shape.clone().unwrap());
+        let corners = |points: &[(i32, i32)], is_closed| Outline::Corners {
+            points: points.to_vec(),
+            is_closed,
+        };
+        let whole = [(0, 0), (21600, 0), (21600, 21600), (0, 21600)];
+        assert_eq!(rect.outline, corners(&whole, true));
+        assert_eq!(rect.fill, Some(0xFF_0000));
+        let border = Border {
+            width: 33,
+            color: 0xFF,
+        };
+        assert_eq!((rect.line, rect.align), (Some(border), CellAlign::Center));
+        let m = rect.margins;
+        assert_eq!([m.top, m.right, m.bottom, m.left], [30, 20, 40, 10]);
+        assert_eq!(texts(&rect.text.unwrap()), ["안"]);
+        assert_eq!(line.outline, corners(&[(21600, 0), (0, 0)], false));
+        assert_eq!((line.line, line.fill), (None, None));
+
+        let node = d.paragraphs()[0].id;
+        assert_eq!(d.paragraphs().len(), 1);
+        let text = "바깥".into();
+        let range = 0..1;
+        d.apply(Op::ReplaceText { node, range, text }).unwrap();
+        let saved = Hwpx::open(file.save(&d).unwrap()).unwrap();
+        assert!(saved.xml.contains("바깥") && saved.xml.contains(&inner));
     }
 
     #[test]

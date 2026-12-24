@@ -68,14 +68,14 @@ pub fn name(names: &[&'static str], value: u32) -> &'static str {
 }
 
 /// A kind of line where 0 is none.
-fn line(kind: u8) -> &'static str {
+pub fn line(kind: u8) -> &'static str {
     match kind {
         0 => "NONE",
         kind => name(&LINES, u32::from(kind) - 1),
     }
 }
 
-fn color(value: u32) -> String {
+pub fn color(value: u32) -> String {
     if value == u32::MAX {
         return "none".into();
     }

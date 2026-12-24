@@ -707,6 +707,7 @@ impl<'a> BlockReader<'a> {
         let crop = child(fill, "srcRect");
         Ok(Some(Image {
             id: drawing.span.start,
+            shape: None,
             width: number(Some(extent), "cx")? / EMU,
             height: number(Some(extent), "cy")? / EMU,
             crop: [

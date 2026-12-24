@@ -4,8 +4,8 @@ use std::fmt::Write;
 
 use crate::{
     HwpError, MAX_UNPACKED, NAMESPACES, XML,
-    info::{NUMBERS, name},
-    record::{Record, escaped, flag, text_at, u8_at, u16_at, u32_at, units},
+    info::{NUMBERS, color, line, name},
+    record::{Record, escaped, flag, i32_at, text_at, u8_at, u16_at, u32_at, units},
 };
 
 const PARAGRAPH: u32 = 50;
@@ -99,6 +99,45 @@ fn wrap(data: &[u8]) -> String {
     format!(
         r#"id="{id}" zOrder="{order}" textWrap="{kind}" textFlow="{flow}" lock="0" dropcapstyle="None""#
     )
+}
+
+/// What a shape is filled with.
+// shortcut: pictures as fillings are left out, write them when the HWPX codec reads them
+fn brush(data: &[u8]) -> String {
+    let kinds = u32_at(data, 0);
+    let (mut out, mut at) = (String::new(), 4);
+    if kinds & 1 != 0 {
+        let [face, hatch] = [4, 8].map(|at| color(u32_at(data, at)));
+        put(
+            &mut out,
+            format_args!(r#"<hc:winBrush faceColor="{face}" hatchColor="{hatch}" alpha="0"/>"#),
+        );
+        at += 12;
+    }
+    if kinds & 4 != 0 {
+        let kind = u32::from(u8_at(data, at)).saturating_sub(1);
+        let kind = name(&["LINEAR", "RADIAL", "CONICAL", "SQUARE"], kind);
+        let [angle, x, y, step] = [1, 5, 9, 13].map(|i| u32_at(data, at + i));
+        let count = u32_at(data, at + 17) as usize;
+        // More than two colors have their places in front.
+        let skipped = if count > 2 { count } else { 0 };
+        let colors = at + 21 + skipped.saturating_mul(4);
+        let (colors, _) = data.get(colors..).unwrap_or_default().as_chunks::<4>();
+        let colors = colors.iter().take(count);
+        let colors: String = colors
+            .map(|c| format!(r#"<hc:color value="{}"/>"#, color(u32::from_le_bytes(*c))))
+            .collect();
+        put(
+            &mut out,
+            format_args!(
+                r#"<hc:gradation type="{kind}" angle="{angle}" centerX="{x}" centerY="{y}" step="{step}" colorNum="{count}" stepCenter="50" alpha="0">{colors}</hc:gradation>"#
+            ),
+        );
+    }
+    if out.is_empty() {
+        return out;
+    }
+    format!("<hc:fillBrush>{out}</hc:fillBrush>")
 }
 
 /// How a picture was moved, scaled and turned.
@@ -352,7 +391,7 @@ impl Converter {
             b"secd" => out.push_str(&page_setup(control)),
             b"cold" => out.push_str(&columns(data)),
             b"tbl " => self.table(control, out)?,
-            b"gso " => self.picture(control, out)?,
+            b"gso " => self.shape(control, out)?,
             id @ (b"head" | b"foot") => {
                 let name = if id == b"head" { "header" } else { "footer" };
                 let pages = self::name(&["BOTH", "EVEN", "ODD"], flags & 3);
@@ -587,7 +626,89 @@ impl Converter {
         Ok(())
     }
 
-    // shortcut: drawn shapes, groups and text boxes are left out, write them when the HWPX codec reads them
+    // shortcut: groups, arcs and other objects are left out, write them when the HWPX codec reads them
+    fn shape(&mut self, control: &Record, out: &mut String) -> Result<(), HwpError> {
+        let all = &control.children;
+        let found = all.iter().position(|r| r.tag == SHAPE).and_then(|at| {
+            let kind = match &control_id(all[at].data) {
+                b"$rec" => ("rect", 63),
+                b"$ell" => ("ellipse", 64),
+                b"$lin" => ("line", 62),
+                b"$pol" => ("polygon", 66),
+                b"$cur" => ("curve", 67),
+                _ => return None,
+            };
+            Some((at, kind.0, all[at].child(kind.1)?.data))
+        });
+        let Some((at, kind, points)) = found else {
+            return self.picture(control, out);
+        };
+        let (shape, inner) = (all[at].data, &all[at].children);
+        let [width, height, now_width, now_height] = [20, 24, 28, 32].map(|at| u32_at(shape, at));
+        let [mirrored, upside_down] = [0, 1].map(|bit| flag(u32_at(shape, 36), bit));
+        put(
+            out,
+            format_args!(
+                r#"<hp:{kind} {} numberingType="PICTURE" href="" groupLevel="0" instid="0"><hp:offset x="0" y="0"/><hp:orgSz width="{width}" height="{height}"/><hp:curSz width="{now_width}" height="{now_height}"/><hp:flip horizontal="{mirrored}" vertical="{upside_down}"/>{}"#,
+                wrap(control.data),
+                matrices(shape)
+            ),
+        );
+        // The line and the filling stand behind the matrices, of which there may be more pairs.
+        let look = 100 + 96 * usize::from(u16_at(shape, 50));
+        let style = line((u32_at(shape, look + 8) & 0x3F) as u8);
+        let (ink, thick) = (color(u32_at(shape, look)), u32_at(shape, look + 4));
+        put(
+            out,
+            format_args!(r#"<hp:lineShape color="{ink}" width="{thick}" style="{style}"/>"#),
+        );
+        out.push_str(&brush(shape.get(look + 13..).unwrap_or_default()));
+        if let Some((list, paragraphs)) = lists(inner).first() {
+            let last = u32_at(list.data, 16);
+            put(
+                out,
+                format_args!(r#"<hp:drawText lastWidth="{last}" name="" editable="0">"#),
+            );
+            self.list(list, paragraphs, [last, 0], out)?;
+            out.push_str(&sides("textMargin", list.data, 8));
+            out.push_str("</hp:drawText>");
+        }
+        let (skipped, most) = match kind {
+            "rect" => (1, 4),
+            "line" => (0, 2),
+            "ellipse" => (0, 0),
+            _ => (4, u32_at(points, 0) as usize),
+        };
+        let (points, _) = points.get(skipped..).unwrap_or_default().as_chunks::<8>();
+        let points = points.iter().take(most);
+        let points: Vec<_> = points.map(|p| (i32_at(p, 0), i32_at(p, 4))).collect();
+        if kind == "curve" {
+            for ends in points.windows(2) {
+                let [(x1, y1), (x2, y2)] = [ends[0], ends[1]];
+                put(
+                    out,
+                    format_args!(
+                        r#"<hp:seg type="CURVE" x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}"/>"#
+                    ),
+                );
+            }
+        } else {
+            for (i, (x, y)) in points.iter().enumerate() {
+                let name = match (kind, i) {
+                    ("line", 0) => "startPt".into(),
+                    ("line", _) => "endPt".into(),
+                    ("rect", i) => format!("pt{i}"),
+                    _ => "pt".into(),
+                };
+                put(out, format_args!(r#"<hc:{name} x="{x}" y="{y}"/>"#));
+            }
+        }
+        out.push_str(&placement(control.data));
+        self.caption(&all[..at], out)?;
+        put(out, format_args!("</hp:{kind}>"));
+        Ok(())
+    }
+
     fn picture(&mut self, control: &Record, out: &mut String) -> Result<(), HwpError> {
         let all = &control.children;
         let shape = all.iter().position(|r| r.tag == SHAPE);

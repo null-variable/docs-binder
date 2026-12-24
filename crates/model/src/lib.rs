@@ -309,6 +309,31 @@ pub struct Float {
     pub wrap: Wrap,
 }
 
+/// The corners of a drawn shape, in 1/21,600 of its size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outline {
+    Ellipse,
+    /// Joined by straight lines, and with the first one again when it is closed.
+    Corners {
+        points: Vec<(i32, i32)>,
+        is_closed: bool,
+    },
+}
+
+/// What is drawn instead of the file of a picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shape {
+    pub outline: Outline,
+    /// 0xRRGGBB
+    pub fill: Option<u32>,
+    pub line: Option<Border>,
+    /// Has its own styles, as headers do.
+    // shortcut: text in shapes is only shown, put it into the document when it has to be edited
+    pub text: Option<Arc<Document>>,
+    pub align: CellAlign,
+    pub margins: CellMargins,
+}
+
 /// A picture that stands in the text like a character, unless it floats.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Image {
@@ -322,12 +347,13 @@ pub struct Image {
     pub float: Option<Float>,
     /// Corners of the outline that text follows, in 1/21,600 of the shown size. Empty for the whole box.
     pub contour: Vec<(i32, i32)>,
-    /// The file as it is stored.
+    /// The file as it is stored, empty for a shape.
     pub data: Arc<[u8]>,
+    pub shape: Option<Shape>,
 }
 
 impl std::hash::Hash for Image {
-    /// Leaves out the data and the contour, which are large and belong to the id.
+    /// Leaves out the data, the contour and the shape, which are large and belong to the id.
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         (self.id, self.width, self.height, self.crop, self.float).hash(state);
     }

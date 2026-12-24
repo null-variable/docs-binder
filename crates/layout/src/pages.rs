@@ -45,8 +45,14 @@ pub enum Item {
         height: i32,
         lines: Vec<(i32, i32, Line)>,
     },
-    /// A picture that floats.
-    Picture { x: i32, y: i32, image: Arc<Image> },
+    /// A picture or shape that floats.
+    Picture {
+        x: i32,
+        y: i32,
+        image: Arc<Image>,
+        /// Text of a shape, from its top left corner.
+        text: Vec<Item>,
+    },
 }
 
 impl Item {
@@ -62,7 +68,7 @@ impl Item {
 
     /// Moves a picture that is placed on the page rather than next to its paragraph.
     fn settled(mut self, section: &Section) -> Self {
-        if let Self::Picture { x, y, image } = &mut self
+        if let Self::Picture { x, y, image, .. } = &mut self
             && let Some(float) = image.float
         {
             let s = section;
@@ -84,7 +90,7 @@ impl Item {
 
     /// The room that text next to a picture keeps free.
     fn areas(&self) -> Vec<Area> {
-        let Self::Picture { x, y, image } = self else {
+        let Self::Picture { x, y, image, .. } = self else {
             return Vec::new();
         };
         let (sides, widest) = match image.float.map(|f| f.wrap) {
@@ -301,6 +307,8 @@ pub struct Cache {
     paragraphs: HashMap<(NodeId, i32), Cached>,
     /// Of the document being laid out. An edit can change those of paragraphs further down.
     labels: HashMap<NodeId, Label>,
+    /// Text of floating shapes, by the id of the shape.
+    shapes: HashMap<usize, Vec<Item>>,
     /// Page numbers in the text, by the start of their object. The next layout starts with them.
     fields: HashMap<usize, String>,
     round: u64,
@@ -313,9 +321,18 @@ impl Cache {
         // Equal pointers are compared first, so this is cheap while the styles stay.
         if self.styles != *styles {
             self.paragraphs.clear();
+            self.shapes.clear();
             self.styles = styles.clone();
         }
         self.round += 1;
+    }
+
+    fn shape_text(&mut self, image: &Image, fonts: &mut Fonts) -> Vec<Item> {
+        if image.shape.is_none() {
+            return Vec::new();
+        }
+        let text = self.shapes.entry(image.id);
+        text.or_insert_with(|| shape_text(image, fonts)).clone()
     }
 
     /// Forgets paragraphs that are gone.
@@ -485,20 +502,7 @@ impl RunningText {
         );
         let laid_out = self.0.entry(key).or_insert_with(|| {
             let document = document.with_fields(number, count);
-            let mut cache = Cache::default();
-            cache.start(&document);
-            let mut beside = Beside::default();
-            let (blocks, styles) = (&document.blocks, &document.styles);
-            let pieces = pieces(blocks, styles, width, false, &mut beside, fonts, &mut cache);
-            let height = total(&pieces);
-            let mut items = Vec::new();
-            let mut y = 0i32;
-            for piece in pieces {
-                y = y.saturating_add(piece.before);
-                items.extend(piece.items.into_iter().map(|item| item.moved(0, y)));
-                y = y.saturating_add(piece.height).saturating_add(piece.after);
-            }
-            (items, height)
+            stacked(&document, width, false, fonts)
         });
         laid_out.clone()
     }
@@ -649,6 +653,59 @@ fn flow(
     flow
 }
 
+/// Lays out a document that stands on a page as one part. Returns its items and height.
+fn stacked(document: &Document, width: i32, on_fill: bool, fonts: &mut Fonts) -> (Vec<Item>, i32) {
+    let mut cache = Cache::default();
+    cache.start(document);
+    let mut beside = Beside::default();
+    let (blocks, styles) = (&document.blocks, &document.styles);
+    let pieces = pieces(
+        blocks,
+        styles,
+        width,
+        on_fill,
+        &mut beside,
+        fonts,
+        &mut cache,
+    );
+    let height = total(&pieces);
+    let mut items = Vec::new();
+    let mut y = 0i32;
+    for piece in pieces {
+        y = y.saturating_add(piece.before);
+        items.extend(piece.items.into_iter().map(|item| item.moved(0, y)));
+        y = y.saturating_add(piece.height).saturating_add(piece.after);
+    }
+    (items, height)
+}
+
+/// The text of a shape, from its top left corner.
+pub(crate) fn shape_text(image: &Image, fonts: &mut Fonts) -> Vec<Item> {
+    let Some((shape, document)) = image
+        .shape
+        .as_ref()
+        .and_then(|s| Some((s, s.text.as_ref()?)))
+    else {
+        return Vec::new();
+    };
+    let [top, right, bottom, left] = {
+        let m = &shape.margins;
+        [m.top, m.right, m.bottom, m.left].map(length)
+    };
+    let width = (length(image.width) - left - right).max(0);
+    let (items, height) = stacked(document, width, shape.fill.is_some(), fonts);
+    // Text that is too high starts at the top, so its beginning can be read.
+    let free = (length(image.height) - top - bottom - height).max(0);
+    let y = match shape.align {
+        CellAlign::Top => top,
+        CellAlign::Center => top + free / 2,
+        CellAlign::Bottom => top + free,
+    };
+    let mut items: Vec<_> = items.into_iter().map(|i| i.moved(left, y)).collect();
+    items.sort_by_key(Item::layer);
+    items
+}
+
 /// Lays out blocks below each other, starting at the left edge.
 fn pieces(
     blocks: &[Arc<Block>],
@@ -712,10 +769,12 @@ fn pieces(
             let Some(float) = image.float else {
                 continue;
             };
+            let text = cache.shape_text(image, fonts);
             let item = |y| Item::Picture {
                 x: place(float.x.1, 0, width, length(image.width)),
                 y,
                 image: image.clone(),
+                text,
             };
             let top = place(float.y.1, 0, 0, 0);
             match float.wrap {
@@ -2038,6 +2097,7 @@ mod tests {
             });
             let image = Image {
                 id: 5,
+                shape: None,
                 width: 100,
                 height: 200,
                 crop: [0; 4],
@@ -2129,6 +2189,7 @@ mod tests {
             });
             let image = Image {
                 id: 5,
+                shape: None,
                 width: 100,
                 height: 200,
                 crop: [0; 4],
@@ -2171,6 +2232,7 @@ mod tests {
     fn text_follows_the_contour_of_a_picture() {
         let image = Image {
             id: 5,
+            shape: None,
             width: 2000,
             height: 200,
             crop: [0; 4],
@@ -2187,6 +2249,7 @@ mod tests {
             x: 0,
             y: 500,
             image: Arc::new(image),
+            text: Vec::new(),
         };
         // It is 10000 wide and 1000 high, with 200 free to the right.
         let areas = picture.areas();
@@ -2211,6 +2274,7 @@ mod tests {
         // The picture ends 50 below the third line, the last one on the page.
         let image = Image {
             id: 5,
+            shape: None,
             width: 800,
             height: 790,
             crop: [0; 4],
@@ -2264,6 +2328,7 @@ mod tests {
             });
             let image = Image {
                 id: 5,
+                shape: None,
                 width: 800,
                 height: 260,
                 crop: [0; 4],

@@ -101,7 +101,9 @@ fn objects(document: &Document) -> HashMap<NodeId, Vec<usize>> {
     let styles = &document.styles;
     let is_drawn = |start| {
         let image = styles.images.get(start);
-        image.is_some_and(|image| image.float.is_some() || raster::is_drawn(&image.data))
+        image.is_some_and(|image| {
+            image.float.is_some() || image.shape.is_some() || raster::is_drawn(&image.data)
+        })
     };
     let mut found: HashMap<NodeId, Vec<usize>> = HashMap::new();
     for p in document.paragraphs() {
@@ -136,7 +138,9 @@ impl Engine {
             let boxes = page.items.iter().flat_map(|item| {
                 let (node, x, y, line) = match item {
                     Item::Line { node, x, y, line } => (node, x, y, line),
-                    Item::Picture { x, y, image } if !raster::is_drawn(&image.data) => {
+                    Item::Picture { x, y, image, .. }
+                        if image.shape.is_none() && !raster::is_drawn(&image.data) =>
+                    {
                         let [width, height] = [image.width, image.height].map(layout::length);
                         return vec![(*x, *y, width, height)];
                     }

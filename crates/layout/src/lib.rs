@@ -12,6 +12,7 @@ use std::{
     sync::Arc,
 };
 
+use crate::pages::Item;
 use fonts::{FaceId, Fonts};
 use icu_segmenter::LineSegmenter;
 use model::{
@@ -143,6 +144,8 @@ pub struct GlyphRun {
     pub glyphs: Vec<Glyph>,
     /// Its bottom is at the baseline, moved by `rise`.
     pub image: Option<Arc<Image>>,
+    /// Text of a shape, from its top left corner.
+    pub text: Vec<Item>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -172,6 +175,7 @@ struct Run {
     /// Part of the ascent that is only there for East Asian fonts.
     more: i32,
     image: Option<Arc<Image>>,
+    text: Vec<Item>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -298,6 +302,7 @@ pub fn paragraph(
                     (run.descent, run.more) = (height - run.ascent, 0);
                     (run.rise, run.underline, run.strike) = (-run.descent, false, false);
                     run.image = Some(image.clone());
+                    run.text = pages::shape_text(image, fonts);
                 }
                 let kind = match styles.page_breaks.contains(&source.start) {
                     true => Kind::PageBreak,
@@ -411,6 +416,7 @@ impl Shaped {
             descent,
             more,
             image: None,
+            text: Vec::new(),
         });
         self.runs.len() - 1
     }
@@ -842,6 +848,7 @@ impl Shaped {
                     width: 0,
                     glyphs: Vec::new(),
                     image: run.image.clone(),
+                    text: run.text.clone(),
                 });
             }
             let Some(line) = runs.last_mut() else {
@@ -1090,6 +1097,7 @@ mod tests {
     fn only_the_height_of_the_text_keeps_off_pictures() {
         let image = Image {
             id: 5,
+            shape: None,
             width: 2000,
             height: 20,
             crop: [0; 4],
@@ -1368,6 +1376,7 @@ mod tests {
             descent: 200,
             more: 300,
             image: None,
+            text: Vec::new(),
         };
         let shaped = Shaped {
             runs: vec![run],
@@ -1383,6 +1392,7 @@ mod tests {
     fn line_spacing_does_not_multiply_images() {
         let image = Image {
             id: 5,
+            shape: None,
             width: 2000,
             height: 2000,
             crop: [0; 4],

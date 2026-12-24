@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png"] }
 layout = { path = "../layout" }
+model = { path = "../model" }
 swash = "0.2.11"
 tiny-skia = "0.12.0"
 
@@ -21,4 +22,3 @@ codec-hwp = { path = "../codec-hwp" }
 codec-hwpx = { path = "../codec-hwpx" }
 codec-xlsx = { path = "../codec-xlsx" }
 fontdb = "0.24.0"
-model = { path = "../model" }

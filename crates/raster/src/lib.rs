@@ -18,7 +18,10 @@ use swash::{
     zeno::{self, Angle, Vector},
 };
 pub use tiny_skia::Pixmap;
-use tiny_skia::{Color, FilterQuality, IntSize, Paint, Pattern, Rect, SpreadMode, Transform};
+use tiny_skia::{
+    Color, FillRule, FilterQuality, IntSize, Paint, PathBuilder, Pattern, Rect, SpreadMode, Stroke,
+    Transform,
+};
 
 /// Width and height of a tile in pixels.
 pub const TILE: u32 = 256;
@@ -131,8 +134,21 @@ impl CpuRasterizer {
             clip: (0, 0, size.0 as i32, size.1 as i32),
         };
         target.pixmap.fill(Color::WHITE);
-        let rows = origin.1 as f32..origin.1 as f32 + size.1 as f32;
-        for item in &page.items {
+        self.items(&mut target, fonts, &page.items, (0, 0));
+        target.pixmap
+    }
+
+    /// Draws items that are placed from `(left, top)`.
+    fn items(
+        &mut self,
+        target: &mut Target,
+        fonts: &Fonts,
+        items: &[Item],
+        (left, top): (i32, i32),
+    ) {
+        let start = target.origin.1 as f32;
+        let rows = start..start + target.pixmap.height() as f32;
+        for item in items {
             match item {
                 Item::Rule {
                     x,
@@ -140,7 +156,10 @@ impl CpuRasterizer {
                     width,
                     height,
                     color,
-                } => target.rect(*x..x + width, *y..y + height, *color),
+                } => {
+                    let (x, y) = (left + x, top + y);
+                    target.rect(x..x + width, y..y + height, *color);
+                }
                 Item::Box {
                     x,
                     y,
@@ -148,22 +167,20 @@ impl CpuRasterizer {
                     height,
                     lines,
                 } => {
-                    let whole = target.clip;
-                    target.clip = target.pixels(*x..x + width, *y..y + height);
+                    let (x, y) = (left + x, top + y);
+                    let whole = target.clip(x..x + width, y..y + height);
                     for (dx, dy, line) in lines {
                         for run in &line.runs {
-                            self.run(&mut target, fonts, run, x + dx, y + dy + line.baseline);
+                            self.run(target, fonts, run, x + dx, y + dy + line.baseline);
                         }
                     }
                     target.clip = whole;
                 }
-                Item::Picture { x, y, image } => {
-                    let (width, height) =
-                        (layout::length(image.width), layout::length(image.height));
-                    let place = target.place(*x..x + width, *y..y + height);
-                    self.picture(&mut target, &image.data, image.crop, place);
+                Item::Picture { x, y, image, text } => {
+                    self.image(target, fonts, image, text, (left + x, top + y));
                 }
                 Item::Line { x, y, line, .. } => {
+                    let (x, y) = (left + x, top + y);
                     // Glyphs may reach out of their line, by less than its height or their size.
                     let reach = |r: &GlyphRun| match &r.image {
                         Some(image) => layout::length(image.height),
@@ -177,21 +194,40 @@ impl CpuRasterizer {
                         continue;
                     }
                     for run in &line.runs {
-                        self.run(&mut target, fonts, run, *x, y + line.baseline);
+                        self.run(target, fonts, run, x, y + line.baseline);
                     }
                 }
             }
         }
-        target.pixmap
+    }
+
+    /// Draws a picture or a shape with its text.
+    fn image(
+        &mut self,
+        target: &mut Target,
+        fonts: &Fonts,
+        image: &model::Image,
+        text: &[Item],
+        (x, y): (i32, i32),
+    ) {
+        let size = (layout::length(image.width), layout::length(image.height));
+        if let Some(shape) = &image.shape {
+            target.shape(shape, (x, y), size);
+            let whole = target.clip(x..x + size.0, y..y + size.1);
+            self.items(target, fonts, text, (x, y));
+            target.clip = whole;
+        } else {
+            let place = target.place(x..x + size.0, y..y + size.1);
+            self.picture(target, &image.data, image.crop, place);
+        }
     }
 
     fn run(&mut self, target: &mut Target, fonts: &Fonts, run: &GlyphRun, x: i32, baseline: i32) {
         let ink = x + run.x..x + run.x + run.width;
         let baseline = baseline - run.rise;
         if let Some(image) = &run.image {
-            let (width, height) = (layout::length(image.width), layout::length(image.height));
-            let place = target.place(ink.start..ink.start + width, baseline - height..baseline);
-            self.picture(target, &image.data, image.crop, place);
+            let top = baseline - layout::length(image.height);
+            self.image(target, fonts, image, &run.text, (ink.start, top));
             return;
         }
         // shortcut: lines have a common place and weight, read them from the font when it matters
@@ -203,7 +239,7 @@ impl CpuRasterizer {
         if run.strike {
             rule(baseline - run.size * 3 / 10);
         }
-        // shortcut: other objects and text without any font stay blank, draw them when shapes are read
+        // shortcut: other objects and text without any font stay blank, draw them when a codec reads them
         let Some(face) = run.face else {
             return;
         };
@@ -375,6 +411,80 @@ impl Target {
             .fill_rect(rect, &paint, Transform::identity(), None);
     }
 
+    /// Draws only in this area, too, until the returned one is set again.
+    fn clip(&mut self, x: Range<i32>, y: Range<i32>) -> (i32, i32, i32, i32) {
+        let (left, top, right, bottom) = self.pixels(x, y);
+        let whole = self.clip;
+        self.clip = (
+            left.max(whole.0),
+            top.max(whole.1),
+            right.min(whole.2),
+            bottom.min(whole.3),
+        );
+        whole
+    }
+
+    // shortcut: a shape in the text of another is not cut off by it, mask it when a document shows one that reaches out
+    fn shape(&mut self, shape: &model::Shape, (x, y): (i32, i32), (width, height): (i32, i32)) {
+        let at = |(px, py): (i32, i32)| {
+            let place = |start: i32, size: i32, v: i32, origin: i32| {
+                let v = start as f32 + size as f32 * v as f32 / 21600.;
+                v * self.scale - origin as f32
+            };
+            (
+                place(x, width, px, self.origin.0),
+                place(y, height, py, self.origin.1),
+            )
+        };
+        let mut path = PathBuilder::new();
+        let is_closed = match &shape.outline {
+            model::Outline::Ellipse => {
+                let ((left, top), (right, bottom)) = (at((0, 0)), at((21600, 21600)));
+                if let Some(whole) = Rect::from_ltrb(left, top, right, bottom) {
+                    path.push_oval(whole);
+                }
+                true
+            }
+            model::Outline::Corners { points, is_closed } => {
+                for (i, point) in points.iter().enumerate() {
+                    let (x, y) = at(*point);
+                    match i {
+                        0 => path.move_to(x, y),
+                        _ => path.line_to(x, y),
+                    }
+                }
+                if *is_closed {
+                    path.close();
+                }
+                *is_closed
+            }
+        };
+        let Some(path) = path.finish() else {
+            return;
+        };
+        let paint = |color: u32| {
+            let [_, r, g, b] = color.to_be_bytes();
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(r, g, b, 255);
+            paint
+        };
+        let whole = Transform::identity();
+        if let Some(fill) = shape.fill.filter(|_| is_closed) {
+            let rule = FillRule::EvenOdd;
+            self.pixmap
+                .fill_path(&path, &paint(fill), rule, whole, None);
+        }
+        if let Some(line) = shape.line {
+            let stroke = Stroke {
+                // Thinner lines would fade.
+                width: (line.width as f32 * self.scale).max(1.),
+                ..Stroke::default()
+            };
+            self.pixmap
+                .stroke_path(&path, &paint(line.color), &stroke, whole, None);
+        }
+    }
+
     fn glyph(&mut self, image: &Image, x: i32, baseline: i32, color: u32) {
         let width = self.pixmap.width() as i32;
         let clip = self.clip;
@@ -474,6 +584,7 @@ mod tests {
         let shown = |data: Arc<[u8]>| {
             let picture = model::Image {
                 id: 5,
+                shape: None,
                 width: 2880,
                 height: 2880,
                 crop: [50_000, 0, 0, 0],
@@ -524,6 +635,59 @@ mod tests {
         assert!(is([255, 0, 0]).is_empty());
         let broken = shown(b"broken".as_slice().into());
         assert!(broken.data().iter().all(|v| *v == 255));
+    }
+
+    #[test]
+    fn shapes_are_filled_and_cut_off_their_text() {
+        let shape = model::Shape {
+            // The lower left half of a square.
+            outline: model::Outline::Corners {
+                points: vec![(0, 0), (21600, 21600), (0, 21600)],
+                is_closed: true,
+            },
+            fill: Some(0xFF_0000),
+            line: None,
+            text: None,
+            align: model::CellAlign::Top,
+            margins: Default::default(),
+        };
+        let image = model::Image {
+            id: 5,
+            width: 1440,
+            height: 1440,
+            crop: [0; 4],
+            float: None,
+            contour: Vec::new(),
+            data: Arc::default(),
+            shape: Some(shape),
+        };
+        let text = Item::Rule {
+            x: 0,
+            y: 3600,
+            width: 72000,
+            height: 1,
+            color: 0x00_00FF,
+        };
+        let page = Page {
+            width: 21600,
+            height: 21600,
+            items: vec![Item::Picture {
+                x: 7200,
+                y: 7200,
+                image: Arc::new(image),
+                text: vec![text],
+            }],
+        };
+        let fonts = Fonts::new(fontdb::Database::new());
+        let pixmap = CpuRasterizer::default().area(&page, &fonts, 10., (0, 0), (30, 30));
+        let color = |x, y| {
+            let p = pixmap.pixel(x, y).unwrap();
+            [p.red(), p.green(), p.blue()]
+        };
+        assert_eq!(color(11, 18), [255, 0, 0]);
+        assert_eq!(color(18, 11), [255; 3]);
+        let blue = (0..30).filter(|x| color(*x, 15) == [0, 0, 255]);
+        assert_eq!(blue.collect::<Vec<_>>(), (10..20).collect::<Vec<_>>());
     }
 
     #[test]
