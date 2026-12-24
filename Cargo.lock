@@ -4705,6 +4705,7 @@ dependencies = [
  "codec-hwpx",
  "codec-xlsx",
  "fontdb 0.24.0",
+ "image",
  "layout",
  "model",
  "swash",

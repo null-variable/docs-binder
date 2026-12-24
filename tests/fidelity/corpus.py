@@ -2,8 +2,10 @@
 `corpus.py <folder> <Korean font>`. Turn them into reference PDFs with `soffice --convert-to pdf`."""
 
 import pathlib
+import struct
 import sys
 import zipfile
+import zlib
 
 folder, korean_font = pathlib.Path(sys.argv[1]), sys.argv[2]
 
@@ -135,6 +137,28 @@ def paragraphs(text, count, props=""):
     return "".join(p(f"{i + 1}. {text * (1 + i % 3)}", props) for i in range(count))
 
 
+def png(width, height):
+    """A picture with a different color in each quarter."""
+    colors = (b"\xc0\x20\x20", b"\x20\x80\x20", b"\x20\x40\xc0", b"\xe0\xc0\x20")
+    line = lambda y: b"\0" + b"".join(colors[(2 * y // height) * 2 + 2 * x // width] for x in range(width))
+    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    head = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    data = zlib.compress(b"".join(line(y) for y in range(height)))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", data) + chunk(b"IEND", b"")
+
+
+def picture(width, height, crop=""):
+    """A picture in the text, its size in points."""
+    w, h = width * 12700, height * 12700
+    draw = "http://schemas.openxmlformats.org/drawingml/2006"
+    return (
+        f'<w:r><w:drawing><wp:inline xmlns:wp="{draw}/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{w}" cy="{h}"/><wp:docPr id="1" name="Picture"/>'
+        f'<a:graphic xmlns:a="{draw}/main"><a:graphicData uri="{draw}/picture"><pic:pic xmlns:pic="{draw}/picture"><pic:nvPicPr><pic:cNvPr id="1" name="Picture"/><pic:cNvPicPr/></pic:nvPicPr>'
+        f'<pic:blipFill><a:blip xmlns:r="{OFFICE}" r:embed="image"/>{crop}<a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
+        f'<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{w}" cy="{h}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>'
+    )
+
+
 FILES = {
     "latin": paragraphs(LATIN, 6),
     "latin-long": paragraphs(LATIN, 60),
@@ -175,6 +199,7 @@ FILES = {
     "letter-spacing": "".join(p(r((text * 3).rstrip(), f'<w:spacing w:val="{v}"/>')) for v in (-10, 20, 60) for text in (LATIN, KOREAN)),
     "character-width": "".join(p(r((text * 3).rstrip(), f'<w:w w:val="{v}"/>')) for v in (80, 90, 150) for text in (LATIN, KOREAN)),
     "superscripts": "".join(p(r(text) + r("12 가나", f'<w:vertAlign w:val="{v}"/>') + r(" " + text.rstrip())) for v in ("superscript", "subscript") for text in (LATIN, KOREAN, MIXED)) * 3,
+    "pictures": p(LATIN) + p(picture(200, 100)) + p(r("Before ") + picture(40, 30) + r(" after")) + p(r("그림 ") + picture(60, 60, '<a:srcRect l="25000" t="10000" r="5000"/>') + r(" 다음")) + p(picture(300, 150), jc("center")) + p(picture(100, 50), spacing(360, "auto")) + p(KOREAN),
     "letter": (paragraphs(LATIN, 20), LETTER),
     "landscape": (paragraphs(KOREAN, 20), WIDE),
     "narrow-page": (paragraphs(MIXED, 20), NARROW),
@@ -212,6 +237,7 @@ FILES = {
 
 TYPES = f"""<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
 <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="png" ContentType="image/png"/>
 <Override PartName="/word/document.xml" ContentType="{WORD}.document.main+xml"/>
 <Override PartName="/word/styles.xml" ContentType="{WORD}.styles+xml"/>
 <Override PartName="/word/numbering.xml" ContentType="{WORD}.numbering+xml"/></Types>"""
@@ -232,8 +258,9 @@ for name, content in FILES.items():
     with zipfile.ZipFile(folder / f"{name}.docx", "w", zipfile.ZIP_DEFLATED) as file:
         file.writestr("[Content_Types].xml", TYPES)
         file.writestr("_rels/.rels", relations(officeDocument="word/document.xml"))
-        file.writestr("word/_rels/document.xml.rels", relations(styles="styles.xml", numbering="numbering.xml"))
+        file.writestr("word/_rels/document.xml.rels", relations(styles="styles.xml", numbering="numbering.xml", image="image.png"))
         file.writestr("word/styles.xml", styles)
         file.writestr("word/numbering.xml", NUMBERING)
+        file.writestr("word/image.png", png(80, 40))
         file.writestr("word/document.xml", f'<w:document xmlns:w="{W}"><w:body>{body}{section(page)}</w:body></w:document>')
 print(len(FILES), "files")

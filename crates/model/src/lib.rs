@@ -185,6 +185,27 @@ pub enum Profile {
     Hwp,
 }
 
+/// A picture that stands in the text like a character.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    /// Start of its source, which tells the images of a document apart.
+    pub id: usize,
+    /// Shown size in twips.
+    pub width: u32,
+    pub height: u32,
+    /// Parts cut off at the left, top, right and bottom, in 1/100,000 of the whole picture.
+    pub crop: [u32; 4],
+    /// The file as it is stored.
+    pub data: Arc<[u8]>,
+}
+
+impl std::hash::Hash for Image {
+    /// Leaves out the data, which is large and belongs to the id.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self.id, self.width, self.height, self.crop).hash(state);
+    }
+}
+
 /// Formatting of the opened file, for display only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Styles {
@@ -208,6 +229,8 @@ pub struct Styles {
     pub last_section: Section,
     /// Objects that are page breaks, by the start of their source.
     pub page_breaks: BTreeSet<usize>,
+    /// Objects that are pictures, by the start of their source.
+    pub images: BTreeMap<usize, Arc<Image>>,
     /// Paragraphs that start a new page, by the start of `Paragraph::source`.
     pub breaks_before: BTreeSet<usize>,
     pub lists: BTreeMap<u32, List>,

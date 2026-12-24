@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png"] }
 layout = { path = "../layout" }
 swash = "0.2.11"
 tiny-skia = "0.12.0"

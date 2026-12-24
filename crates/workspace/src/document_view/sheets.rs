@@ -95,8 +95,13 @@ fn image(tile: Pixmap) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
 }
 
-/// Where the objects of each paragraph are in its text. Page breaks are not visible.
+/// Where the objects that are not drawn are in the text of each paragraph. Page breaks are not visible.
 fn objects(document: &Document) -> HashMap<NodeId, Vec<usize>> {
+    let styles = &document.styles;
+    let is_drawn = |start| {
+        let image = styles.images.get(start);
+        image.is_some_and(|image| raster::is_drawn(&image.data))
+    };
     let mut found: HashMap<NodeId, Vec<usize>> = HashMap::new();
     for p in document.paragraphs() {
         let mut at = 0;
@@ -105,7 +110,8 @@ fn objects(document: &Document) -> HashMap<NodeId, Vec<usize>> {
                 source,
                 kind: OpaqueKind::Object,
             } = inline
-                && !document.styles.page_breaks.contains(&source.start)
+                && !styles.page_breaks.contains(&source.start)
+                && !is_drawn(&source.start)
             {
                 found.entry(p.id).or_default().push(at);
             }

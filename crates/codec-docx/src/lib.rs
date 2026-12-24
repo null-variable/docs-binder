@@ -10,7 +10,7 @@ use codec_opc::{
     xml::{self, Element, XmlError},
 };
 use model::{
-    Block, Cell, CharFormat, Document, Inline, ListItem, NodeId, OpaqueKind, Paragraph,
+    Block, Cell, CharFormat, Document, Image, Inline, ListItem, NodeId, OpaqueKind, Paragraph,
     ParagraphFormat, Row, RunFormat, Table,
 };
 use numbering::{ListPlace, Numbering};
@@ -50,7 +50,8 @@ impl Docx {
         let sheet = read_styles(&mut package, &part, theme.clone(), &numbering);
         let styles_known = sheet.is_ok();
         let sheet = sheet.unwrap_or_else(|_| StyleSheet::new(theme));
-        let original = read(&xml, sheet, numbering)?;
+        let images = read_images(&mut package, &part).unwrap_or_default();
+        let original = read(&xml, sheet, numbering, images)?;
         Ok(Self {
             package,
             part,
@@ -144,7 +145,26 @@ fn read_theme(package: &mut Package, part: &str) -> Result<Theme, DocxError> {
     }
 }
 
-fn read(xml: &str, sheet: StyleSheet, numbering: Numbering) -> Result<Document, DocxError> {
+/// Image files by the id of their relationship.
+type Images = BTreeMap<String, Arc<[u8]>>;
+
+/// EMU in a twip.
+const EMU: u32 = 635;
+
+fn read_images(package: &mut Package, part: &str) -> Result<Images, DocxError> {
+    let relations = package.relations(part)?.into_iter();
+    let images = relations.filter(|r| r.is("/image"));
+    // A missing file only leaves its image blank.
+    let read = |r: codec_opc::Relation| Some((r.id, package.bytes(&r.target).ok()?.into()));
+    Ok(images.filter_map(read).collect())
+}
+
+fn read(
+    xml: &str,
+    sheet: StyleSheet,
+    numbering: Numbering,
+    images: Images,
+) -> Result<Document, DocxError> {
     let root = xml::parse(xml)?;
     let (prefix, local) = split(root.name);
     if local != "document" {
@@ -157,6 +177,7 @@ fn read(xml: &str, sheet: StyleSheet, numbering: Numbering) -> Result<Document, 
         around: None,
         sheet,
         numbering,
+        images,
     };
     let body = root
         .child(&format!("{prefix}body"))
@@ -180,6 +201,7 @@ struct BlockReader<'a> {
     next_id: u64,
     sheet: StyleSheet,
     numbering: Numbering,
+    images: Images,
     /// The format of the cell around.
     around: Option<TableFormat>,
 }
@@ -446,6 +468,45 @@ impl<'a> BlockReader<'a> {
         Ok(())
     }
 
+    /// The picture in a `drawing` that stands in the text.
+    // shortcut: floating pictures and shapes keep the room of one character, place them when text flows around objects
+    fn image(&self, drawing: &Element) -> Result<Option<Image>, DocxError> {
+        let child = |e, name: &str| -> Option<&Element> {
+            let e: &Element = e;
+            e.children.iter().find(|c| split(c.name).1 == name)
+        };
+        let Some(inline) = child(drawing, "inline") else {
+            return Ok(None);
+        };
+        let path = ["graphic", "graphicData", "pic", "blipFill"];
+        let fill = path.iter().try_fold(inline, |e, name| child(e, name));
+        let (Some(extent), Some(fill)) = (child(inline, "extent"), fill) else {
+            return Ok(None);
+        };
+        let id = child(fill, "blip").map(|b| b.attr(self.xml, "r:embed"));
+        let id = id.transpose()?.flatten();
+        let Some(data) = id.and_then(|id| self.images.get(&id)) else {
+            return Ok(None);
+        };
+        let number = |e: Option<&Element>, name| -> Result<u32, DocxError> {
+            let value = e.map(|e| e.attr(self.xml, name)).transpose()?.flatten();
+            Ok(value.and_then(|v| v.parse().ok()).unwrap_or(0))
+        };
+        let crop = child(fill, "srcRect");
+        Ok(Some(Image {
+            id: drawing.span.start,
+            width: number(Some(extent), "cx")? / EMU,
+            height: number(Some(extent), "cy")? / EMU,
+            crop: [
+                number(crop, "l")?,
+                number(crop, "t")?,
+                number(crop, "r")?,
+                number(crop, "b")?,
+            ],
+            data: data.clone(),
+        }))
+    }
+
     fn run(&mut self, run: &Element, out: &mut Vec<Inline>) -> Result<(), DocxError> {
         let properties = run.child(&format!("{}rPr", self.w));
         if let Some(properties) = properties {
@@ -496,6 +557,12 @@ impl<'a> BlockReader<'a> {
                     if local == "br" && child.attr(self.xml, &kind)?.as_deref() == Some("page") {
                         let breaks = &mut self.sheet.styles.page_breaks;
                         breaks.insert(child.span.start);
+                    }
+                    if local == "drawing"
+                        && let Some(image) = self.image(child)?
+                    {
+                        let images = &mut self.sheet.styles.images;
+                        images.insert(child.span.start, Arc::new(image));
                     }
                     let kind = match local {
                         "fldChar" => {
@@ -966,6 +1033,39 @@ mod tests {
     }
 
     #[test]
+    fn reads_images_in_the_text() {
+        let drawing = |place: &str, id: &str| {
+            format!(
+                r#"<w:r><w:drawing><wp:{place}><wp:extent cx="914400" cy="457200"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="{id}"/><a:srcRect l="25000" b="-5"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:{place}></w:drawing></w:r>"#
+            )
+        };
+        let runs = [
+            drawing("inline", "i"),
+            drawing("anchor", "i"),
+            drawing("inline", "missing"),
+        ];
+        let document = format!(
+            r#"<w:document xmlns:w="w"><w:body><w:p>{}</w:p></w:body></w:document>"#,
+            runs.concat()
+        );
+        let file = Docx::open(zipped(&[
+            ("_rels/.rels", RELS),
+            ("word/document.xml", &document),
+            (
+                "word/_rels/document.xml.rels",
+                r#"<Relationships><Relationship Id="i" Type="x/image" Target="media/a.png"/><Relationship Id="missing" Type="x/image" Target="media/b.png"/></Relationships>"#,
+            ),
+            ("word/media/a.png", "data"),
+        ]))
+        .unwrap();
+        let images: Vec<_> = file.document().styles.images.values().collect();
+        assert_eq!(images.len(), 1);
+        assert_eq!((images[0].width, images[0].height), (1440, 720));
+        assert_eq!(images[0].crop, [25000, 0, 0, 0]);
+        assert_eq!(&*images[0].data, b"data");
+    }
+
+    #[test]
     fn edit_keeps_objects_links_and_fields() {
         let body = r#"<w:p><w:r><w:rPr><w:i/></w:rPr><w:t>a</w:t><w:drawing><x/></w:drawing></w:r><w:hyperlink w:anchor="h"><w:r><w:t>link</w:t></w:r></w:hyperlink><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:bookmarkEnd w:id="0"/></w:p>"#;
         let file = Docx::open(docx(body)).unwrap();
@@ -1315,7 +1415,7 @@ mod tests {
                 r#"<w:document><w:body><w:tbl><w:tblPr><w:tblStyle w:val="D"/>{look}</w:tblPr>{}</w:tbl></w:body></w:document>"#,
                 row.repeat(3)
             );
-            read(&xml, sheet(styles), Numbering::default()).unwrap()
+            read(&xml, sheet(styles), Numbering::default(), Images::new()).unwrap()
         };
         let fills = |d: &Document| -> Vec<Option<u32>> {
             let Block::Table(table) = &*d.blocks[0] else {
@@ -1364,7 +1464,7 @@ mod tests {
         let xml = r#"<w:document><w:body><w:tbl><w:tblPr><w:tblStyle w:val="G"/></w:tblPr><w:tr><w:trPr><w:trHeight w:val="600"/></w:trPr>
             <w:tc><w:tcPr><w:tcBorders><w:top w:val="nil"/></w:tcBorders><w:shd w:val="clear" w:fill="D9E2F3"/><w:vAlign w:val="center"/></w:tcPr><w:p/></w:tc>
             <w:tc><w:p><w:pPr><w:pStyle w:val="P"/></w:pPr></w:p></w:tc></w:tr></w:tbl><w:p/></w:body></w:document>"#;
-        let d = read(xml, sheet(styles), Numbering::default()).unwrap();
+        let d = read(xml, sheet(styles), Numbering::default(), Images::new()).unwrap();
         let Block::Table(table) = &*d.blocks[0] else {
             unreachable!();
         };

@@ -11,8 +11,9 @@ use codec_opc::{
 };
 use header::{Formats, Header, local, opening, with_attribute};
 use model::{
-    Block, Cell, CellAlign, CellMargins, CharFormat, Document, Inline, ListItem, NodeId, OBJECT,
-    OpaqueKind, Paragraph, ParagraphFormat, Profile, Row, RunFormat, Section, Styles, Table,
+    Block, Cell, CellAlign, CellMargins, CharFormat, Document, Image, Inline, ListItem, NodeId,
+    OBJECT, OpaqueKind, Paragraph, ParagraphFormat, Profile, Row, RunFormat, Section, Styles,
+    Table,
 };
 use quick_xml::escape::partial_escape;
 
@@ -92,8 +93,16 @@ fn number(xml: &str, e: Option<&Element>, name: &str) -> Result<Option<u32>, Hwp
     Ok(value.and_then(|v| v.parse().ok()))
 }
 
-/// Names of the header and of the sections in reading order.
-fn parts(package: &mut Package) -> Result<(String, Vec<String>), HwpxError> {
+/// Names of the parts of a package.
+struct Parts {
+    header: String,
+    /// In reading order.
+    sections: Vec<String>,
+    /// All parts by their id.
+    items: BTreeMap<String, String>,
+}
+
+fn parts(package: &mut Package) -> Result<Parts, HwpxError> {
     if let Ok(manifest) = package.part("META-INF/manifest.xml")
         && manifest.contains("encryption-data")
     {
@@ -123,18 +132,30 @@ fn parts(package: &mut Package) -> Result<(String, Vec<String>), HwpxError> {
         let href = item.attr(&xml, "idref")?.and_then(|id| items.get(&id));
         sections.extend(href.filter(|h| file(h).starts_with("section")).cloned());
     }
-    let header = items.into_values().find(|h| file(h) == "header.xml");
+    let header = items.values().find(|h| file(h) == "header.xml").cloned();
     let header = header.ok_or(HwpxError::Malformed("the document has no header"))?;
     if sections.is_empty() {
         return Err(HwpxError::Malformed("the document has no sections"));
     }
-    Ok((header, sections))
+    Ok(Parts {
+        header,
+        sections,
+        items,
+    })
 }
 
 impl Hwpx {
     pub fn open(bytes: Vec<u8>) -> Result<Self, HwpxError> {
         let mut package = Package::open(bytes)?;
-        let (header_part, names) = parts(&mut package)?;
+        let Parts {
+            header: header_part,
+            sections: names,
+            items,
+        } = parts(&mut package)?;
+        let binaries = items.into_iter().filter(|(_, h)| h.starts_with("BinData/"));
+        // A missing file only leaves its image blank.
+        let read = |(id, href): (String, String)| Some((id, package.bytes(&href).ok()?.into()));
+        let images = binaries.filter_map(read).collect();
         let header = Header::read(package.part(&header_part)?)?;
         let mut xml = String::new();
         let mut sections = Vec::new();
@@ -160,6 +181,7 @@ impl Hwpx {
             page: Section::default(),
             outline: String::new(),
             setup: None,
+            images,
         };
         reader.styles.lists = header.lists.clone();
         for (id, char) in &header.styles {
@@ -251,6 +273,8 @@ struct Reader<'a> {
     /// The numbering that outlines of the section use.
     outline: String,
     setup: Option<Range<usize>>,
+    /// Files of the package by their id.
+    images: BTreeMap<String, Arc<[u8]>>,
 }
 
 impl Reader<'_> {
@@ -360,6 +384,43 @@ impl Reader<'_> {
         Ok(blocks)
     }
 
+    /// The picture in a `pic` that stands in the text.
+    // shortcut: floating pictures keep the room of one character and turned ones are drawn upright, place them when text flows around objects
+    fn image(&self, pic: &Element) -> Result<Option<Image>, HwpxError> {
+        let number = |e: &str, name: &str| number(self.xml, child(pic, e), name);
+        if number("pos", "treatAsChar")? != Some(1) {
+            return Ok(None);
+        }
+        let id = child(pic, "img").map(|i| i.attr(self.xml, "binaryItemIDRef"));
+        let data = id.transpose()?.flatten();
+        let data = data.and_then(|id| self.images.get(&id));
+        let (Some(data), Some(width), Some(height)) =
+            (data, number("sz", "width")?, number("sz", "height")?)
+        else {
+            return Ok(None);
+        };
+        let mut crop = [0; 4];
+        let sides = [
+            ("left", "right", "dimwidth"),
+            ("top", "bottom", "dimheight"),
+        ];
+        for (i, (start, end, whole)) in sides.into_iter().enumerate() {
+            let Some(whole) = number("imgDim", whole)?.filter(|v| *v > 0) else {
+                continue;
+            };
+            let part = |v: u32| (u64::from(v.min(whole)) * 100_000 / u64::from(whole)) as u32;
+            crop[i] = part(number("imgClip", start)?.unwrap_or(0));
+            crop[i + 2] = 100_000 - part(number("imgClip", end)?.unwrap_or(whole));
+        }
+        Ok(Some(Image {
+            id: pic.span.start,
+            width: width / TWIP,
+            height: height / TWIP,
+            crop,
+            data: data.clone(),
+        }))
+    }
+
     fn run(
         &mut self,
         run: &Element,
@@ -409,7 +470,13 @@ impl Reader<'_> {
                     "autoNum" | "footNote" | "endNote" => OpaqueKind::Object,
                     _ => OpaqueKind::Hidden,
                 },
-                // shortcut: text in shapes is not read, read it when objects are drawn
+                "pic" => {
+                    if let Some(image) = self.image(child)? {
+                        self.styles.images.insert(source.start, Arc::new(image));
+                    }
+                    OpaqueKind::Object
+                }
+                // shortcut: text in shapes is not read, read it when shapes are drawn
                 _ => OpaqueKind::Object,
             };
             self.sources.owners.insert(source.start, (start, false));
@@ -866,6 +933,7 @@ mod tests {
             ("META-INF/container.xml".into(), r#"<c><rootfiles><rootfile full-path="Contents/content.hpf" media-type="application/hwpml-package+xml"/></rootfiles></c>"#.into()),
             ("Contents/header.xml".into(), header.into()),
             (PREVIEW.into(), "old".into()),
+            ("BinData/a.png".into(), "data".into()),
         ];
         for (i, body) in sections.iter().enumerate() {
             let name = format!("Contents/section{i}.xml");
@@ -877,7 +945,7 @@ mod tests {
             ));
         }
         parts.push(("Contents/content.hpf".into(), format!(
-            r#"<p><manifest><i id="h" href="Contents/header.xml"/>{items}</manifest><spine>{spine}</spine></p>"#
+            r#"<p><manifest><i id="h" href="Contents/header.xml"/><i id="a" href="BinData/a.png"/>{items}</manifest><spine>{spine}</spine></p>"#
         )));
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         for (name, content) in parts {
@@ -895,6 +963,23 @@ mod tests {
 
     fn texts(d: &Document) -> Vec<String> {
         d.paragraphs().iter().map(|p| p.text()).collect()
+    }
+
+    #[test]
+    fn reads_images_in_the_text() {
+        let pic = |inline: u8, id: &str| {
+            format!(
+                r#"<hp:pic><hp:imgClip left="250" right="1000" top="0" bottom="400"/><hp:imgDim dimwidth="1000" dimheight="500"/><hc:img binaryItemIDRef="{id}"/><hp:sz width="5000" height="2500"/><hp:pos treatAsChar="{inline}"/></hp:pic>"#
+            )
+        };
+        let body = p(&[pic(1, "a"), pic(0, "a"), pic(1, "missing")].concat());
+        let file = Hwpx::open(file(&[&body], "")).unwrap();
+        let images: Vec<_> = file.document().styles.images.values().collect();
+        assert_eq!(images.len(), 1);
+        assert_eq!((images[0].width, images[0].height), (1000, 500));
+        assert_eq!(images[0].crop, [25_000, 0, 0, 20_000]);
+        assert_eq!(&*images[0].data, b"data");
+        assert_eq!(texts(file.document()), [OBJECT.to_string().repeat(3)]);
     }
 
     #[test]

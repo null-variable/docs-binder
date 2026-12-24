@@ -70,6 +70,11 @@ impl Package {
     }
 
     pub fn part(&mut self, name: &str) -> Result<String, OpcError> {
+        String::from_utf8(self.bytes(name)?).map_err(|_| OpcError::Encoding(name.into()))
+    }
+
+    /// A part that need not be text.
+    pub fn bytes(&mut self, name: &str) -> Result<Vec<u8>, OpcError> {
         let file = self.archive.by_name(name)?;
         // The declared size was checked in `open`; do not trust the stream to respect it.
         let declared = file.size();
@@ -78,7 +83,7 @@ impl Package {
         if out.len() as u64 > declared {
             return Err(OpcError::Limit("unpacked size"));
         }
-        String::from_utf8(out).map_err(|_| OpcError::Encoding(name.into()))
+        Ok(out)
     }
 
     /// Name of the part that the package relationships mark as the main document.

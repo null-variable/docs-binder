@@ -5,7 +5,7 @@
 
 pub mod cache;
 
-use std::{collections::HashMap, ops::Range};
+use std::{collections::HashMap, io::Cursor, ops::Range, sync::Arc};
 
 use layout::{
     GlyphRun,
@@ -18,7 +18,7 @@ use swash::{
     zeno::{self, Angle, Vector},
 };
 pub use tiny_skia::Pixmap;
-use tiny_skia::{Color, Paint, Rect, Transform};
+use tiny_skia::{Color, FilterQuality, IntSize, Paint, Pattern, Rect, SpreadMode, Transform};
 
 /// Width and height of a tile in pixels.
 pub const TILE: u32 = 256;
@@ -29,6 +29,8 @@ const STEPS: f32 = 4.;
 /// Glyph images kept before starting over.
 // shortcut: counts images instead of bytes, count bytes when memory is budgeted
 const MAX_GLYPHS: usize = 20_000;
+/// Bytes of scaled pictures kept before starting over.
+const MAX_PICTURES: usize = 128 << 20;
 
 /// Draws one tile of a page. `column` and `row` count tiles from the top left corner.
 pub trait TileRasterizer {
@@ -47,8 +49,49 @@ struct GlyphKey {
     stretch: u32,
 }
 
+#[derive(PartialEq, Eq, Hash)]
+struct PictureKey {
+    /// Where the file is in memory. The value keeps it there.
+    data: usize,
+    crop: [u32; 4],
+    size: (u32, u32),
+}
+
+/// Whether the file is a picture of a kind that is drawn.
+pub fn is_drawn(data: &[u8]) -> bool {
+    image::guess_format(data).is_ok_and(|format| format.reading_enabled())
+}
+
+/// The visible part of a picture, made smaller when it has more pixels than `size`.
+fn picture(data: &[u8], crop: [u32; 4], size: (u32, u32)) -> Option<Pixmap> {
+    // The reader refuses pictures that need more than 512 MiB.
+    let reader = image::ImageReader::new(Cursor::new(data));
+    let whole = reader.with_guessed_format().ok()?.decode().ok()?;
+    let part = |start: u32, end: u32, whole: u32| {
+        let at = |v: u32| (u64::from(whole) * u64::from(v.min(100_000)) / 100_000) as u32;
+        let start = at(start);
+        let length = whole.checked_sub(at(end))?.checked_sub(start)?;
+        (length > 0).then_some((start, length))
+    };
+    let (x, width) = part(crop[0], crop[2], whole.width())?;
+    let (y, height) = part(crop[1], crop[3], whole.height())?;
+    let mut visible = whole.crop_imm(x, y, width, height).into_rgba8();
+    for pixel in visible.pixels_mut() {
+        let [r, g, b, a] = pixel.0;
+        let mixed = |v: u8| ((u32::from(v) * u32::from(a) + 127) / 255) as u8;
+        pixel.0 = [mixed(r), mixed(g), mixed(b), a];
+    }
+    let size = (size.0.min(width), size.1.min(height));
+    if size != (width, height) {
+        let filter = image::imageops::FilterType::Triangle;
+        visible = image::imageops::resize(&visible, size.0, size.1, filter);
+    }
+    Pixmap::from_vec(visible.into_raw(), IntSize::from_wh(size.0, size.1)?)
+}
+
 #[derive(Default)]
 pub struct CpuRasterizer {
+    pictures: HashMap<PictureKey, (Arc<[u8]>, Option<Pixmap>)>,
     context: ScaleContext,
     /// Where each face starts in its file, and its key in `context`.
     faces: HashMap<FaceId, Option<(u32, CacheKey)>>,
@@ -116,7 +159,11 @@ impl CpuRasterizer {
                 }
                 Item::Line { x, y, line, .. } => {
                     // Glyphs may reach out of their line, by less than its height or their size.
-                    let tallest = line.runs.iter().map(|r| r.size).max().unwrap_or(0);
+                    let reach = |r: &GlyphRun| match &r.image {
+                        Some(image) => layout::length(image.height),
+                        None => r.size,
+                    };
+                    let tallest = line.runs.iter().map(reach).max().unwrap_or(0);
                     let slack = line.height.max(tallest);
                     let top = (y - slack) as f32 * target.scale;
                     let bottom = (y + line.height + slack) as f32 * target.scale;
@@ -135,6 +182,12 @@ impl CpuRasterizer {
     fn run(&mut self, target: &mut Target, fonts: &Fonts, run: &GlyphRun, x: i32, baseline: i32) {
         let ink = x + run.x..x + run.x + run.width;
         let baseline = baseline - run.rise;
+        if let Some(image) = &run.image {
+            let (width, height) = (layout::length(image.width), layout::length(image.height));
+            let place = target.place(ink.start..ink.start + width, baseline - height..baseline);
+            self.picture(target, &image.data, image.crop, place);
+            return;
+        }
         // shortcut: lines have a common place and weight, read them from the font when it matters
         let thickness = run.size / 18;
         let mut rule = |y: i32| target.rect(ink.clone(), y..y + thickness, run.color);
@@ -144,7 +197,7 @@ impl CpuRasterizer {
         if run.strike {
             rule(baseline - run.size * 3 / 10);
         }
-        // shortcut: images, other objects and text without any font stay blank, draw them when objects are read
+        // shortcut: other objects and text without any font stay blank, draw them when shapes are read
         let Some(face) = run.face else {
             return;
         };
@@ -169,6 +222,55 @@ impl CpuRasterizer {
                 target.glyph(image, left.floor() as i32, y, run.color);
             }
         }
+    }
+
+    fn picture(
+        &mut self,
+        target: &mut Target,
+        data: &Arc<[u8]>,
+        crop: [u32; 4],
+        place: (i32, i32, i32, i32),
+    ) {
+        let (left, top, right, bottom) = target.clipped(place);
+        if left >= right || top >= bottom {
+            return;
+        }
+        let size = ((place.2 - place.0) as u32, (place.3 - place.1) as u32);
+        let key = PictureKey {
+            data: data.as_ptr() as usize,
+            crop,
+            size,
+        };
+        if !self.pictures.contains_key(&key) {
+            let kept = self.pictures.values().filter_map(|(_, p)| p.as_ref());
+            if kept.map(|p| p.data().len()).sum::<usize>() > MAX_PICTURES {
+                self.pictures.clear();
+            }
+        }
+        let drawn = self.pictures.entry(key);
+        let drawn = drawn.or_insert_with(|| (data.clone(), picture(data, crop, size)));
+        let Some(pixmap) = &drawn.1 else {
+            return;
+        };
+        let sides = [left, top, right, bottom].map(|v| v as f32);
+        let Some(rect) = Rect::from_ltrb(sides[0], sides[1], sides[2], sides[3]) else {
+            return;
+        };
+        let scale = (
+            size.0 as f32 / pixmap.width() as f32,
+            size.1 as f32 / pixmap.height() as f32,
+        );
+        let transform =
+            Transform::from_row(scale.0, 0., 0., scale.1, place.0 as f32, place.1 as f32);
+        let (spread, quality) = (SpreadMode::Pad, FilterQuality::Bilinear);
+        let paint = Paint {
+            shader: Pattern::new(pixmap.as_ref(), spread, quality, 1., transform),
+            anti_alias: false,
+            ..Paint::default()
+        };
+        target
+            .pixmap
+            .fill_rect(rect, &paint, Transform::identity(), None);
     }
 
     fn glyph(&mut self, fonts: &Fonts, key: GlyphKey) -> Option<&Image> {
@@ -220,8 +322,8 @@ struct Target {
 }
 
 impl Target {
-    /// The whole pixels of an area, at least one each way, that may be drawn on.
-    fn pixels(&self, x: Range<i32>, y: Range<i32>) -> (i32, i32, i32, i32) {
+    /// The whole pixels of an area, at least one each way.
+    fn place(&self, x: Range<i32>, y: Range<i32>) -> (i32, i32, i32, i32) {
         let pixels = |range: Range<i32>, origin: i32| {
             let start = (range.start as f32 * self.scale).round() as i32;
             let end = (range.end as f32 * self.scale).round() as i32;
@@ -229,13 +331,22 @@ impl Target {
         };
         let (left, right) = pixels(x, self.origin.0);
         let (top, bottom) = pixels(y, self.origin.1);
+        (left, top, right, bottom)
+    }
+
+    /// The part of a place that may be drawn on.
+    fn clipped(&self, place: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
         let clip = self.clip;
         (
-            left.max(clip.0),
-            top.max(clip.1),
-            right.min(clip.2),
-            bottom.min(clip.3),
+            place.0.max(clip.0),
+            place.1.max(clip.1),
+            place.2.min(clip.2),
+            place.3.min(clip.3),
         )
+    }
+
+    fn pixels(&self, x: Range<i32>, y: Range<i32>) -> (i32, i32, i32, i32) {
+        self.clipped(self.place(x, y))
     }
 
     /// Fills whole pixels, so that thin lines stay sharp.
@@ -340,6 +451,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pictures_are_cropped_and_scaled_across_tiles() {
+        // The left half is red, the right half is blue on top and clear below.
+        let file = image::RgbaImage::from_fn(40, 40, |x, y| match (x < 20, y < 20) {
+            (true, _) => image::Rgba([255, 0, 0, 255]),
+            (false, true) => image::Rgba([0, 0, 255, 255]),
+            (false, false) => image::Rgba([0, 0, 0, 0]),
+        });
+        let mut data = Cursor::new(Vec::new());
+        file.write_to(&mut data, image::ImageFormat::Png).unwrap();
+        let data: Arc<[u8]> = data.into_inner().into();
+        assert!(is_drawn(&data) && !is_drawn(b"other"));
+        let shown = |data: Arc<[u8]>| {
+            let picture = model::Image {
+                id: 5,
+                width: 2880,
+                height: 2880,
+                crop: [50_000, 0, 0, 0],
+                data,
+            };
+            let paragraph = Paragraph {
+                id: NodeId(1),
+                style: None,
+                inlines: vec![Inline::Opaque {
+                    source: 5..6,
+                    kind: model::OpaqueKind::Object,
+                }],
+                source: 0..9,
+                parent: 0,
+                ends_section: false,
+                format: ParagraphFormat::default(),
+            };
+            let document = Document {
+                version: 0,
+                blocks: vec![Arc::new(Block::Paragraph(paragraph))],
+                styles: Arc::new(Styles {
+                    images: [(5, Arc::new(picture))].into(),
+                    ..Styles::default()
+                }),
+            };
+            let mut fonts = Fonts::system();
+            let pages = layout::pages::pages(&document, &mut fonts, &mut Default::default());
+            let mut rasterizer = CpuRasterizer::default();
+            let side = 2 * TILE;
+            let whole = rasterizer.area(&pages[0], &fonts, 96., (0, 0), (side, side));
+            let tile = rasterizer.tile(&pages[0], &fonts, 96., 1, 0);
+            for (x, y) in (0..TILE).flat_map(|y| (0..TILE).map(move |x| (x, y))) {
+                assert_eq!(tile.pixel(x, y), whole.pixel(TILE + x, y), "{x} {y}");
+            }
+            whole
+        };
+        let whole = shown(data);
+        let is = |color: [u8; 3]| {
+            let pixels = whole.data().chunks(4).enumerate();
+            let found = pixels.filter(|(_, p)| p[..3] == color).map(|(i, _)| i);
+            found.collect::<Vec<_>>()
+        };
+        // Two inches wide, and the upper half of two inches high.
+        let blue = is([0, 0, 255]).len();
+        assert!((192 * 94..=192 * 98).contains(&blue), "{blue}");
+        assert!(is([255, 0, 0]).is_empty());
+        let broken = shown(b"broken".as_slice().into());
+        assert!(broken.data().iter().all(|v| *v == 255));
     }
 
     #[test]

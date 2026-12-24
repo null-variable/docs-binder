@@ -6,13 +6,13 @@ pub mod grid;
 pub mod names;
 pub mod pages;
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use fonts::{FaceId, Fonts};
 use icu_segmenter::LineSegmenter;
 use model::{
-    Align, CharFormat, Gap, Inline, Label, LineSpacing, OpaqueKind, Paragraph, ParagraphFormat,
-    Profile, RunFormat, Script, Styles,
+    Align, CharFormat, Gap, Image, Inline, Label, LineSpacing, OpaqueKind, Paragraph,
+    ParagraphFormat, Profile, RunFormat, Script, Styles,
 };
 
 /// A twip in layout units.
@@ -86,6 +86,8 @@ pub struct GlyphRun {
     pub x: i32,
     pub width: i32,
     pub glyphs: Vec<Glyph>,
+    /// Its bottom is at the baseline, moved by `rise`.
+    pub image: Option<Arc<Image>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -114,6 +116,7 @@ struct Run {
     descent: i32,
     /// Part of the ascent that is only there for East Asian fonts.
     more: i32,
+    image: Option<Arc<Image>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -189,11 +192,24 @@ pub fn paragraph(
                 kind: OpaqueKind::Object,
                 source,
             } => {
-                // shortcut: images and other objects take the room of one character, read their size when they are drawn
                 let format = last.clone();
                 let format = format.unwrap_or_else(|| resolve(&RunFormat::default()));
                 let run = shaped.run(&format, None);
-                let advance = shaped.runs[run].size;
+                // shortcut: objects other than images take the room of one character, read their size when they are drawn
+                let mut advance = shaped.runs[run].size;
+                if let Some(image) = styles.images.get(&source.start) {
+                    let run = &mut shaped.runs[run];
+                    advance = length(image.width);
+                    let height = length(image.height);
+                    // Hangul puts the baseline of images where that of text as high would be.
+                    run.ascent = match styles.profile {
+                        Profile::Hwp => (i64::from(height) * 85 / 100) as i32,
+                        Profile::Word => height,
+                    };
+                    (run.descent, run.more) = (height - run.ascent, 0);
+                    (run.rise, run.underline, run.strike) = (-run.descent, false, false);
+                    run.image = Some(image.clone());
+                }
                 let kind = match styles.page_breaks.contains(&source.start) {
                     true => Kind::PageBreak,
                     false => Kind::Text,
@@ -217,6 +233,11 @@ pub fn paragraph(
         run.more = 0;
     }
     shaped.lines(&text, &format, width, empty)
+}
+
+/// The size of an image in layout units, at most the 22 inches of other lengths.
+pub fn length(twips: u32) -> i32 {
+    twips.min(31680) as i32 * TWIP
 }
 
 /// Whether text in this color shows on white paper.
@@ -296,6 +317,7 @@ impl Shaped {
             ascent,
             descent,
             more,
+            image: None,
         });
         self.runs.len() - 1
     }
@@ -532,10 +554,20 @@ impl Shaped {
         let extents = used.clone().map(|run| (run.ascent, run.descent));
         let (ascent, descent) = extents.fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
         let single = ascent + descent;
+        // Hangul multiplies the size of the text next to an image, not the image.
+        let text = |run: &Run| match run.image {
+            Some(_) => run.size,
+            None => run.ascent + run.descent,
+        };
+        let multiplied = match self.profile {
+            Profile::Hwp => used.clone().map(text).max().unwrap_or(single).min(single),
+            Profile::Word => single,
+        };
         let height = match spacing {
             None => single,
             Some(LineSpacing::Multiple(v)) => {
-                (i64::from(single / TWIP) * i64::from(v) / 240) as i32 * TWIP
+                let height = (i64::from(multiplied / TWIP) * i64::from(v) / 240) as i32 * TWIP;
+                single - multiplied + height
             }
             Some(LineSpacing::AtLeast(v)) => single.max(v as i32 * TWIP),
             Some(LineSpacing::Exactly(v)) => {
@@ -578,6 +610,7 @@ impl Shaped {
                     x: *x,
                     width: 0,
                     glyphs: Vec::new(),
+                    image: run.image.clone(),
                 });
             }
             let Some(line) = runs.last_mut() else {
@@ -900,6 +933,7 @@ mod tests {
             ascent: 1300,
             descent: 200,
             more: 300,
+            image: None,
         };
         let shaped = Shaped {
             runs: vec![run],
