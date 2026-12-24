@@ -285,6 +285,8 @@ pub struct Styles {
     pub profile: Profile,
     /// Distance in twips between the tab stops that every paragraph has.
     pub default_tab: Option<u32>,
+    /// Whether Word adds up the spaces between two paragraphs instead of using the larger one.
+    pub adds_spaces: bool,
     /// For paragraphs without a known style.
     pub default: CharFormat,
     pub paragraphs: BTreeMap<String, CharFormat>,

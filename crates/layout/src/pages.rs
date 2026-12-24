@@ -196,6 +196,8 @@ struct Piece {
 /// What text that is laid out next has to keep off.
 #[derive(Default)]
 struct Beside {
+    /// Space below the paragraph before, which the space above the next one may share.
+    above: i32,
     /// From the left edge of the text, and from where `y` counts.
     areas: Vec<Area>,
     y: i32,
@@ -477,11 +479,18 @@ fn pieces(
                         ends_page: false,
                     });
                 }
+                beside.above = 0;
                 continue;
             }
         };
         let format = styles.layout(p);
         let space = |v: Option<u32>| v.unwrap_or(0) as i32 * TWIP;
+        // Word only leaves the larger of the spaces between two paragraphs.
+        let shared = match styles.profile == Profile::Word && !styles.adds_spaces {
+            true => beside.above,
+            false => 0,
+        };
+        let space_before = (space(format.space_before) - shared).max(0);
         let no_widows = format.widow_control;
         let no_widows = no_widows.unwrap_or(styles.profile == Profile::Word);
         let start = out.len();
@@ -509,7 +518,7 @@ fn pieces(
                 }
             }
         }
-        let top = beside.y.saturating_add(space(format.space_before));
+        let top = beside.y.saturating_add(space_before);
         beside.add(&over, top);
         let ahead = beside.ahead.iter().map(|(_, area)| area);
         let areas = beside.areas.iter().chain(ahead);
@@ -564,11 +573,12 @@ fn pieces(
             y = y.max(top).saturating_add(height);
         }
         if let Some(first) = out.get_mut(start) {
-            first.before = first.before.saturating_add(space(format.space_before));
+            first.before = first.before.saturating_add(space_before);
             first.items.extend(over);
         }
         if let Some(last) = out.last_mut() {
             last.after = end.saturating_sub(y).max(0);
+            beside.above = if last.ends_page { 0 } else { last.after };
         }
     }
     beside.y = beside.y.saturating_add(total(&out[done..]));
@@ -910,6 +920,8 @@ struct Flow {
     areas: Vec<Area>,
     /// Where the content of the page starts, below repeated header rows.
     start: i32,
+    /// Space below the last paragraph, which the space above the next one may share.
+    above: i32,
     /// The next piece goes on a new page.
     is_ended: bool,
     /// The page was started because the one before was full.
@@ -926,6 +938,7 @@ impl Flow {
             y: 0,
             areas: Vec::new(),
             start: 0,
+            above: 0,
             is_ended: false,
             is_overflow: false,
         };
@@ -942,6 +955,7 @@ impl Flow {
         self.y = self.section.top as i32 * TWIP;
         self.start = self.y;
         self.areas.clear();
+        self.above = 0;
         self.is_ended = false;
         self.is_overflow = is_overflow;
     }
@@ -1082,6 +1096,7 @@ impl Flow {
             (from < to).then_some((*id, area))
         });
         Beside {
+            above: if self.is_ended { 0 } else { self.above },
             ahead: ahead.collect(),
             areas,
             y,
@@ -1185,6 +1200,7 @@ impl Flow {
                 .y
                 .saturating_add(piece.height)
                 .saturating_add(piece.after);
+            self.above = piece.after;
             self.is_ended = piece.ends_page;
         }
     }
@@ -1245,6 +1261,7 @@ impl Flow {
             }
         }
         self.y = self.y.saturating_add(below);
+        self.above = 0;
     }
 
     /// Leaves room for the upper half of the first border.
@@ -1433,6 +1450,28 @@ mod tests {
             place((own, Spot::Center), offset, Wrap::Below(0, 20)),
             (1, (1000 + 3250, 2000), vec![500, 3100, 4400])
         );
+    }
+
+    #[test]
+    fn word_leaves_the_larger_space_between_paragraphs() {
+        let second = |before, profile, adds_spaces| {
+            let mut first = text(1, "a");
+            first.format.space_after = Some(50);
+            let mut next = text(2, "b");
+            next.format.space_before = Some(before);
+            let styles = Styles {
+                profile,
+                adds_spaces,
+                ..Styles::default()
+            };
+            let blocks = vec![Block::Paragraph(first), Block::Paragraph(next)];
+            lines(blocks, styles)[0][1].1
+        };
+        // The first line starts at 500 and is 1300 high in Word and 1000 in Hangul.
+        assert_eq!(second(20, Profile::Word, false), 1800 + 250);
+        assert_eq!(second(80, Profile::Word, false), 1800 + 400);
+        assert_eq!(second(80, Profile::Word, true), 1800 + 650);
+        assert_eq!(second(80, Profile::Hwp, false), 1500 + 650);
     }
 
     #[test]

@@ -50,7 +50,8 @@ impl Docx {
         let sheet = read_styles(&mut package, &part, theme.clone(), &numbering);
         let styles_known = sheet.is_ok();
         let mut sheet = sheet.unwrap_or_else(|_| StyleSheet::new(theme));
-        sheet.styles.default_tab = read_default_tab(&mut package, &part).unwrap_or_default();
+        (sheet.styles.default_tab, sheet.styles.adds_spaces) =
+            read_settings(&mut package, &part).unwrap_or_default();
         let images = read_images(&mut package, &part).unwrap_or_default();
         let original = read(&xml, sheet, numbering, images)?;
         Ok(Self {
@@ -139,19 +140,24 @@ fn read_numbering(
     }
 }
 
-/// Distance between tab stops, from the settings of the document.
-fn read_default_tab(package: &mut Package, part: &str) -> Result<Option<u32>, DocxError> {
+/// Distance between tab stops, and whether spaces between paragraphs add up.
+fn read_settings(package: &mut Package, part: &str) -> Result<(Option<u32>, bool), DocxError> {
     let Some(name) = package.related(part, "/settings")? else {
-        return Ok(None);
+        return Ok((None, false));
     };
     let xml = package.part(&name)?;
     let root = xml::parse(&xml)?;
     let w = split(root.name).0;
-    let Some(e) = root.child(&format!("{w}defaultTabStop")) else {
-        return Ok(None);
+    let value = |e: &Element| e.attr(&xml, &format!("{w}val"));
+    let tab = root.child(&format!("{w}defaultTabStop"));
+    let tab = tab.map(value).transpose()?.flatten();
+    let compat = root.child(&format!("{w}compat"));
+    let adds = compat.and_then(|e| e.child(&format!("{w}doNotUseHTMLParagraphAutoSpacing")));
+    let adds = match adds {
+        Some(e) => value(e)?.is_none_or(|v| styles::is_on(&v)),
+        None => false,
     };
-    Ok(e.attr(&xml, &format!("{w}val"))?
-        .and_then(|v| v.parse().ok()))
+    Ok((tab.and_then(|v| v.parse().ok()), adds))
 }
 
 fn read_theme(package: &mut Package, part: &str) -> Result<Theme, DocxError> {
@@ -961,12 +967,13 @@ mod tests {
             ("word/styles.xml", styles),
             (
                 "word/settings.xml",
-                r#"<w:settings><w:defaultTabStop w:val="800"/></w:settings>"#,
+                r#"<w:settings><w:defaultTabStop w:val="800"/><w:compat><w:doNotUseHTMLParagraphAutoSpacing/></w:compat></w:settings>"#,
             ),
         ]))
         .unwrap();
         let d = file.document();
         assert_eq!(d.styles.default_tab, Some(800));
+        assert!(d.styles.adds_spaces);
         let tabs = d.styles.layout(d.paragraphs()[0]).tabs;
         let tabs: Vec<_> = tabs.iter().map(|t| (t.at, t.align, t.leader)).collect();
         use model::TabAlign::{Clear, Decimal, Right};
