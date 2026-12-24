@@ -512,12 +512,17 @@ impl<'a> BlockReader<'a> {
                 let is_beside = ["wrapSquare", "wrapTight", "wrapThrough"];
                 if let Some(kind) = is_beside.iter().find_map(|name| part(anchor, name)) {
                     // Room wider than any page keeps text off that side.
-                    let (right, left) = match kind.attr(self.xml, "wrapText")?.as_deref() {
+                    let side = kind.attr(self.xml, "wrapText")?;
+                    let (right, left) = match side.as_deref() {
                         Some("left") => (31680, room("distL")?),
                         Some("right") => (room("distR")?, 31680),
                         _ => (room("distR")?, room("distL")?),
                     };
-                    Wrap::Around([above, right, below, left])
+                    let sides = [above, right, below, left];
+                    match side.as_deref() {
+                        Some("largest") => Wrap::AroundWidest(sides),
+                        _ => Wrap::Around(sides),
+                    }
                 } else if y.0 == Origin::Paragraph {
                     Wrap::Below(above, below)
                 } else {
@@ -1141,6 +1146,7 @@ mod tests {
             anchor(0, "paragraph", "wrapSquare"),
             anchor(0, "paragraph", r#"wrapSquare wrapText="left""#),
             anchor(0, "paragraph", r#"wrapTight wrapText="right""#),
+            anchor(0, "paragraph", r#"wrapSquare wrapText="largest""#),
             anchor(0, "paragraph", "wrapTopAndBottom"),
             anchor(0, "page", "wrapTopAndBottom"),
             // Not shown yet.
@@ -1175,6 +1181,7 @@ mod tests {
                 float(Origin::Paragraph, Wrap::Around([10, 40, 20, 30])),
                 float(Origin::Paragraph, Wrap::Around([10, 31680, 20, 30])),
                 float(Origin::Paragraph, Wrap::Around([10, 40, 20, 31680])),
+                float(Origin::Paragraph, Wrap::AroundWidest([10, 40, 20, 30])),
                 float(Origin::Paragraph, Wrap::Below(10, 20)),
                 float(Origin::Page, Wrap::Around([10, 31680, 20, 31680])),
             ]

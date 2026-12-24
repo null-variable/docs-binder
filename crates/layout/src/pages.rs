@@ -84,8 +84,10 @@ impl Item {
         let Self::Picture { x, y, image } = self else {
             return None;
         };
-        let Wrap::Around(sides) = image.float?.wrap else {
-            return None;
+        let (sides, widest) = match image.float?.wrap {
+            Wrap::Around(sides) => (sides, false),
+            Wrap::AroundWidest(sides) => (sides, true),
+            Wrap::InFront | Wrap::Behind | Wrap::Below(..) => return None,
         };
         let [above, right, below, left] = sides.map(length);
         Some(Area {
@@ -93,6 +95,7 @@ impl Item {
             right: x.saturating_add(length(image.width) + right),
             top: y.saturating_sub(above),
             bottom: y.saturating_add(length(image.height) + below),
+            widest,
         })
     }
 
@@ -104,7 +107,7 @@ impl Item {
         };
         match float.map(|f| f.wrap) {
             Some(Wrap::Behind) => 0,
-            Some(Wrap::Below(..) | Wrap::Around(_)) | None => 1,
+            Some(Wrap::Below(..) | Wrap::Around(_) | Wrap::AroundWidest(_)) | None => 1,
             Some(Wrap::InFront) => 2,
         }
     }
@@ -428,7 +431,9 @@ fn pieces(
                     let height = above + length(image.height) + below;
                     between.push((top - above, height, item(above)));
                 }
-                Wrap::InFront | Wrap::Behind | Wrap::Around(_) => over.push(item(top)),
+                Wrap::InFront | Wrap::Behind | Wrap::Around(_) | Wrap::AroundWidest(_) => {
+                    over.push(item(top))
+                }
             }
         }
         let top = beside.y.saturating_add(space(format.space_before));

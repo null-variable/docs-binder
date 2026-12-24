@@ -35,11 +35,12 @@ pub struct Area {
     pub right: i32,
     pub top: i32,
     pub bottom: i32,
+    /// Text goes only where the most room is left, not on both sides.
+    pub widest: bool,
 }
 
-/// How far a line at `y` has to move down to find room, and where that room starts and ends.
-// shortcut: a line goes on one side of a picture only, split it when a document has text on both sides
-fn room(areas: &[Area], y: i32, height: i32, width: i32) -> (i32, i32, i32) {
+/// How far a line at `y` has to move down to find room, and where each part of that room starts and ends.
+fn room(areas: &[Area], y: i32, height: i32, width: i32) -> (i32, Vec<(i32, i32)>) {
     let mut top = y;
     loop {
         let end = top.saturating_add(height);
@@ -48,22 +49,27 @@ fn room(areas: &[Area], y: i32, height: i32, width: i32) -> (i32, i32, i32) {
             .filter(|a| a.top < end && a.bottom > top && a.left < width && a.right > 0)
             .collect();
         let Some(next) = near.iter().map(|a| a.bottom).min() else {
-            return (top - y, 0, width);
+            return (top - y, vec![(0, width)]);
         };
         near.sort_by_key(|a| a.left);
-        let (mut x, mut widest) = (0, (0, 0));
+        let (mut x, mut parts) = (0, Vec::new());
         for (left, right) in near
             .iter()
             .map(|a| (a.left, a.right))
             .chain([(width, width)])
         {
-            if left - x > widest.1 - widest.0 {
-                widest = (x, left);
+            if left - x >= LEAST_ROOM {
+                parts.push((x, left));
             }
             x = x.max(right);
         }
-        if widest.1 - widest.0 >= LEAST_ROOM {
-            return (top - y, widest.0, widest.1);
+        if near.iter().any(|a| a.widest) {
+            // The first one of the same size.
+            let widest = parts.iter().rev().max_by_key(|(from, to)| to - from);
+            parts = widest.copied().into_iter().collect();
+        }
+        if !parts.is_empty() {
+            return (top - y, parts);
         }
         top = next;
     }
@@ -515,16 +521,16 @@ impl Shaped {
         let mut y = 0i32;
         loop {
             let label = self.label.as_ref().filter(|_| lines.is_empty());
-            let (skip, from, to) = if areas.is_empty() {
-                (0, 0, width)
+            let (skip, parts) = if areas.is_empty() {
+                (0, vec![(0, width)])
             } else {
                 // The height is not known before the line is filled, its first character has to do.
                 let next = &self.atoms[start..self.atoms.len().min(start + 1)];
                 let height = self.height(&[], next, empty, format.line_spacing).1;
                 room(areas, y, height, width)
             };
-            let edge = right.min(to);
-            let mut left = (indent + if lines.is_empty() { first } else { 0 }).max(from);
+            let mut edge = right.min(parts[0].1);
+            let mut left = (indent + if lines.is_empty() { first } else { 0 }).max(parts[0].0);
             let mut labelled: Vec<(i32, i32)> = Vec::new();
             if let Some(label) = label {
                 left -= label.before;
@@ -544,42 +550,60 @@ impl Shaped {
                     indent = indent.max(left);
                 }
             }
-            let mut x = left;
             // Position and width of each atom.
             let mut placed: Vec<(i32, i32)> = Vec::new();
-            let mut opportunity = None;
+            let mut runs = Vec::new();
             let mut end = start;
             let mut is_broken = false;
-            while let Some(atom) = self.atoms.get(end) {
-                if end > start && breaks.binary_search(&atom.at).is_ok() {
-                    opportunity = Some(end);
+            for (i, (from, to)) in parts.iter().enumerate() {
+                if i > 0 {
+                    (left, edge) = (indent.max(*from), right.min(*to));
                 }
-                let advance = match atom.kind {
-                    Kind::Tab => (x.div_euclid(TAB) + 1) * TAB - x,
-                    Kind::Break | Kind::PageBreak => 0,
-                    _ => atom.advance,
-                };
-                // Spaces at the end of a line may reach past the edge.
-                let fits =
-                    atom.kind == Kind::Space || x + advance <= edge || may_hang(text, atom.at);
-                if !fits && end > start {
-                    // A word longer than the line is cut where it stops fitting.
-                    end = opportunity.unwrap_or(end);
-                    break;
+                let begin = end;
+                // Something has to go on the line, but a word is not cut while there is more room.
+                let has_to_fit = begin == start && i + 1 == parts.len();
+                let mut x = left;
+                let mut opportunity = None;
+                while let Some(atom) = self.atoms.get(end) {
+                    if end > begin && breaks.binary_search(&atom.at).is_ok() {
+                        opportunity = Some(end);
+                    }
+                    let advance = match atom.kind {
+                        Kind::Tab => (x.div_euclid(TAB) + 1) * TAB - x,
+                        Kind::Break | Kind::PageBreak => 0,
+                        _ => atom.advance,
+                    };
+                    // Spaces at the end of a line may reach past the edge.
+                    let fits =
+                        atom.kind == Kind::Space || x + advance <= edge || may_hang(text, atom.at);
+                    if !fits && (end > begin || !has_to_fit) {
+                        // A word longer than the line is cut where it stops fitting.
+                        end = opportunity.unwrap_or(if has_to_fit { end } else { begin });
+                        break;
+                    }
+                    placed.push((x, advance));
+                    x += advance;
+                    end += 1;
+                    if matches!(atom.kind, Kind::Break | Kind::PageBreak) {
+                        is_broken = true;
+                        break;
+                    }
                 }
-                placed.push((x, advance));
-                x += advance;
-                end += 1;
-                if matches!(atom.kind, Kind::Break | Kind::PageBreak) {
-                    is_broken = true;
+                placed.truncate(end - start);
+                let atoms = &self.atoms[begin..end];
+                let is_last = is_broken || end == self.atoms.len();
+                let part = &mut placed[begin - start..];
+                let shift = align(atoms, part, left, edge, format.align, is_last);
+                if i == 0 {
+                    labelled.iter_mut().for_each(|(x, _)| *x += shift);
+                    runs = self.glyph_runs(label.map_or(&[][..], |l| &l.atoms), &labelled);
+                }
+                runs.extend(self.glyph_runs(atoms, part));
+                if is_last {
                     break;
                 }
             }
-            placed.truncate(end - start);
             let atoms = &self.atoms[start..end];
-            let is_last = is_broken || end == self.atoms.len();
-            let shift = align(atoms, &mut placed, left, edge, format.align, is_last);
-            labelled.iter_mut().for_each(|(x, _)| *x += shift);
             let text_of_label = label.map_or(String::new(), |l| l.text.clone());
             let label = label.map_or(&[][..], |l| &l.atoms);
 
@@ -593,8 +617,6 @@ impl Shaped {
                 (None, Align::Right) => left + room,
                 (None, Align::Left | Align::Justify) => left,
             };
-            let mut runs = self.glyph_runs(label, &labelled);
-            runs.extend(self.glyph_runs(atoms, &placed));
             let stops = atoms.iter().zip(&placed).map(|(a, (x, _))| (a.at, *x));
             lines.push(Line {
                 range: at(start)..at(end),
@@ -848,16 +870,36 @@ mod tests {
             right,
             top: 0,
             bottom: 1500,
+            widest: false,
         };
         // Lines are 1300 high, so the second one still touches the picture.
         assert_eq!(
             room(&[area(0, 10000)], 1300, 1300, 20000),
-            (0, 10000, 20000)
+            (0, vec![(10000, 20000)])
         );
-        assert_eq!(room(&[area(12000, 20000)], 0, 1300, 20000), (0, 0, 12000));
-        assert_eq!(room(&[area(0, 10000)], 1500, 1300, 20000), (0, 0, 20000));
+        assert_eq!(
+            room(&[area(12000, 20000)], 0, 1300, 20000),
+            (0, vec![(0, 12000)])
+        );
+        assert_eq!(
+            room(&[area(0, 10000)], 1500, 1300, 20000),
+            (0, vec![(0, 20000)])
+        );
         // Too little room is left on either side.
-        assert_eq!(room(&[area(5000, 15000)], 0, 1300, 20000), (1500, 0, 20000));
+        assert_eq!(
+            room(&[area(5000, 15000)], 0, 1300, 20000),
+            (1500, vec![(0, 20000)])
+        );
+        let middle = area(8000, 11000);
+        assert_eq!(
+            room(&[middle], 0, 1300, 20000),
+            (0, vec![(0, 8000), (11000, 20000)])
+        );
+        let widest = Area {
+            widest: true,
+            ..middle
+        };
+        assert_eq!(room(&[widest], 0, 1300, 20000), (0, vec![(11000, 20000)]));
 
         let p = Paragraph {
             id: NodeId(1),
@@ -883,6 +925,24 @@ mod tests {
             [(0, 10000, 20), (0, 10000, 20), (0, 0, 40)]
         );
         assert_eq!(starts(area(0, 15000)), [(1500, 0, 40), (0, 0, 40)]);
+        // Three words go on each side.
+        assert_eq!(
+            starts(area(8000, 12000)),
+            [(0, 0, 30), (0, 0, 30), (0, 0, 20)]
+        );
+        let mut fonts = Fonts::new(fontdb::Database::new());
+        let areas = [area(8000, 12000)];
+        let lines = paragraph(
+            &p,
+            &Styles::default(),
+            20000,
+            false,
+            None,
+            &areas,
+            &mut fonts,
+        );
+        assert_eq!((lines[0].x(14), lines[0].x(15)), (7000, 12000));
+        assert_eq!((lines[0].index_at(12100), lines[0].runs.len()), (15, 2));
     }
 
     #[test]
