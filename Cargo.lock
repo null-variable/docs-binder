@@ -842,6 +842,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cfb"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e248fafff4fe4ec504973c4f6789f29f1b5d5131f2999949abba8e661275d197"
+dependencies = [
+ "fnv",
+ "uuid",
+ "web-time",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -961,6 +972,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "codec-hwp"
+version = "0.1.0"
+dependencies = [
+ "cfb",
+ "codec-hwpx",
+ "flate2",
+ "model",
+ "quick-xml 0.43.0",
+ "thiserror 2.0.21",
+ "zip",
+]
+
+[[package]]
 name = "codec-hwpx"
 version = "0.1.0"
 dependencies = [
@@ -1028,6 +1052,7 @@ name = "commands"
 version = "0.1.0"
 dependencies = [
  "codec-docx",
+ "codec-hwp",
  "codec-hwpx",
  "engine",
  "model",
@@ -4702,6 +4727,7 @@ name = "raster"
 version = "0.1.0"
 dependencies = [
  "codec-docx",
+ "codec-hwp",
  "codec-hwpx",
  "codec-xlsx",
  "fontdb 0.24.0",

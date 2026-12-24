@@ -1,4 +1,4 @@
-//! Draws a page of a DOCX or HWPX file: `page <file> <out.png> [page] [dpi]`. Pages count from 1.
+//! Draws a page of a DOCX, HWPX or HWP file: `page <file> <out.png> [page] [dpi]`. Pages count from 1.
 
 use std::{env, error::Error, fs, time::Instant};
 
@@ -15,7 +15,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let number: usize = rest.first().map_or(Ok(1), |v| v.parse())?;
     let dpi: f32 = rest.get(1).map_or(Ok(96.), |v| v.parse())?;
 
-    let bytes = fs::read(input)?;
+    let mut bytes = fs::read(input)?;
+    if codec_hwp::is_hwp(&bytes) {
+        bytes = codec_hwp::to_hwpx(&bytes)?.hwpx;
+    }
     let document = match codec_hwpx::is_hwpx(bytes.clone()) {
         true => Hwpx::open(bytes)?.document().clone(),
         false => Docx::open(bytes)?.document().clone(),

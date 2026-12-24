@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 codec-docx = { path = "../codec-docx" }
+codec-hwp = { path = "../codec-hwp" }
 codec-hwpx = { path = "../codec-hwpx" }
 engine = { path = "../engine" }
 model = { path = "../model" }

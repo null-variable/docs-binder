@@ -9,6 +9,7 @@ use std::{
 };
 
 use codec_docx::{Docx, DocxError};
+use codec_hwp::HwpError;
 use codec_hwpx::{Hwpx, HwpxError};
 use engine::{CommitError, Journal, JournalError, Origin, Store, Transaction};
 use model::{
@@ -30,6 +31,8 @@ pub enum CommandError {
     Docx(#[from] DocxError),
     #[error(transparent)]
     Hwpx(#[from] HwpxError),
+    #[error(transparent)]
+    Hwp(#[from] HwpError),
     #[error(transparent)]
     Commit(#[from] CommitError),
     #[error("no open document {0}")]
@@ -76,6 +79,11 @@ enum File {
 impl File {
     /// Goes by the content, not by the name.
     fn open(bytes: Vec<u8>) -> Result<Self, CommandError> {
+        if codec_hwp::is_hwp(&bytes) {
+            // shortcut: nothing tells the user which objects were left out, show `left_out` when the window has a place for it
+            let converted = codec_hwp::to_hwpx(&bytes)?;
+            return Ok(Self::Hwpx(Box::new(Hwpx::open(converted.hwpx)?)));
+        }
         Ok(match codec_hwpx::is_hwpx(bytes.clone()) {
             true => Self::Hwpx(Box::new(Hwpx::open(bytes)?)),
             false => Self::Docx(Box::new(Docx::open(bytes)?)),
@@ -305,7 +313,7 @@ fn file_commands() -> Vec<Command> {
     vec![
         command(
             "open",
-            "Open a DOCX or HWPX file. Returns the doc_id and version that the other tools need.",
+            "Open a DOCX, HWPX or HWP file. HWP files are saved as HWPX. Returns the doc_id and version that the other tools need.",
             true,
             open,
         ),
