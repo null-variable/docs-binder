@@ -12,8 +12,8 @@ use codec_opc::{
 use header::{Formats, Header, local, number_style, opening, with_attribute};
 use model::{
     Block, Cell, CellAlign, CellMargins, CharFormat, Document, Field, Float, Image, Inline,
-    ListItem, NodeId, OBJECT, OpaqueKind, Origin, Paragraph, ParagraphFormat, Profile, Row,
-    RunFormat, Section, Spot, Styles, Table, Wrap,
+    ListItem, NodeId, OBJECT, OpaqueKind, Origin, PageChange, Paragraph, ParagraphFormat, Profile,
+    Row, RunFormat, Section, Spot, Styles, Table, Wrap,
 };
 use quick_xml::escape::partial_escape;
 
@@ -183,6 +183,7 @@ impl Hwpx {
             running: Vec::new(),
             plain: Styles::default(),
             is_running: false,
+            change: PageChange::default(),
             outline: String::new(),
             setup: None,
             images,
@@ -284,6 +285,8 @@ struct Reader<'a> {
     plain: Styles,
     /// A header or a footer is being read.
     is_running: bool,
+    /// What the paragraph that is being read changes about its page.
+    change: PageChange,
     /// The numbering that outlines of the section use.
     outline: String,
     setup: Option<Range<usize>>,
@@ -398,6 +401,7 @@ impl Reader<'_> {
         let id = self.id();
         let mut inlines = Vec::new();
         let mut blocks = Vec::new();
+        let around = std::mem::take(&mut self.change);
         for child in &e.children {
             match local(child) {
                 "run" => self.run(child, &mut inlines, &mut blocks)?,
@@ -411,7 +415,16 @@ impl Reader<'_> {
         }
         let breaks = e.attr(self.xml, "pageBreak")?.as_deref() == Some("1");
         let is_empty = inlines.iter().all(|i| i.len() == 0);
-        if is_empty && !blocks.is_empty() && !breaks && !ends_section {
+        let is_left_out = is_empty && !blocks.is_empty() && !breaks && !ends_section;
+        let change = std::mem::replace(&mut self.change, around);
+        if change != PageChange::default() {
+            let shown = match blocks.first().map(|b| &**b) {
+                Some(Block::Table(t)) if is_left_out => t.id,
+                _ => id,
+            };
+            self.styles.page_changes.insert(shown, change);
+        }
+        if is_left_out {
             return Ok(blocks);
         }
         let start = e.span.start;
@@ -648,6 +661,20 @@ impl Reader<'_> {
                         }
                         None => OpaqueKind::Object,
                     },
+                    "pageHiding" => {
+                        for (i, name) in ["hideHeader", "hideFooter"].iter().enumerate() {
+                            let hides = number(self.xml, child.children.first(), name)?;
+                            self.change.hides[i] |= hides == Some(1);
+                        }
+                        OpaqueKind::Hidden
+                    }
+                    "newNum" => {
+                        let new = &child.children[0];
+                        if new.attr(self.xml, "numType")?.as_deref() == Some("PAGE") {
+                            self.change.number = number(self.xml, Some(new), "num")?;
+                        }
+                        OpaqueKind::Hidden
+                    }
                     "footNote" | "endNote" => OpaqueKind::Object,
                     _ => OpaqueKind::Hidden,
                 },
@@ -1224,6 +1251,32 @@ mod tests {
         for part in &first[1..4] {
             assert!(saved.xml.contains(part));
         }
+    }
+
+    #[test]
+    fn reads_what_changes_pages() {
+        let hiding =
+            r#"<hp:ctrl><hp:pageHiding hideHeader="1" hideFooter="0" hidePageNum="1"/></hp:ctrl>"#;
+        let new =
+            |kind: &str| format!(r#"<hp:ctrl><hp:newNum num="7" numType="{kind}"/></hp:ctrl>"#);
+        let cell = p(&format!("{}<hp:t>c</hp:t>", new("PAGE")));
+        let table = format!(
+            "<hp:tbl><hp:tr><hp:tc><hp:subList>{cell}</hp:subList></hp:tc></hp:tr></hp:tbl>"
+        );
+        let body = [
+            p(&format!("{}{}<hp:t>a</hp:t>", new("PAGE"), new("PICTURE"))),
+            p(&format!("{hiding}{table}")),
+        ];
+        let file = Hwpx::open(file(&[&body.concat()], "")).unwrap();
+        let d = file.document();
+        let Block::Table(table) = &*d.blocks[1] else {
+            panic!("no table");
+        };
+        let change = |hides, number| PageChange { hides, number };
+        let changes = &d.styles.page_changes;
+        let first = d.paragraphs()[0].id;
+        assert_eq!(changes[&first], change([false; 2], Some(7)));
+        assert_eq!(changes[&table.id], change([true, false], None));
     }
 
     #[test]

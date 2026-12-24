@@ -207,6 +207,15 @@ pub struct Running {
     pub odd: Option<usize>,
 }
 
+/// What a block changes about the page it starts on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PageChange {
+    /// The page shows no header or no footer.
+    pub hides: [bool; 2],
+    /// Number of the page, from which the next ones go on counting.
+    pub number: Option<u32>,
+}
+
 /// A number that depends on the page it is shown on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
@@ -353,6 +362,9 @@ pub struct Styles {
     pub images: BTreeMap<usize, Arc<Image>>,
     /// Paragraphs that start a new page, by the start of `Paragraph::source`.
     pub breaks_before: BTreeSet<usize>,
+    /// By the paragraph or the table.
+    // shortcut: a change is not shown after its paragraph was merged into another, find it by its source when that matters
+    pub page_changes: BTreeMap<NodeId, PageChange>,
     pub lists: BTreeMap<u32, List>,
     /// Paragraphs in lists, by the start of `Paragraph::source`.
     pub list_items: BTreeMap<usize, ListItem>,

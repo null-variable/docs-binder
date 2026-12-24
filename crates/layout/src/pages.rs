@@ -378,6 +378,7 @@ pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<P
         flow = self::flow(document, fonts, cache, &ahead, &mut running);
     }
     cache.finish();
+    flow.change_pages(&document.styles);
     let count = flow.pages.len();
     for (page, shown) in flow.pages.iter_mut().zip(&flow.shown) {
         page.items.sort_by_key(Item::layer);
@@ -389,24 +390,27 @@ pub fn pages(document: &Document, fonts: &mut Fonts, cache: &mut Cache) -> Vec<P
     flow.pages
 }
 
-/// Which header and footer a page shows: those of the first page (0), of even (1) or of odd pages (2),
-/// or those of even (3) or odd pages (4) without what the first page hides.
+/// Which header and footer a page shows: those of the first page (0), of even (1) or of odd pages (2).
 type Kind = usize;
-const KINDS: usize = 5;
+
+fn kind_of(number: u32) -> Kind {
+    if number.is_multiple_of(2) { 1 } else { 2 }
+}
 
 #[derive(Clone, Copy)]
 struct Shown {
     section: Section,
     kind: Kind,
     number: u32,
+    /// The section sets the number instead of going on counting.
+    is_restart: bool,
+    /// The header or the footer is left out.
+    hides: [bool; 2],
 }
 
 /// The header and the footer, as places in `Styles::running`.
 fn running(section: &Section, kind: Kind) -> [Option<usize>; 2] {
-    let [header, footer] =
-        [section.headers, section.footers].map(|r| [r.first, r.even, r.odd, r.even, r.odd][kind]);
-    let hides = section.hides_first.map(|hides| hides && kind > 2);
-    [header.filter(|_| !hides[0]), footer.filter(|_| !hides[1])]
+    [section.headers, section.footers].map(|r| [r.first, r.even, r.odd][kind])
 }
 
 fn text_width(s: &Section) -> i32 {
@@ -462,7 +466,7 @@ impl RunningText {
     }
 
     /// The section as it is on each kind of page, where high headers and footers take room from the text.
-    fn setups(&mut self, section: Section, styles: &Styles, fonts: &mut Fonts) -> [Section; KINDS] {
+    fn setups(&mut self, section: Section, styles: &Styles, fonts: &mut Fonts) -> [Section; 3] {
         std::array::from_fn(|kind| {
             let mut out = section;
             let sides = [
@@ -498,7 +502,7 @@ impl RunningText {
         let mut items = Vec::new();
         let mut lines = Vec::new();
         for (i, place) in running(s, shown.kind).into_iter().enumerate() {
-            let Some(place) = place else {
+            let Some(place) = place.filter(|_| !shown.hides[i]) else {
                 continue;
             };
             let number = s.numbers.show(shown.number);
@@ -583,7 +587,7 @@ fn flow(
                     flow.text(&blocks[from..i], start, styles, fonts, cache);
                     from = i + 1;
                     flow.pass_pictures(start);
-                    flow.table(rows);
+                    flow.table(t.id, rows);
                 }
             }
         }
@@ -1069,11 +1073,13 @@ struct Flow {
     ahead: Vec<Taken>,
     drawn: Vec<Taken>,
     /// The section on each kind of page.
-    setups: [Section; KINDS],
+    setups: [Section; 3],
     /// The first page of the section and its number.
     first: (usize, u32),
     /// What each page shows around its text.
     shown: Vec<Shown>,
+    /// The pages that tables start on.
+    tables: HashMap<NodeId, usize>,
     /// The section as it is on this page.
     section: Section,
     y: i32,
@@ -1090,7 +1096,7 @@ struct Flow {
 }
 
 impl Flow {
-    fn new(setups: [Section; KINDS], ahead: Vec<Taken>) -> Self {
+    fn new(setups: [Section; 3], ahead: Vec<Taken>) -> Self {
         let mut flow = Self {
             pages: Vec::new(),
             ahead,
@@ -1098,6 +1104,7 @@ impl Flow {
             setups,
             first: (0, setups[0].first_number.unwrap_or(1)),
             shown: Vec::new(),
+            tables: HashMap::new(),
             section: setups[0],
             y: 0,
             areas: Vec::new(),
@@ -1115,16 +1122,55 @@ impl Flow {
         let (first, number) = self.first;
         let number = number.saturating_add(page.saturating_sub(first) as u32);
         let is_first = page == first;
-        let by_number = if number.is_multiple_of(2) { 1 } else { 2 };
-        let kind = match self.setups[0] {
-            s if is_first && s.has_first => 0,
-            s if is_first && s.hides_first != [false; 2] => by_number + 2,
-            _ => by_number,
+        let section = &self.setups[0];
+        let kind = match is_first && section.has_first {
+            true => 0,
+            false => kind_of(number),
         };
         Shown {
             section: self.setups[kind],
             kind,
             number,
+            is_restart: is_first && section.first_number.is_some(),
+            hides: section.hides_first.map(|hides| hides && is_first),
+        }
+    }
+
+    /// Applies what blocks change about their pages, which are known when all are filled.
+    // shortcut: the text keeps the room it had for the header, which Hangul sets apart from it anyway
+    fn change_pages(&mut self, styles: &Styles) {
+        if styles.page_changes.is_empty() {
+            return;
+        }
+        let mut starts = std::mem::take(&mut self.tables);
+        for (i, page) in self.pages.iter().enumerate() {
+            for item in &page.items {
+                if let Item::Line { node, .. } = item {
+                    starts.entry(*node).or_insert(i);
+                }
+            }
+        }
+        let mut numbers = HashMap::new();
+        for (node, change) in &styles.page_changes {
+            let Some(page) = starts.get(node) else {
+                continue;
+            };
+            for (hides, more) in self.shown[*page].hides.iter_mut().zip(change.hides) {
+                *hides |= more;
+            }
+            if let Some(number) = change.number {
+                numbers.insert(*page, number);
+            }
+        }
+        let mut last = None;
+        for (i, shown) in self.shown.iter_mut().enumerate() {
+            let counted = last.filter(|_| !shown.is_restart);
+            let counted = counted.map(|n: u32| n.saturating_add(1));
+            shown.number = numbers.get(&i).copied().or(counted).unwrap_or(shown.number);
+            if shown.kind != 0 {
+                shown.kind = kind_of(shown.number);
+            }
+            last = Some(shown.number);
         }
     }
 
@@ -1145,7 +1191,7 @@ impl Flow {
         self.is_overflow = is_overflow;
     }
 
-    fn enter(&mut self, setups: [Section; KINDS]) {
+    fn enter(&mut self, setups: [Section; 3]) {
         let section = &setups[0];
         let size = |s: &Section| (s.width, s.height);
         let goes_on = section.continuous && size(section) == size(&self.section);
@@ -1415,7 +1461,7 @@ impl Flow {
         }
     }
 
-    fn table(&mut self, rows: Vec<RowBox>) {
+    fn table(&mut self, id: NodeId, rows: Vec<RowBox>) {
         if self.is_ended {
             self.new_page(false);
         }
@@ -1459,6 +1505,7 @@ impl Flow {
                     self.next_table_page(header, header_height, first);
                     continue;
                 }
+                self.tables.entry(id).or_insert(self.pages.len() - 1);
                 let (behind, items, height, left) = fill(cells, halves, least, room, self.at_top());
                 self.draw_behind(behind);
                 self.draw(items);
@@ -1556,28 +1603,55 @@ mod tests {
     }
 
     #[test]
-    fn a_first_page_that_hides_its_footer_keeps_the_header_of_its_number() {
+    fn pages_hide_headers_and_change_their_number() {
+        let part = |s: &str| {
+            Arc::new(Document {
+                version: 0,
+                blocks: vec![Arc::new(Block::Paragraph(text(1, s)))],
+                styles: Arc::default(),
+            })
+        };
         let sides = |even, odd| model::Running {
             first: None,
             even: Some(even),
             odd: Some(odd),
         };
-        let hiding = Section {
-            headers: sides(0, 1),
-            footers: sides(2, 3),
-            hides_first: [false, true],
-            ..section()
+        let change = model::PageChange {
+            hides: [true, false],
+            number: Some(8),
         };
-        let shown = |flow: &Flow, page| {
-            let shown = flow.on_page(page);
-            running(&shown.section, shown.kind)
+        let document = Document {
+            version: 0,
+            blocks: (1..=3)
+                .map(|id| Arc::new(Block::Paragraph(text(id, "a"))))
+                .collect(),
+            styles: Arc::new(Styles {
+                running: vec![part("f"), part("ev"), part("odd")],
+                last_section: Section {
+                    headers: sides(1, 2),
+                    footers: sides(0, 0),
+                    overlaps: [true; 2],
+                    hides_first: [false, true],
+                    first_number: Some(2),
+                    ..section()
+                },
+                breaks_before: [2, 3].into(),
+                page_changes: [(NodeId(2), change)].into(),
+                ..Styles::default()
+            }),
         };
-        let mut flow = Flow::new([section(); KINDS], Vec::new());
-        // The section goes on counting, so it starts on page 2.
-        flow.enter([hiding; KINDS]);
-        assert_eq!(shown(&flow, 1), [Some(0), None]);
-        assert_eq!(shown(&flow, 2), [Some(1), Some(3)]);
-        assert_eq!(shown(&flow, 3), [Some(0), Some(2)]);
+        let mut fonts = Fonts::new(fontdb::Database::new());
+        let pages = pages(&document, &mut fonts, &mut Cache::default());
+        let lengths = |page: &Page| -> Vec<usize> {
+            let boxes = page.items.iter().filter_map(|item| match item {
+                Item::Box { lines, .. } => Some(lines),
+                _ => None,
+            });
+            boxes.flatten().map(|(_, _, l)| l.range.len()).collect()
+        };
+        // Pages 2, 8 and 9.
+        let shown: Vec<_> = pages.iter().map(lengths).collect();
+        assert_eq!(shown, [vec![2], vec![1], vec![3, 1]]);
     }
 
     #[test]
