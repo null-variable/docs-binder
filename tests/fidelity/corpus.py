@@ -215,6 +215,7 @@ FILES = {
     "pictures": p(LATIN) + p(picture(200, 100)) + p(r("Before ") + picture(40, 30) + r(" after")) + p(r("그림 ") + picture(60, 60, '<a:srcRect l="25000" t="10000" r="5000"/>') + r(" 다음")) + p(picture(300, 150), jc("center")) + p(picture(100, 50), spacing(360, "auto")) + p(KOREAN),
     "floating-pictures": p(LATIN) + p(floating(120, 60, ("margin", "<wp:align>right</wp:align>"), ("page", offset(20)), "wrapNone") + r(KOREAN)) + p(floating(200, 80, ("column", offset(50)), ("paragraph", offset(0)), "wrapTopAndBottom") + r(LATIN)) + p(floating(100, 50, ("column", offset(0)), ("paragraph", offset(40)), "wrapTopAndBottom") + r(KOREAN)) + p(floating(150, 60, ("page", offset(200)), ("paragraph", offset(0)), "wrapNone", 1) + r(LATIN)) + p(MIXED),
     "pictures-beside-text": p(floating(150, 90, ("column", offset(0)), ("paragraph", offset(0)), 'wrapSquare wrapText="bothSides"') + r(LATIN * 4)) + p(KOREAN * 2) + p(floating(150, 90, ("margin", "<wp:align>right</wp:align>"), ("paragraph", offset(10)), 'wrapSquare wrapText="bothSides"') + r(KOREAN * 4)) + p(LATIN * 3),
+    "pictures-text-on-one-side": p(floating(100, 90, ("column", offset(200)), ("paragraph", offset(0)), 'wrapSquare wrapText="right"') + r(LATIN * 4)) + p(floating(100, 90, ("column", offset(150)), ("paragraph", offset(0)), 'wrapSquare wrapText="left"') + r(KOREAN * 4)) + p(MIXED),
     "letter": (paragraphs(LATIN, 20), LETTER),
     "landscape": (paragraphs(KOREAN, 20), WIDE),
     "narrow-page": (paragraphs(MIXED, 20), NARROW),

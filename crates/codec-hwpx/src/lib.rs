@@ -421,6 +421,12 @@ impl Reader<'_> {
                 let (above, below) = (room(margin("top")?), room(margin("bottom")?));
                 if matches!(kind, Some("SQUARE" | "TIGHT" | "THROUGH")) {
                     let (right, left) = (room(margin("right")?), room(margin("left")?));
+                    // Room wider than any page keeps text off that side.
+                    let (right, left) = match pic.attr(self.xml, "textFlow")?.as_deref() {
+                        Some("LEFT_ONLY") => (31680, left),
+                        Some("RIGHT_ONLY") => (right, 31680),
+                        _ => (right, left),
+                    };
                     Wrap::Around([above, right, below, left])
                 } else if origin == Origin::Paragraph {
                     Wrap::Below(above, below)
@@ -1048,6 +1054,8 @@ mod tests {
             pic("IN_FRONT_OF_TEXT", "PARA"),
             pic("TOP_AND_BOTTOM", "PARA"),
             pic("SQUARE", "PAPER"),
+            pic(r#"SQUARE" textFlow="LEFT_ONLY"#, "PAPER"),
+            pic(r#"SQUARE" textFlow="RIGHT_ONLY"#, "PAPER"),
             pic("TOP_AND_BOTTOM", "PAPER"),
         ];
         let file = Hwpx::open(file(&[&p(&pictures.concat())], "")).unwrap();
@@ -1065,6 +1073,8 @@ mod tests {
                 float(Origin::Paragraph, Wrap::InFront),
                 float(Origin::Paragraph, Wrap::Below(10, 20)),
                 float(Origin::Page, Wrap::Around([10, 40, 20, 30])),
+                float(Origin::Page, Wrap::Around([10, 31680, 20, 30])),
+                float(Origin::Page, Wrap::Around([10, 40, 20, 31680])),
                 float(Origin::Page, Wrap::Around([10, 31680, 20, 31680])),
             ]
         );
