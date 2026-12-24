@@ -742,16 +742,20 @@ impl Converter {
             "ellipse" => (0, 0),
             _ => (4, u32_at(points, 0) as usize),
         };
-        let (points, _) = points.get(skipped..).unwrap_or_default().as_chunks::<8>();
-        let points = points.iter().take(most);
+        let (pairs, _) = points.get(skipped..).unwrap_or_default().as_chunks::<8>();
+        // Behind the points of a curve stands whether each part is bent.
+        let kinds = skipped.saturating_add(most.saturating_mul(8));
+        let kinds = points.get(kinds..).unwrap_or_default();
+        let points = pairs.iter().take(most);
         let points: Vec<_> = points.map(|p| (i32_at(p, 0), i32_at(p, 4))).collect();
         if kind == "curve" {
-            for ends in points.windows(2) {
+            for (i, ends) in points.windows(2).enumerate() {
                 let [(x1, y1), (x2, y2)] = [ends[0], ends[1]];
+                let bend = name(&["LINE", "CURVE"], u8_at(kinds, i).into());
                 put(
                     out,
                     format_args!(
-                        r#"<hp:seg type="CURVE" x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}"/>"#
+                        r#"<hp:seg type="{bend}" x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}"/>"#
                     ),
                 );
             }

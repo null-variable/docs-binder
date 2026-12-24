@@ -113,6 +113,49 @@ fn arc([center, from, to]: [(i32, i32); 3], kind: Option<&str>) -> Outline {
     }
 }
 
+/// Points along a curve through these, where `straight` tells which parts are lines.
+/// Found by comparing with the sizes that Hangul stores for curves.
+fn curve(points: &[(i32, i32)], straight: &[bool]) -> Vec<(i32, i32)> {
+    const STEPS: u32 = 16;
+    let last = points.len().saturating_sub(1);
+    if last < 2 {
+        return points.to_vec();
+    }
+    let is_closed = points[0] == points[last];
+    let along = |axis: fn(&(i32, i32)) -> i32| {
+        let p: Vec<_> = points.iter().map(|p| f64::from(axis(p))).collect();
+        let mut slopes = vec![0.; p.len()];
+        for i in 1..last {
+            slopes[i] = (p[i + 1] - p[i - 1]) / 2.;
+        }
+        if is_closed {
+            slopes[0] = (p[1] - p[last - 1]) / 2.;
+            slopes[last] = slopes[0];
+        } else {
+            // The ends are not bent.
+            slopes[0] = (3. * (p[1] - p[0]) - slopes[1]) / 2.;
+            slopes[last] = (3. * (p[last] - p[last - 1]) - slopes[last - 1]) / 2.;
+        }
+        move |i: usize, t: f64| {
+            let (a, b) = (p[i], p[i + 1]);
+            let (from, to) = (slopes[i], slopes[i + 1]);
+            let bend = 3. * (b - a) - 2. * from - to;
+            let twist = 2. * (a - b) + from + to;
+            (a + t * (from + t * (bend + t * twist))).round() as i32
+        }
+    };
+    let (x, y) = (along(|p| p.0), along(|p| p.1));
+    let mut out = vec![points[0]];
+    for i in 0..last {
+        if straight.get(i) != Some(&true) {
+            let steps = (1..STEPS).map(|step| f64::from(step) / f64::from(STEPS));
+            out.extend(steps.map(|t| (x(i, t), y(i, t))));
+        }
+        out.push(points[i + 1]);
+    }
+    out
+}
+
 fn number(xml: &str, e: Option<&Element>, name: &str) -> Result<Option<u32>, HwpxError> {
     let value = e.map(|e| e.attr(xml, name)).transpose()?.flatten();
     Ok(value.and_then(|v| v.parse().ok()))
@@ -785,7 +828,7 @@ impl Reader<'_> {
     }
 
     /// A drawn shape.
-    // shortcut: turned shapes, round corners, arrows, shadows and dashes are left out and curves are straight between their points, draw them when they can be compared with Hangul
+    // shortcut: turned shapes, round corners, arrows, shadows and dashes are left out, draw them when they can be compared with Hangul
     fn shape(&mut self, e: &Element, frame: Frame) -> Result<Image, HwpxError> {
         let xml = self.xml;
         let (float, width, height) = frame;
@@ -817,6 +860,7 @@ impl Reader<'_> {
             arc(ends, kind.as_deref())
         } else {
             let mut points = Vec::new();
+            let mut straight = Vec::new();
             for p in &e.children {
                 match local(p) {
                     "pt" | "pt0" | "pt1" | "pt2" | "pt3" | "startPt" | "endPt" => {
@@ -827,6 +871,7 @@ impl Reader<'_> {
                             points.push((part(p, "x1", "width")?, part(p, "y1", "height")?));
                         }
                         points.push((part(p, "x2", "width")?, part(p, "y2", "height")?));
+                        straight.push(p.attr(xml, "type")?.as_deref() == Some("LINE"));
                     }
                     _ => {}
                 }
@@ -836,6 +881,9 @@ impl Reader<'_> {
                 "curve" => points.len() > 2 && points.first() == points.last(),
                 _ => true,
             };
+            if kind == "curve" {
+                points = curve(&points, &straight);
+            }
             Outline::Corners { points, is_closed }
         };
         let shown = |e: Option<&Element>, name| -> Result<Option<u32>, HwpxError> {
@@ -1778,6 +1826,34 @@ mod tests {
         d.apply(Op::ReplaceText { node, range, text }).unwrap();
         let saved = Hwpx::open(file.save(&d).unwrap()).unwrap();
         assert!(saved.xml.contains("바깥") && saved.xml.contains(&inner));
+    }
+
+    #[test]
+    fn curves_are_as_large_as_in_hangul() {
+        let size = |points: &[(i32, i32)], straight: &[bool]| {
+            let points = curve(points, straight);
+            let side = |v: Vec<i32>| v.iter().max().unwrap() - v.iter().min().unwrap();
+            let (x, y) = points.into_iter().unzip();
+            (side(x), side(y))
+        };
+        // From a file whose curve is stored as 16636 by 21360.
+        let closed = [
+            (450, 6140),
+            (8000, 11215),
+            (2500, 19340),
+            (14175, 20515),
+            (15675, 8440),
+            (2475, 15),
+            (450, 6140),
+        ];
+        let (width, height) = size(&closed, &[]);
+        assert!(width.abs_diff(16636) < 20 && height.abs_diff(21360) < 20);
+        assert_eq!(curve(&closed, &[true; 6]), closed);
+        // An open one ends without a bend, so points on a line stay on it.
+        let line = curve(&[(0, 0), (160, 320), (320, 640)], &[]);
+        assert_eq!(line.len(), 33);
+        assert!(line.iter().all(|(x, y)| x * 2 == *y));
+        assert_eq!(curve(&[(1, 2)], &[]), [(1, 2)]);
     }
 
     #[test]
