@@ -113,6 +113,14 @@ fn arc([center, from, to]: [(i32, i32); 3], kind: Option<&str>) -> Outline {
     }
 }
 
+/// The box around a turned, scaled and moved area: left, top, width and height.
+fn bounds([a, b, c, d, e, f]: [f64; 6], (width, height): (f64, f64)) -> [f64; 4] {
+    let side = |x: f64, y: f64, start: f64| (start + x.min(0.) + y.min(0.), x.abs() + y.abs());
+    let (left, across) = side(a * width, b * height, c);
+    let (top, down) = side(d * width, e * height, f);
+    [left, top, across, down]
+}
+
 /// Points along a curve through these, where `straight` tells which parts are lines.
 /// Found by comparing with the sizes that Hangul stores for curves.
 fn curve(points: &[(i32, i32)], straight: &[bool]) -> Vec<(i32, i32)> {
@@ -691,9 +699,34 @@ impl Reader<'_> {
                 None => return Ok(None),
             },
         };
-        let size = |name| number(self.xml, child(e, "sz"), name);
-        let size = size("width")?.zip(size("height")?);
-        Ok(size.map(|(width, height)| (float, width / TWIP, height / TWIP)))
+        let sz = child(e, "sz");
+        let page = &self.page;
+        // shortcut: in cells and columns, too, the width counts from the page, use theirs when a document has some
+        let inner = page.width.saturating_sub(page.left + page.right);
+        let across = [
+            ("PAPER", page.width),
+            ("PAGE", inner),
+            ("COLUMN", inner),
+            ("PARA", inner),
+        ];
+        let high = page.height.saturating_sub(page.top + page.bottom);
+        let down = [("PAPER", page.height), ("PAGE", high)];
+        let size = |name, from, areas: &[(&str, u32)]| -> Result<Option<u32>, HwpxError> {
+            let from = sz.map(|e| e.attr(self.xml, from)).transpose()?.flatten();
+            let area = areas
+                .iter()
+                .find(|(name, _)| Some(*name) == from.as_deref());
+            Ok(number(self.xml, sz, name)?.map(|v| match area {
+                // In 1/100 percent.
+                Some((_, whole)) => (u64::from(*whole) * u64::from(v.min(100_000)) / 10_000) as u32,
+                None => v / TWIP,
+            }))
+        };
+        let width = size("width", "widthRelTo", &across)?;
+        let height = size("height", "heightRelTo", &down)?;
+        Ok(width
+            .zip(height)
+            .map(|(width, height)| (float, width, height)))
     }
 
     /// What is drawn for an object, if that is known.
@@ -747,15 +780,8 @@ impl Reader<'_> {
             let (Some(width), Some(height)) = (size("width")?, size("height")?) else {
                 continue;
             };
-            let [a, b, c, d, e2, f] = self.matrix(e)?;
-            let (w, h) = (f64::from(width), f64::from(height));
-            // The box around the four corners, which may be turned or mirrored.
-            let range = |x: f64, y: f64, start: f64| {
-                let start = start + x.min(0.) + y.min(0.);
-                (start, x.abs() + y.abs())
-            };
-            let (x, width) = range(a * w, b * h, c);
-            let (y, height) = range(d * w, e2 * h, f);
+            let size = (f64::from(width), f64::from(height));
+            let [x, y, width, height] = bounds(self.matrix(e)?, size);
             let twip = f64::from(TWIP);
             let frame = (None, (width / twip) as u32, (height / twip) as u32);
             if let Some(image) = self.object(e, frame)? {
@@ -769,7 +795,7 @@ impl Reader<'_> {
         Ok(())
     }
 
-    /// How a part of a group is moved, scaled and turned: the product of its matrices.
+    /// How an object is moved, scaled and turned: the product of its matrices.
     fn matrix(&self, e: &Element) -> Result<[f64; 6], HwpxError> {
         let mut all = [1., 0., 0., 0., 1., 0.];
         for m in child(e, "renderingInfo").map_or(&[][..], |i| &i.children) {
@@ -828,10 +854,14 @@ impl Reader<'_> {
     }
 
     /// A drawn shape.
-    // shortcut: turned shapes, round corners, arrows, shadows and dashes are left out, draw them when they can be compared with Hangul
+    // shortcut: text in turned shapes stays upright and round corners, arrows, shadows and dashes are left out, draw them when they can be compared with Hangul
     fn shape(&mut self, e: &Element, frame: Frame) -> Result<Image, HwpxError> {
         let xml = self.xml;
         let (float, width, height) = frame;
+        let matrix = self.matrix(e)?;
+        // Matrices that only scale leave mirroring to `flip`.
+        let [a, b, _, d, e5, _] = matrix;
+        let is_turned = b.abs() > 0.001 || d.abs() > 0.001 || a < 0. || e5 < 0.;
         // Points are measured in the size the shape was drawn with.
         let part = |p: &Element, name: &str, side: &str| -> Result<i32, HwpxError> {
             let whole = number(xml, child(e, "orgSz"), side)?.unwrap_or(0).max(1);
@@ -842,12 +872,22 @@ impl Reader<'_> {
             } else {
                 "vertical"
             };
-            let is_flipped = number(xml, child(e, "flip"), flip)? == Some(1);
+            let is_flipped = !is_turned && number(xml, child(e, "flip"), flip)? == Some(1);
             let v = if is_flipped { 21600 - v } else { v };
             Ok(v.clamp(-216_000, 216_000) as i32)
         };
         let kind = local(e);
-        let outline = if kind == "ellipse" {
+        let mut outline = if kind == "ellipse" && is_turned {
+            let at = |i: i32| {
+                let (sin, cos) = (f64::from(i) * std::f64::consts::PI / 32.).sin_cos();
+                let place = |v: f64| (10800. * (1. + v)).round() as i32;
+                (place(cos), place(sin))
+            };
+            Outline::Corners {
+                points: (0..64).map(at).collect(),
+                is_closed: true,
+            }
+        } else if kind == "ellipse" {
             Outline::Ellipse
         } else if kind == "arc" {
             let mut ends = [(0, 0); 3];
@@ -886,6 +926,30 @@ impl Reader<'_> {
             }
             Outline::Corners { points, is_closed }
         };
+        if is_turned && let Outline::Corners { points, .. } = &mut outline {
+            let size = |name| -> Result<f64, HwpxError> {
+                Ok(number(xml, child(e, "orgSz"), name)?
+                    .unwrap_or(0)
+                    .max(1)
+                    .into())
+            };
+            let size = (size("width")?, size("height")?);
+            let [left, top, width, height] = bounds(matrix, size);
+            let [a, b, c, d, e, f] = matrix;
+            for (x, y) in points {
+                let from = (
+                    f64::from(*x) / 21600. * size.0,
+                    f64::from(*y) / 21600. * size.1,
+                );
+                let part = |v: f64, whole: f64| {
+                    (v / whole.max(1.) * 21600.)
+                        .round()
+                        .clamp(-216_000., 216_000.) as i32
+                };
+                *x = part(a * from.0 + b * from.1 + c - left, width);
+                *y = part(d * from.0 + e * from.1 + f - top, height);
+            }
+        }
         let shown = |e: Option<&Element>, name| -> Result<Option<u32>, HwpxError> {
             let value = e.map(|e| e.attr(xml, name)).transpose()?.flatten();
             Ok(value.and_then(|v| color(&v)))
@@ -1893,6 +1957,38 @@ mod tests {
         assert_eq!(&*parts[0].image.data, b"data");
         assert_eq!(place(&parts[1]), (0, 0, 200, 100));
         assert_eq!(parts.len(), 2);
+    }
+
+    #[test]
+    fn shapes_are_turned_and_sized_by_the_page() {
+        let shape = |kind: &str, matrix: &str| {
+            format!(
+                r#"<hp:{kind}><hp:orgSz width="1000" height="500"/><hp:flip horizontal="1"/><hp:renderingInfo><hc:rotMatrix {matrix}/></hp:renderingInfo><hc:pt0 x="0" y="0"/><hc:pt1 x="1000" y="0"/><hc:pt2 x="1000" y="250"/><hp:sz width="5000" widthRelTo="COLUMN" height="1000" heightRelTo="PAPER"/><hp:pos treatAsChar="1"/></hp:{kind}>"#
+            )
+        };
+        let turned = r#"e1="0" e2="-1" e3="500" e4="1" e5="0" e6="0""#;
+        let shapes = [
+            shape("rect", turned),
+            shape("rect", r#"e1="1" e5="1""#),
+            shape("ellipse", turned),
+        ];
+        let first = format!("<hp:run>{SETUP}</hp:run>");
+        let body = format!("<hp:p>{first}<hp:run>{}</hp:run></hp:p>", shapes.concat());
+        let file = Hwpx::open(file(&[&body], "")).unwrap();
+        let images: Vec<_> = file.document().styles.images.values().collect();
+        assert_eq!(images.len(), 3);
+        let page = &file.document().styles.last_section;
+        let inner = page.width - page.left - page.right;
+        let size = (images[0].width, images[0].height);
+        assert_eq!(size, (inner / 2, page.height / 10));
+        let points = |i: usize| match &images[i].shape.as_ref().unwrap().outline {
+            Outline::Corners { points, .. } => points.clone(),
+            Outline::Ellipse => panic!("not turned"),
+        };
+        // A quarter to the right: the top left corner is at the top right.
+        assert_eq!(points(0), [(21600, 0), (21600, 21600), (10800, 21600)]);
+        assert_eq!(points(1), [(21600, 0), (0, 0), (0, 10800)]);
+        assert_eq!((points(2)[0], points(2)[16]), ((10800, 21600), (0, 10800)));
     }
 
     #[test]

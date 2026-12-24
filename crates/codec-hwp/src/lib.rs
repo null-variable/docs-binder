@@ -391,8 +391,9 @@ mod tests {
     #[test]
     fn shapes_arrive_with_their_text() {
         let object = [11, 0, 0, 0, 0, 0, 0, 11];
-        // In the text, 5000 by 2500.
-        let place = [&control(b"gso ")[..], &ints(&[1, 0, 0, 5000, 2500, 0])].concat();
+        // In the text, 5000 by 2500 and not relative to anything.
+        let flags = 1 | 4 << 15 | 2 << 18;
+        let place = [&control(b"gso ")[..], &ints(&[flags, 0, 0, 5000, 2500, 0])].concat();
         let place = [place, shorts(&[0; 4]), ints(&[7, 0]), shorts(&[0])].concat();
         let sizes = [ints(&[1000, 500, 5000, 2500, 0]), vec![0; 10], shorts(&[1])].concat();
         let look = [ints(&[0x00FF_0000, 33, 1]), vec![0]].concat();
@@ -439,7 +440,8 @@ mod tests {
     #[test]
     fn groups_arrive_with_their_parts() {
         let object = [11, 0, 0, 0, 0, 0, 0, 11];
-        let place = [&control(b"gso ")[..], &ints(&[1, 0, 0, 5000, 2500, 0])].concat();
+        let flags = 1 | 4 << 15 | 2 << 18;
+        let place = [&control(b"gso ")[..], &ints(&[flags, 0, 0, 5000, 2500, 0])].concat();
         let place = [place, shorts(&[0; 4]), ints(&[7, 0]), shorts(&[0])].concat();
         let matrix = |x: f64, dx: f64, dy: f64| -> Vec<u8> {
             let values = [x, 0., dx, 0., 1., dy];
