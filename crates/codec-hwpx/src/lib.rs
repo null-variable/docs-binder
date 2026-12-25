@@ -635,7 +635,8 @@ impl Reader<'_> {
         let Some(pos) = child(pic, "pos") else {
             return Ok(None);
         };
-        let side = |from, align, offset| -> Result<Option<(Origin, Spot)>, HwpxError> {
+        let margin = |name| number(self.xml, child(pic, "outMargin"), name);
+        let side = |from, align, offset, before| -> Result<Option<(Origin, Spot)>, HwpxError> {
             let origin = match pos.attr(self.xml, from)?.as_deref() {
                 Some("PAPER") => Origin::Page,
                 Some("PAGE") => Origin::Margins,
@@ -646,19 +647,22 @@ impl Reader<'_> {
             let offset = pos.attr(self.xml, offset)?;
             let offset = offset.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) as i32;
             let spot = match pos.attr(self.xml, align)?.as_deref() {
-                // shortcut: offsets from the center or the end are left out, add them when a document has some
+                // shortcut: offsets and margins from the center or the end are left out, add them when a document has some
                 Some("CENTER") => Spot::Center,
                 Some("RIGHT" | "BOTTOM" | "OUTSIDE") => Spot::End,
-                _ => Spot::Offset(offset / TWIP as i32),
+                // The margin belongs to what is placed there.
+                _ => {
+                    let before = margin(before)?.unwrap_or(0).min(i32::MAX as u32) as i32;
+                    Spot::Offset(offset.saturating_add(before) / TWIP as i32)
+                }
             };
             Ok(Some((origin, spot)))
         };
-        let x = side("horzRelTo", "horzAlign", "horzOffset")?;
-        let y = side("vertRelTo", "vertAlign", "vertOffset")?;
+        let x = side("horzRelTo", "horzAlign", "horzOffset", "left")?;
+        let y = side("vertRelTo", "vertAlign", "vertOffset", "top")?;
         let (Some(x), Some(y)) = (x, y) else {
             return Ok(None);
         };
-        let margin = |name| number(self.xml, child(pic, "outMargin"), name);
         let room = |v: Option<u32>| v.unwrap_or(0) / TWIP;
         let wrap = match (pic.attr(self.xml, "textWrap")?.as_deref(), y.0) {
             (Some("BEHIND_TEXT"), _) => Wrap::Behind,
@@ -2049,7 +2053,8 @@ mod tests {
         let found: Vec<_> = images.map(|image| image.float.unwrap()).collect();
         let float = |origin, wrap| Float {
             x: (Origin::Paragraph, Spot::Center),
-            y: (origin, Spot::Offset(-20)),
+            // 20 up, and 10 down for the margin.
+            y: (origin, Spot::Offset(-10)),
             wrap,
         };
         assert_eq!(
