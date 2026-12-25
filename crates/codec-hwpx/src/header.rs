@@ -312,6 +312,8 @@ fn char_format(
         east_asian_font: font("hangul", "HANGUL")?,
         stretch,
         letter_spacing: None,
+        // Measured in one picture by Hangul, as the lines it saved do not settle the width.
+        half_spaces: Some(e.attr(xml, "useFontSpace")?.as_deref() != Some("1")),
         script: Some(script),
     })
 }

@@ -59,6 +59,8 @@ pub struct CharFormat {
     pub stretch: Option<u32>,
     /// Added after each character, in twips.
     pub letter_spacing: Option<i32>,
+    /// Whether spaces are half as wide as the text is high, whatever the font has.
+    pub half_spaces: Option<bool>,
     pub script: Option<Script>,
 }
 
@@ -76,6 +78,7 @@ impl CharFormat {
             east_asian_font: over.east_asian_font.or(self.east_asian_font),
             stretch: over.stretch.or(self.stretch),
             letter_spacing: over.letter_spacing.or(self.letter_spacing),
+            half_spaces: over.half_spaces.or(self.half_spaces),
             script: over.script.or(self.script),
         }
     }

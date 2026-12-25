@@ -477,6 +477,9 @@ impl Shaped {
                 continue;
             }
             let run = &self.runs[atom.run];
+            if format.half_spaces == Some(true) && text[atom.at - at..].starts_with(' ') {
+                atom.advance = run.size / 2;
+            }
             let stretched = |v: i32| (i64::from(v) * i64::from(run.stretch) / 100) as i32;
             // The range Word allows.
             let spacing = format.letter_spacing.unwrap_or(0).clamp(-31680, 31680) * TWIP;
@@ -1264,6 +1267,26 @@ mod tests {
         assert_eq!(widths(Some(80), Some(-20))[..2], [700, 300]);
         // Characters never go backwards.
         assert_eq!(widths(None, Some(i32::MIN))[..2], [0, 0]);
+    }
+
+    #[test]
+    fn spaces_of_hangul_are_half_as_wide_as_the_text_is_high() {
+        let widths = |half_spaces, stretch| {
+            let format = CharFormat {
+                half_spaces,
+                stretch,
+                ..CharFormat::default()
+            };
+            let mut shaped = Shaped::default();
+            let mut fonts = Fonts::new(fontdb::Database::new());
+            // Without a font, spaces in Korean text are as wide as its characters.
+            shaped.shape("가 \u{3000}", 7, &format, None, true, &mut fonts);
+            let widths = shaped.atoms.iter().map(|a| a.advance);
+            widths.collect::<Vec<_>>()
+        };
+        assert_eq!(widths(None, None), [1000, 1000, 1000]);
+        assert_eq!(widths(Some(true), None), [1000, 500, 1000]);
+        assert_eq!(widths(Some(true), Some(80)), [800, 400, 800]);
     }
 
     #[test]
