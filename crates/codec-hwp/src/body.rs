@@ -718,11 +718,25 @@ impl Converter {
     ) -> Result<(), HwpError> {
         // The line and the filling stand behind the matrices, of which there may be more pairs.
         let look = 96 + 96 * usize::from(u16_at(data, 46));
-        let style = line((u32_at(data, look + 8) & 0x3F) as u8);
+        let flags = u32_at(data, look + 8);
+        let style = line((flags & 0x3F) as u8);
+        let tips = [
+            "NORMAL",
+            "ARROW",
+            "SPEAR",
+            "CONCAVE_ARROW",
+            "EMPTY_DIAMOND",
+            "EMPTY_CIRCLE",
+            "EMPTY_BOX",
+        ];
+        let [head, tail] = [10, 16].map(|at| name(&tips, (flags >> at) & 0x3F));
+        let [head_fill, tail_fill] = [30, 31].map(|bit| flag(flags, bit));
         let (ink, thick) = (color(u32_at(data, look)), u32_at(data, look + 4));
         put(
             out,
-            format_args!(r#"<hp:lineShape color="{ink}" width="{thick}" style="{style}"/>"#),
+            format_args!(
+                r#"<hp:lineShape color="{ink}" width="{thick}" style="{style}" headStyle="{head}" tailStyle="{tail}" headfill="{head_fill}" tailfill="{tail_fill}"/>"#
+            ),
         );
         out.push_str(&brush(data.get(look + 13..).unwrap_or_default()));
         if let Some((list, paragraphs)) = lists(&record.children).first() {

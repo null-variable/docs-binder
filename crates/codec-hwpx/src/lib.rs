@@ -14,7 +14,7 @@ use model::{
     Align, Block, Border, Cell, CellAlign, CellMargins, CharFormat, Document, Field, Float,
     Gradient, Image, Inline, ListItem, NodeId, OBJECT, OpaqueKind, Origin, Outline, PageChange,
     Paragraph, ParagraphFormat, Part, Profile, Row, RunFormat, Running, Section, Shape, Spot,
-    Styles, Table, Wrap,
+    Styles, Table, Tip, TipKind, Wrap,
 };
 use quick_xml::escape::partial_escape;
 
@@ -767,6 +767,7 @@ impl Reader<'_> {
                 gradient: None,
                 line: None,
                 dashes: Vec::new(),
+                tips: [None; 2],
                 text: None,
                 align: CellAlign::Top,
                 margins: CellMargins::default(),
@@ -860,7 +861,7 @@ impl Reader<'_> {
     }
 
     /// A drawn shape.
-    // shortcut: text in turned shapes stays upright and round corners, arrows and shadows are left out, draw them when they can be compared with Hangul
+    // shortcut: text in turned shapes stays upright and round corners and shadows are left out, draw them when they can be compared with Hangul
     fn shape(&mut self, e: &Element, frame: Frame) -> Result<Image, HwpxError> {
         let xml = self.xml;
         let (float, width, height) = frame;
@@ -1004,6 +1005,27 @@ impl Reader<'_> {
             Some("DASH_DOT_DOT") => &[12, 4, 1, 4, 1, 4],
             _ => &[],
         };
+        let tip = |style, fill| -> Result<Option<Tip>, HwpxError> {
+            let line = child(e, "lineShape");
+            let style = line.map(|l| l.attr(xml, style)).transpose()?.flatten();
+            let style = style.unwrap_or_default();
+            let kind = match style
+                .trim_start_matches("EMPTY_")
+                .trim_start_matches("FILLED_")
+            {
+                "ARROW" => TipKind::Arrow,
+                "SPEAR" => TipKind::Spear,
+                "CONCAVE_ARROW" => TipKind::ConcaveArrow,
+                "DIAMOND" => TipKind::Diamond,
+                "CIRCLE" => TipKind::Circle,
+                "BOX" => TipKind::Box,
+                _ => return Ok(None),
+            };
+            // Whether an `EMPTY_BOX` is empty is told by the other attribute.
+            let is_filled = number(xml, line, fill)? == Some(1);
+            Ok(Some(Tip { kind, is_filled }))
+        };
+        let tips = [tip("headStyle", "headfill")?, tip("tailStyle", "tailfill")?];
         let text = child(e, "drawText");
         let list = text.and_then(|t| child(t, "subList"));
         let align = list.map(|l| l.attr(xml, "vertAlign")).transpose()?;
@@ -1038,6 +1060,7 @@ impl Reader<'_> {
                 gradient,
                 line,
                 dashes: dashes.to_vec(),
+                tips,
                 text: text.map(Arc::new),
                 align,
                 margins,
@@ -1891,7 +1914,7 @@ mod tests {
             r##"<hp:rect><hp:orgSz width="1000" height="500"/><hp:lineShape color="#0000FF" width="33" style="DOT"/><hc:fillBrush><hc:gradation type="LINEAR" angle="90" centerX="50" centerY="20"><hc:color value="#FF0000"/><hc:color value="#FF0002"/></hc:gradation></hc:fillBrush><hp:drawText><hp:subList vertAlign="CENTER">{inner}</hp:subList><hp:textMargin left="50" right="100" top="150" bottom="200"/></hp:drawText><hc:pt0 x="0" y="0"/><hc:pt1 x="1000" y="0"/><hc:pt2 x="1000" y="500"/><hc:pt3 x="0" y="500"/>{pos}</hp:rect>"##
         );
         let line = format!(
-            r#"<hp:line><hp:orgSz width="1000" height="0"/><hp:lineShape style="NONE"/><hc:startPt x="1000" y="0"/><hc:endPt x="0" y="0"/>{pos}</hp:line>"#
+            r#"<hp:line><hp:orgSz width="1000" height="0"/><hp:lineShape style="NONE" headStyle="EMPTY_BOX" tailStyle="ARROW" headfill="1" tailfill="0"/><hc:startPt x="1000" y="0"/><hc:endPt x="0" y="0"/>{pos}</hp:line>"#
         );
         let body = p(&format!("<hp:t>밖</hp:t>{rect}{line}"));
         let file = Hwpx::open(file(&[&body], "")).unwrap();
@@ -1922,6 +1945,11 @@ mod tests {
         assert_eq!(texts(&rect.text.unwrap()), ["안"]);
         assert_eq!(line.outline, corners(&[(21600, 0), (0, 0)], false));
         assert_eq!((line.line, line.fill), (None, None));
+        let tip = |kind, is_filled| Some(Tip { kind, is_filled });
+        assert_eq!(
+            line.tips,
+            [tip(TipKind::Box, true), tip(TipKind::Arrow, false)]
+        );
 
         let node = d.paragraphs()[0].id;
         assert_eq!(d.paragraphs().len(), 1);

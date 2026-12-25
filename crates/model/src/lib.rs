@@ -331,6 +331,25 @@ pub struct Gradient {
     pub center: (u32, u32),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TipKind {
+    Arrow,
+    /// Two strokes without a back.
+    Spear,
+    ConcaveArrow,
+    Diamond,
+    Circle,
+    Box,
+}
+
+/// What an open line ends with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tip {
+    pub kind: TipKind,
+    /// White inside when it is not.
+    pub is_filled: bool,
+}
+
 /// What is drawn instead of the file of a picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shape {
@@ -342,6 +361,8 @@ pub struct Shape {
     pub line: Option<Border>,
     /// Lengths that are drawn and left out in turns, in widths of the line. Empty for a solid one.
     pub dashes: Vec<u32>,
+    /// At the first and the last point of an open outline.
+    pub tips: [Option<Tip>; 2],
     /// Has its own styles, as headers do.
     // shortcut: text in shapes is only shown, put it into the document when it has to be edited
     pub text: Option<Arc<Document>>,

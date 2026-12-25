@@ -19,8 +19,8 @@ use swash::{
 };
 pub use tiny_skia::Pixmap;
 use tiny_skia::{
-    Color, FillRule, FilterQuality, GradientStop, IntSize, LinearGradient, Paint, PathBuilder,
-    Pattern, Point, Rect, SpreadMode, Stroke, StrokeDash, Transform,
+    Color, FillRule, FilterQuality, GradientStop, IntSize, LinearGradient, Paint, Path,
+    PathBuilder, Pattern, Point, Rect, SpreadMode, Stroke, StrokeDash, Transform,
 };
 
 /// Width and height of a tile in pixels.
@@ -518,6 +518,42 @@ impl Target {
             };
             self.pixmap
                 .stroke_path(&path, &paint(line.color), &stroke, whole, None);
+            let model::Outline::Corners {
+                points,
+                is_closed: false,
+            } = &shape.outline
+            else {
+                return;
+            };
+            let points: Vec<_> = points.iter().map(|p| at(*p)).collect();
+            let (Some(first), Some(last)) = (points.first(), points.last()) else {
+                return;
+            };
+            let size = (TIP as f32 * self.scale / 2.).max(width * 1.5);
+            let stroke = Stroke {
+                width,
+                ..Stroke::default()
+            };
+            let ends = [
+                (first, points.iter().find(|p| *p != first)),
+                (last, points.iter().rev().find(|p| *p != last)),
+            ];
+            for (tip, (end, next)) in shape.tips.iter().zip(ends) {
+                let (Some(tip), Some(next)) = (tip, next) else {
+                    continue;
+                };
+                let Some(path) = outline(tip.kind, *end, *next, size) else {
+                    continue;
+                };
+                if tip.kind != model::TipKind::Spear {
+                    let inside = if tip.is_filled { line.color } else { 0xFF_FFFF };
+                    let rule = FillRule::Winding;
+                    self.pixmap
+                        .fill_path(&path, &paint(inside), rule, whole, None);
+                }
+                self.pixmap
+                    .stroke_path(&path, &paint(line.color), &stroke, whole, None);
+            }
         }
     }
 
@@ -549,6 +585,39 @@ impl Target {
             }
         }
     }
+}
+
+/// Width of what a line ends with, as Hangul draws a medium box on a line of 0.12 mm.
+// shortcut: sizes in the file and the other kinds are not measured, measure them when a sample has some
+const TIP: i32 = 820;
+
+/// What a line ends with, pointing away from `next`. `size` is half of its width.
+fn outline(kind: model::TipKind, end: (f32, f32), next: (f32, f32), size: f32) -> Option<Path> {
+    use model::TipKind;
+    let (dx, dy) = (end.0 - next.0, end.1 - next.1);
+    let length = dx.hypot(dy);
+    let (dx, dy) = (dx / length * size, dy / length * size);
+    let corners: &[(f32, f32)] = match kind {
+        TipKind::Arrow => &[(0., 0.), (-2., 1.), (-2., -1.)],
+        TipKind::Spear => &[(-2., 1.), (0., 0.), (-2., -1.)],
+        TipKind::ConcaveArrow => &[(0., 0.), (-2., 1.), (-1.4, 0.), (-2., -1.)],
+        TipKind::Diamond => &[(1., 0.), (0., 1.), (-1., 0.), (0., -1.)],
+        TipKind::Box => &[(1., 1.), (-1., 1.), (-1., -1.), (1., -1.)],
+        TipKind::Circle => return PathBuilder::from_circle(end.0, end.1, size),
+    };
+    let mut path = PathBuilder::new();
+    for (i, (along, across)) in corners.iter().enumerate() {
+        let x = end.0 + along * dx - across * dy;
+        let y = end.1 + along * dy + across * dx;
+        match i {
+            0 => path.move_to(x, y),
+            _ => path.line_to(x, y),
+        }
+    }
+    if kind != TipKind::Spear {
+        path.close();
+    }
+    path.finish()
 }
 
 #[cfg(test)]
@@ -685,6 +754,7 @@ mod tests {
             gradient: None,
             line: None,
             dashes: Vec::new(),
+            tips: [None; 2],
             text: None,
             align: model::CellAlign::Top,
             margins: Default::default(),
@@ -747,6 +817,7 @@ mod tests {
                 color: 0xFF_0000,
             }),
             dashes: vec![8, 4],
+            tips: [None; 2],
             text: None,
             align: model::CellAlign::Top,
             margins: Default::default(),
@@ -770,6 +841,46 @@ mod tests {
         // The upper edge starts with 8 drawn and 4 left out.
         let is_red = |x| color(x, 9)[0] > 100 && color(x, 9)[2] == 0;
         assert!((11..17).all(is_red) && !(19..21).any(is_red) && (23..29).all(is_red));
+    }
+
+    #[test]
+    fn lines_end_with_their_tips() {
+        let tip = |is_filled| {
+            let kind = model::TipKind::Box;
+            Some(model::Tip { kind, is_filled })
+        };
+        let shape = model::Shape {
+            outline: model::Outline::Corners {
+                points: vec![(0, 0), (21600, 0)],
+                is_closed: false,
+            },
+            fill: None,
+            gradient: None,
+            line: Some(model::Border {
+                width: 33,
+                color: 0,
+            }),
+            dashes: Vec::new(),
+            tips: [tip(true), tip(false)],
+            text: None,
+            align: model::CellAlign::Top,
+            margins: Default::default(),
+            parts: Vec::new(),
+        };
+        let mut target = Target {
+            pixmap: Pixmap::new(60, 30).unwrap(),
+            origin: (0, 0),
+            scale: 10. / TIP as f32,
+            clip: (0, 0, 60, 30),
+        };
+        target.pixmap.fill(Color::WHITE);
+        target.shape(&shape, (10 * TIP / 10, 15 * TIP / 10), (4 * TIP, 1));
+        let red = |x, y| target.pixmap.pixel(x, y).unwrap().red();
+        // Ten pixels wide around both ends, black inside at the first and white at the last.
+        assert_eq!((red(7, 12), red(12, 17)), (0, 0));
+        assert_eq!((red(47, 12), red(52, 17)), (255, 255));
+        assert!(red(54, 12) < 200 && red(57, 12) == 255 && red(3, 12) == 255);
+        assert_eq!(red(30, 12), 255);
     }
 
     #[test]
