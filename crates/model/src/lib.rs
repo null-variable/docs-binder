@@ -350,6 +350,18 @@ pub struct Tip {
     pub is_filled: bool,
 }
 
+/// The same shape in one color, drawn behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shadow {
+    /// To the right and down, in 1/7200 inch.
+    pub x: i32,
+    pub y: i32,
+    /// 0xRRGGBB
+    pub color: u32,
+    /// 0 is solid and 255 invisible.
+    pub clear: u8,
+}
+
 /// What is drawn instead of the file of a picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shape {
@@ -363,6 +375,7 @@ pub struct Shape {
     pub dashes: Vec<u32>,
     /// At the first and the last point of an open outline.
     pub tips: [Option<Tip>; 2],
+    pub shadow: Option<Shadow>,
     /// Has its own styles, as headers do.
     // shortcut: text in shapes is only shown, put it into the document when it has to be edited
     pub text: Option<Arc<Document>>,

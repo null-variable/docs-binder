@@ -496,6 +496,23 @@ impl Target {
             paint
         };
         let whole = Transform::identity();
+        if let Some(shadow) = shape.shadow {
+            let mut paint = paint(shadow.color);
+            let [_, r, g, b] = shadow.color.to_be_bytes();
+            paint.set_color_rgba8(r, g, b, 255 - shadow.clear);
+            let [dx, dy] = [shadow.x, shadow.y].map(|v| v as f32 * self.scale);
+            let moved = Transform::from_translate(dx, dy);
+            if is_closed && shape.fill.is_some() {
+                let rule = FillRule::EvenOdd;
+                self.pixmap.fill_path(&path, &paint, rule, moved, None);
+            } else if let Some(line) = shape.line {
+                let stroke = Stroke {
+                    width: (line.width as f32 * self.scale).max(1.),
+                    ..Stroke::default()
+                };
+                self.pixmap.stroke_path(&path, &paint, &stroke, moved, None);
+            }
+        }
         if let Some(fill) = shape.fill.filter(|_| is_closed) {
             let mut paint = paint(fill);
             if let Some(gradient) = &shape.gradient {
@@ -755,6 +772,7 @@ mod tests {
             line: None,
             dashes: Vec::new(),
             tips: [None; 2],
+            shadow: None,
             text: None,
             align: model::CellAlign::Top,
             margins: Default::default(),
@@ -818,6 +836,7 @@ mod tests {
             }),
             dashes: vec![8, 4],
             tips: [None; 2],
+            shadow: None,
             text: None,
             align: model::CellAlign::Top,
             margins: Default::default(),
@@ -844,6 +863,43 @@ mod tests {
     }
 
     #[test]
+    fn shadows_lie_behind_their_shape() {
+        let shape = model::Shape {
+            outline: model::Outline::Ellipse,
+            fill: Some(0xFF_0000),
+            gradient: None,
+            line: None,
+            dashes: Vec::new(),
+            tips: [None; 2],
+            shadow: Some(model::Shadow {
+                x: 1000,
+                y: 0,
+                color: 0,
+                clear: 155,
+            }),
+            text: None,
+            align: model::CellAlign::Top,
+            margins: Default::default(),
+            parts: Vec::new(),
+        };
+        let mut target = Target {
+            pixmap: Pixmap::new(50, 40).unwrap(),
+            origin: (0, 0),
+            scale: 0.01,
+            clip: (0, 0, 50, 40),
+        };
+        target.pixmap.fill(Color::WHITE);
+        target.shape(&shape, (1000, 1000), (2000, 2000));
+        let color = |x, y| {
+            let p = target.pixmap.pixel(x, y).unwrap();
+            [p.red(), p.green(), p.blue()]
+        };
+        assert_eq!(color(25, 20), [255, 0, 0]);
+        assert_eq!(color(35, 20), [155; 3]);
+        assert_eq!((color(5, 20), color(45, 20)), ([255; 3], [255; 3]));
+    }
+
+    #[test]
     fn lines_end_with_their_tips() {
         let tip = |is_filled| {
             let kind = model::TipKind::Box;
@@ -862,6 +918,7 @@ mod tests {
             }),
             dashes: Vec::new(),
             tips: [tip(true), tip(false)],
+            shadow: None,
             text: None,
             align: model::CellAlign::Top,
             margins: Default::default(),

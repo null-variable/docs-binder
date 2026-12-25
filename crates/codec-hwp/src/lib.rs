@@ -398,6 +398,9 @@ mod tests {
         let sizes = [ints(&[1000, 500, 5000, 2500, 0]), vec![0; 10], shorts(&[1])].concat();
         let look = [ints(&[0x00FF_0000, 33, 0x4001_1801]), vec![0]].concat();
         let fill = ints(&[1, 0x0000_00FF, u32::MAX, u32::MAX, 0]);
+        // How clear the filling is, and a shadow to the lower right.
+        let shadow = [vec![0], ints(&[4, 0x00B2_B2B2, 100, 0, 0]), vec![0, 9]].concat();
+        let fill = [fill, shadow].concat();
         let id = control(b"$rec");
         let shape = [&id[..], &id, &[0; 12], &sizes, &[0; 144], &look, &fill].concat();
         let list = [
@@ -432,6 +435,13 @@ mod tests {
         let tips = shape.tips.map(|t| t.map(|t| (t.kind, t.is_filled)));
         let expected = [(model::TipKind::Box, true), (model::TipKind::Arrow, false)];
         assert_eq!(tips, expected.map(Some));
+        let shadow = model::Shadow {
+            x: 667,
+            y: 567,
+            color: 0xB2_B2B2,
+            clear: 9,
+        };
+        assert_eq!(shape.shadow, Some(shadow));
         assert_eq!(shape.align, CellAlign::Center);
         assert_eq!((shape.margins.left, shape.margins.bottom), (10, 40));
         assert_eq!(shape.text.as_ref().unwrap().paragraphs()[0].text(), "안");

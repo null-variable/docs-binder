@@ -13,8 +13,8 @@ use header::{Formats, Header, color, local, number_style, opening, with_attribut
 use model::{
     Align, Block, Border, Cell, CellAlign, CellMargins, CharFormat, Document, Field, Float,
     Gradient, Image, Inline, ListItem, NodeId, OBJECT, OpaqueKind, Origin, Outline, PageChange,
-    Paragraph, ParagraphFormat, Part, Profile, Row, RunFormat, Running, Section, Shape, Spot,
-    Styles, Table, Tip, TipKind, Wrap,
+    Paragraph, ParagraphFormat, Part, Profile, Row, RunFormat, Running, Section, Shadow, Shape,
+    Spot, Styles, Table, Tip, TipKind, Wrap,
 };
 use quick_xml::escape::partial_escape;
 
@@ -768,6 +768,7 @@ impl Reader<'_> {
                 line: None,
                 dashes: Vec::new(),
                 tips: [None; 2],
+                shadow: None,
                 text: None,
                 align: CellAlign::Top,
                 margins: CellMargins::default(),
@@ -861,7 +862,7 @@ impl Reader<'_> {
     }
 
     /// A drawn shape.
-    // shortcut: text in turned shapes stays upright and round corners and shadows are left out, draw them when they can be compared with Hangul
+    // shortcut: text in turned shapes stays upright and round corners are left out, draw them when they can be compared with Hangul
     fn shape(&mut self, e: &Element, frame: Frame) -> Result<Image, HwpxError> {
         let xml = self.xml;
         let (float, width, height) = frame;
@@ -1026,6 +1027,32 @@ impl Reader<'_> {
             Ok(Some(Tip { kind, is_filled }))
         };
         let tips = [tip("headStyle", "headfill")?, tip("tailStyle", "tailfill")?];
+        let shadow = child(e, "shadow");
+        let kind = shadow.map(|s| s.attr(xml, "type")).transpose()?.flatten();
+        // shortcut: slanted and resized shadows are left out, draw them when a sample has some
+        let side = match kind.as_deref() {
+            Some("PARELLEL_LEFTTOP") => Some((-1, -1)),
+            Some("PARELLEL_RIGHTTOP") => Some((1, -1)),
+            Some("PARELLEL_LEFTBOTTOM") => Some((-1, 1)),
+            Some("PARELLEL_RIGHTBOTTOM") => Some((1, 1)),
+            _ => None,
+        };
+        let shadow = match (shadow, side) {
+            (Some(s), Some((right, down))) => {
+                let offset = |name| -> Result<i32, HwpxError> {
+                    let v = s.attr(xml, name)?.and_then(|v| v.parse::<i32>().ok());
+                    Ok(v.unwrap_or(0).clamp(-72_000, 72_000))
+                };
+                // Hangul's pictures show the offsets added to 2 mm.
+                Some(Shadow {
+                    x: right * 567 + offset("offsetX")?,
+                    y: down * 567 + offset("offsetY")?,
+                    color: shown(Some(s), "color")?.unwrap_or(0),
+                    clear: number(xml, Some(s), "alpha")?.unwrap_or(0).min(255) as u8,
+                })
+            }
+            _ => None,
+        };
         let text = child(e, "drawText");
         let list = text.and_then(|t| child(t, "subList"));
         let align = list.map(|l| l.attr(xml, "vertAlign")).transpose()?;
@@ -1061,6 +1088,7 @@ impl Reader<'_> {
                 line,
                 dashes: dashes.to_vec(),
                 tips,
+                shadow,
                 text: text.map(Arc::new),
                 align,
                 margins,
@@ -1914,7 +1942,7 @@ mod tests {
             r##"<hp:rect><hp:orgSz width="1000" height="500"/><hp:lineShape color="#0000FF" width="33" style="DOT"/><hc:fillBrush><hc:gradation type="LINEAR" angle="90" centerX="50" centerY="20"><hc:color value="#FF0000"/><hc:color value="#FF0002"/></hc:gradation></hc:fillBrush><hp:drawText><hp:subList vertAlign="CENTER">{inner}</hp:subList><hp:textMargin left="50" right="100" top="150" bottom="200"/></hp:drawText><hc:pt0 x="0" y="0"/><hc:pt1 x="1000" y="0"/><hc:pt2 x="1000" y="500"/><hc:pt3 x="0" y="500"/>{pos}</hp:rect>"##
         );
         let line = format!(
-            r#"<hp:line><hp:orgSz width="1000" height="0"/><hp:lineShape style="NONE" headStyle="EMPTY_BOX" tailStyle="ARROW" headfill="1" tailfill="0"/><hc:startPt x="1000" y="0"/><hc:endPt x="0" y="0"/>{pos}</hp:line>"#
+            r##"<hp:line><hp:orgSz width="1000" height="0"/><hp:lineShape style="NONE" headStyle="EMPTY_BOX" tailStyle="ARROW" headfill="1" tailfill="0"/><hp:shadow type="PARELLEL_RIGHTTOP" color="#A0BEE0" offsetX="283" offsetY="283" alpha="10"/><hc:startPt x="1000" y="0"/><hc:endPt x="0" y="0"/>{pos}</hp:line>"##
         );
         let body = p(&format!("<hp:t>밖</hp:t>{rect}{line}"));
         let file = Hwpx::open(file(&[&body], "")).unwrap();
@@ -1945,6 +1973,13 @@ mod tests {
         assert_eq!(texts(&rect.text.unwrap()), ["안"]);
         assert_eq!(line.outline, corners(&[(21600, 0), (0, 0)], false));
         assert_eq!((line.line, line.fill), (None, None));
+        let shadow = Shadow {
+            x: 850,
+            y: -284,
+            color: 0xA0_BEE0,
+            clear: 10,
+        };
+        assert_eq!((rect.shadow, line.shadow), (None, Some(shadow)));
         let tip = |kind, is_filled| Some(Tip { kind, is_filled });
         assert_eq!(
             line.tips,

@@ -140,6 +140,46 @@ fn brush(data: &[u8]) -> String {
     format!("<hc:fillBrush>{out}</hc:fillBrush>")
 }
 
+/// The shadow of a shape, which stands behind its filling.
+fn shadow(data: &[u8]) -> String {
+    let kinds = u32_at(data, 0);
+    let mut at = 4usize;
+    if kinds & 1 != 0 {
+        at += 12;
+    }
+    if kinds & 4 != 0 {
+        let count = u32_at(data, at + 17) as usize;
+        let each = if count > 2 { 8 } else { 4 };
+        at = at
+            .saturating_add(21)
+            .saturating_add(count.saturating_mul(each));
+    }
+    if kinds & 2 != 0 {
+        at = at.saturating_add(6);
+    }
+    let rest = data.get(at..).unwrap_or_default();
+    // More about the filling, and then how clear each kind of it is.
+    let more = (u32_at(rest, 0) as usize).saturating_add(4 + (kinds & 7).count_ones() as usize);
+    let rest = rest.get(more..).unwrap_or_default();
+    let kinds = [
+        "NONE",
+        "PARELLEL_LEFTTOP",
+        "PARELLEL_RIGHTTOP",
+        "PARELLEL_LEFTBOTTOM",
+        "PARELLEL_RIGHTBOTTOM",
+    ];
+    // shortcut: other kinds are left out, name them when the HWPX codec reads them
+    let kind = name(&kinds, u32_at(rest, 0));
+    if kind == "NONE" {
+        return String::new();
+    }
+    let (ink, x, y) = (color(u32_at(rest, 4)), i32_at(rest, 8), i32_at(rest, 12));
+    let clear = u8_at(rest, 21);
+    format!(
+        r#"<hp:shadow type="{kind}" color="{ink}" offsetX="{x}" offsetY="{y}" alpha="{clear}"/>"#
+    )
+}
+
 /// How an object was moved, scaled and turned.
 fn matrices(data: &[u8]) -> String {
     let matrix = |name: &str, at: usize| {
@@ -738,7 +778,9 @@ impl Converter {
                 r#"<hp:lineShape color="{ink}" width="{thick}" style="{style}" headStyle="{head}" tailStyle="{tail}" headfill="{head_fill}" tailfill="{tail_fill}"/>"#
             ),
         );
-        out.push_str(&brush(data.get(look + 13..).unwrap_or_default()));
+        let look = data.get(look + 13..).unwrap_or_default();
+        out.push_str(&brush(look));
+        out.push_str(&shadow(look));
         if let Some((list, paragraphs)) = lists(&record.children).first() {
             let last = u32_at(list.data, 16);
             put(
