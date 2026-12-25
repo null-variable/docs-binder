@@ -11,10 +11,10 @@ use codec_opc::{
 };
 use header::{Formats, Header, color, local, number_style, opening, with_attribute};
 use model::{
-    Align, Block, Border, Cell, CellAlign, CellMargins, CharFormat, Document, Field, Float, Image,
-    Inline, ListItem, NodeId, OBJECT, OpaqueKind, Origin, Outline, PageChange, Paragraph,
-    ParagraphFormat, Part, Profile, Row, RunFormat, Running, Section, Shape, Spot, Styles, Table,
-    Wrap,
+    Align, Block, Border, Cell, CellAlign, CellMargins, CharFormat, Document, Field, Float,
+    Gradient, Image, Inline, ListItem, NodeId, OBJECT, OpaqueKind, Origin, Outline, PageChange,
+    Paragraph, ParagraphFormat, Part, Profile, Row, RunFormat, Running, Section, Shape, Spot,
+    Styles, Table, Wrap,
 };
 use quick_xml::escape::partial_escape;
 
@@ -760,7 +760,9 @@ impl Reader<'_> {
                     is_closed: false,
                 },
                 fill: None,
+                gradient: None,
                 line: None,
+                dashes: Vec::new(),
                 text: None,
                 align: CellAlign::Top,
                 margins: CellMargins::default(),
@@ -854,7 +856,7 @@ impl Reader<'_> {
     }
 
     /// A drawn shape.
-    // shortcut: text in turned shapes stays upright and round corners, arrows, shadows and dashes are left out, draw them when they can be compared with Hangul
+    // shortcut: text in turned shapes stays upright and round corners, arrows and shadows are left out, draw them when they can be compared with Hangul
     fn shape(&mut self, e: &Element, frame: Frame) -> Result<Image, HwpxError> {
         let xml = self.xml;
         let (float, width, height) = frame;
@@ -956,11 +958,26 @@ impl Reader<'_> {
         };
         let brush = child(e, "fillBrush");
         let mut fill = shown(brush.and_then(|b| child(b, "winBrush")), "faceColor")?;
-        // shortcut: a gradient is filled with the color between its ends, draw it when a document needs it
-        if let Some(gradient) = brush.and_then(|b| child(b, "gradation")) {
-            let first = shown(gradient.children.first(), "value")?;
-            let last = shown(gradient.children.last(), "value")?;
-            fill = first.zip(last).map(|(a, b)| {
+        let mut gradient = None;
+        if let Some(e) = brush.and_then(|b| child(b, "gradation")) {
+            let mut colors = Vec::new();
+            for color in &e.children {
+                colors.extend(shown(Some(color), "value")?);
+            }
+            let ends = colors.first().copied().zip(colors.last().copied());
+            // shortcut: other kinds are filled with the color between their ends, draw them when they can be compared with Hangul
+            if e.attr(xml, "type")?.as_deref() == Some("LINEAR") && colors.len() > 1 {
+                let center = |name| -> Result<u32, HwpxError> {
+                    Ok(number(xml, Some(e), name)?.unwrap_or(50).min(100))
+                };
+                let angle = e.attr(xml, "angle")?.and_then(|v| v.parse::<i32>().ok());
+                gradient = Some(Gradient {
+                    colors,
+                    angle: angle.unwrap_or(0) % 360,
+                    center: (center("centerX")?, center("centerY")?),
+                });
+            }
+            fill = ends.map(|(a, b)| {
                 let [a, b] = [a, b].map(u32::to_be_bytes);
                 u32::from_be_bytes(std::array::from_fn(|i| a[i].midpoint(b[i])))
             });
@@ -971,6 +988,17 @@ impl Reader<'_> {
                 color: shown(Some(line), "color")?.unwrap_or(0),
             }),
             _ => None,
+        };
+        let style = child(e, "lineShape").map(|l| l.attr(xml, "style"));
+        // Only `DOT` is measured in a picture by Hangul.
+        // shortcut: the others follow their names and double lines are solid, measure them when a sample has some
+        let dashes: &[u32] = match style.transpose()?.flatten().as_deref() {
+            Some("DOT") => &[8, 4],
+            Some("DASH") => &[12, 4],
+            Some("LONG_DASH") => &[16, 4],
+            Some("DASH_DOT") => &[12, 4, 1, 4],
+            Some("DASH_DOT_DOT") => &[12, 4, 1, 4, 1, 4],
+            _ => &[],
         };
         let text = child(e, "drawText");
         let list = text.and_then(|t| child(t, "subList"));
@@ -1003,7 +1031,9 @@ impl Reader<'_> {
             shape: Some(Shape {
                 outline,
                 fill,
+                gradient,
                 line,
+                dashes: dashes.to_vec(),
                 text: text.map(Arc::new),
                 align,
                 margins,
@@ -1854,7 +1884,7 @@ mod tests {
         let inner = p("<hp:t>안</hp:t>");
         let pos = r#"<hp:sz width="5000" height="2500"/><hp:pos treatAsChar="1"/>"#;
         let rect = format!(
-            r##"<hp:rect><hp:orgSz width="1000" height="500"/><hp:lineShape color="#0000FF" width="33" style="SOLID"/><hc:fillBrush><hc:winBrush faceColor="#FF0000"/></hc:fillBrush><hp:drawText><hp:subList vertAlign="CENTER">{inner}</hp:subList><hp:textMargin left="50" right="100" top="150" bottom="200"/></hp:drawText><hc:pt0 x="0" y="0"/><hc:pt1 x="1000" y="0"/><hc:pt2 x="1000" y="500"/><hc:pt3 x="0" y="500"/>{pos}</hp:rect>"##
+            r##"<hp:rect><hp:orgSz width="1000" height="500"/><hp:lineShape color="#0000FF" width="33" style="DOT"/><hc:fillBrush><hc:gradation type="LINEAR" angle="90" centerX="50" centerY="20"><hc:color value="#FF0000"/><hc:color value="#FF0002"/></hc:gradation></hc:fillBrush><hp:drawText><hp:subList vertAlign="CENTER">{inner}</hp:subList><hp:textMargin left="50" right="100" top="150" bottom="200"/></hp:drawText><hc:pt0 x="0" y="0"/><hc:pt1 x="1000" y="0"/><hc:pt2 x="1000" y="500"/><hc:pt3 x="0" y="500"/>{pos}</hp:rect>"##
         );
         let line = format!(
             r#"<hp:line><hp:orgSz width="1000" height="0"/><hp:lineShape style="NONE"/><hc:startPt x="1000" y="0"/><hc:endPt x="0" y="0"/>{pos}</hp:line>"#
@@ -1871,7 +1901,13 @@ mod tests {
         };
         let whole = [(0, 0), (21600, 0), (21600, 21600), (0, 21600)];
         assert_eq!(rect.outline, corners(&whole, true));
-        assert_eq!(rect.fill, Some(0xFF_0000));
+        assert_eq!(rect.fill, Some(0xFF_0001));
+        let gradient = Gradient {
+            colors: vec![0xFF_0000, 0xFF_0002],
+            angle: 90,
+            center: (50, 20),
+        };
+        assert_eq!((rect.gradient, rect.dashes), (Some(gradient), vec![8, 4]));
         let border = Border {
             width: 33,
             color: 0xFF,

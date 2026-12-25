@@ -320,13 +320,28 @@ pub enum Outline {
     },
 }
 
+/// Colors that change from a line through the center to the edges on both of its sides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gradient {
+    /// 0xRRGGBB, from the center to the edges.
+    pub colors: Vec<u32>,
+    /// Degrees, 0 for a level line.
+    pub angle: i32,
+    /// Percent of the width and the height.
+    pub center: (u32, u32),
+}
+
 /// What is drawn instead of the file of a picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shape {
     pub outline: Outline,
     /// 0xRRGGBB
     pub fill: Option<u32>,
+    /// Drawn instead of `fill`, which has its middle color.
+    pub gradient: Option<Gradient>,
     pub line: Option<Border>,
+    /// Lengths that are drawn and left out in turns, in widths of the line. Empty for a solid one.
+    pub dashes: Vec<u32>,
     /// Has its own styles, as headers do.
     // shortcut: text in shapes is only shown, put it into the document when it has to be edited
     pub text: Option<Arc<Document>>,

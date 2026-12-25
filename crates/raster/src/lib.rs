@@ -19,8 +19,8 @@ use swash::{
 };
 pub use tiny_skia::Pixmap;
 use tiny_skia::{
-    Color, FillRule, FilterQuality, IntSize, Paint, PathBuilder, Pattern, Rect, SpreadMode, Stroke,
-    Transform,
+    Color, FillRule, FilterQuality, GradientStop, IntSize, LinearGradient, Paint, PathBuilder,
+    Pattern, Point, Rect, SpreadMode, Stroke, StrokeDash, Transform,
 };
 
 /// Width and height of a tile in pixels.
@@ -63,6 +63,33 @@ struct PictureKey {
 /// Whether the file is a picture of a kind that is drawn.
 pub fn is_drawn(data: &[u8]) -> bool {
     image::guess_format(data).is_ok_and(|format| format.reading_enabled())
+}
+
+/// The colors of a gradient in a box, which is reflected at its center.
+fn shade(
+    gradient: &model::Gradient,
+    (left, top): (f32, f32),
+    (width, height): (f32, f32),
+) -> Option<tiny_skia::Shader<'static>> {
+    let part = |v: u32| v as f32 / 100.;
+    let center = (part(gradient.center.0), part(gradient.center.1));
+    // The direction in which the colors change, down at first.
+    let (x, y) = (gradient.angle as f32).to_radians().sin_cos();
+    let reach = width * center.0.max(1. - center.0) * x.abs()
+        + height * center.1.max(1. - center.1) * y.abs();
+    let from = (left + width * center.0, top + height * center.1);
+    let last = gradient.colors.len().saturating_sub(1).max(1) as f32;
+    let stops = gradient.colors.iter().enumerate().map(|(i, color)| {
+        let [_, r, g, b] = color.to_be_bytes();
+        GradientStop::new(i as f32 / last, Color::from_rgba8(r, g, b, 255))
+    });
+    LinearGradient::new(
+        Point::from_xy(from.0, from.1),
+        Point::from_xy(from.0 + reach * x, from.1 + reach * y),
+        stops.collect(),
+        SpreadMode::Reflect,
+        Transform::identity(),
+    )
 }
 
 /// The visible part of a picture, made smaller when it has more pixels than `size`.
@@ -470,14 +497,23 @@ impl Target {
         };
         let whole = Transform::identity();
         if let Some(fill) = shape.fill.filter(|_| is_closed) {
+            let mut paint = paint(fill);
+            if let Some(gradient) = &shape.gradient {
+                let (from, to) = (at((0, 0)), at((21600, 21600)));
+                let shader = shade(gradient, from, (to.0 - from.0, to.1 - from.1));
+                paint.shader = shader.unwrap_or(paint.shader);
+            }
             let rule = FillRule::EvenOdd;
-            self.pixmap
-                .fill_path(&path, &paint(fill), rule, whole, None);
+            self.pixmap.fill_path(&path, &paint, rule, whole, None);
         }
         if let Some(line) = shape.line {
+            // Thinner lines would fade.
+            let width = (line.width as f32 * self.scale).max(1.);
+            let dashes = shape.dashes.iter().map(|v| *v as f32 * width);
             let stroke = Stroke {
-                // Thinner lines would fade.
-                width: (line.width as f32 * self.scale).max(1.),
+                width,
+                // Refuses an empty list.
+                dash: StrokeDash::new(dashes.collect(), 0.),
                 ..Stroke::default()
             };
             self.pixmap
@@ -646,7 +682,9 @@ mod tests {
                 is_closed: true,
             },
             fill: Some(0xFF_0000),
+            gradient: None,
             line: None,
+            dashes: Vec::new(),
             text: None,
             align: model::CellAlign::Top,
             margins: Default::default(),
@@ -689,6 +727,49 @@ mod tests {
         assert_eq!(color(18, 11), [255; 3]);
         let blue = (0..30).filter(|x| color(*x, 15) == [0, 0, 255]);
         assert_eq!(blue.collect::<Vec<_>>(), (10..20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn gradients_and_dashes_are_drawn() {
+        let shape = model::Shape {
+            outline: model::Outline::Corners {
+                points: vec![(0, 0), (21600, 0), (21600, 21600), (0, 21600)],
+                is_closed: true,
+            },
+            fill: Some(0),
+            gradient: Some(model::Gradient {
+                colors: vec![0xFF_FFFF, 0x00_00FF],
+                angle: 0,
+                center: (50, 50),
+            }),
+            line: Some(model::Border {
+                width: 720,
+                color: 0xFF_0000,
+            }),
+            dashes: vec![8, 4],
+            text: None,
+            align: model::CellAlign::Top,
+            margins: Default::default(),
+            parts: Vec::new(),
+        };
+        let mut target = Target {
+            pixmap: Pixmap::new(60, 60).unwrap(),
+            origin: (0, 0),
+            scale: 1. / 720.,
+            clip: (0, 0, 60, 60),
+        };
+        target.shape(&shape, (7200, 7200), (28800, 28800));
+        let color = |x, y| {
+            let p = target.pixmap.pixel(x, y).unwrap();
+            [p.red(), p.green(), p.blue()]
+        };
+        // White in the middle and blue at both edges.
+        assert!(color(30, 30)[0] > 240);
+        assert!(color(30, 12)[0] < 40 && color(30, 47)[0] < 40);
+        assert_eq!(color(20, 30), color(40, 30));
+        // The upper edge starts with 8 drawn and 4 left out.
+        let is_red = |x| color(x, 9)[0] > 100 && color(x, 9)[2] == 0;
+        assert!((11..17).all(is_red) && !(19..21).any(is_red) && (23..29).all(is_red));
     }
 
     #[test]
