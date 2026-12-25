@@ -113,6 +113,45 @@ fn arc([center, from, to]: [(i32, i32); 3], kind: Option<&str>) -> Outline {
     }
 }
 
+/// A shape without a filling, a line or text.
+fn plain(outline: Outline) -> Shape {
+    Shape {
+        outline,
+        fill: None,
+        gradient: None,
+        picture: None,
+        line: None,
+        dashes: Vec::new(),
+        tips: [None; 2],
+        shadow: None,
+        text: None,
+        align: CellAlign::Top,
+        margins: CellMargins::default(),
+        parts: Vec::new(),
+    }
+}
+
+fn grouped(id: usize, (float, width, height): Frame, parts: Vec<Part>) -> Image {
+    let outline = Outline::Corners {
+        points: Vec::new(),
+        is_closed: false,
+    };
+    Image {
+        id,
+        width,
+        height,
+        crop: [0; 4],
+        float,
+        room: [0; 4],
+        contour: Vec::new(),
+        data: Arc::default(),
+        shape: Some(Shape {
+            parts,
+            ..plain(outline)
+        }),
+    }
+}
+
 /// The box around a turned, scaled and moved area: left, top, width and height.
 fn bounds([a, b, c, d, e, f]: [f64; 6], (width, height): (f64, f64)) -> [f64; 4] {
     let side = |x: f64, y: f64, start: f64| (start + x.min(0.) + y.min(0.), x.abs() + y.abs());
@@ -738,6 +777,7 @@ impl Reader<'_> {
         match local(e) {
             "pic" => self.image(e, frame),
             "container" => self.group(e, frame).map(Some),
+            "video" => self.video(e, frame),
             "rect" | "ellipse" | "line" | "connectLine" | "polygon" | "curve" | "arc" => {
                 self.shape(e, frame).map(Some)
             }
@@ -747,36 +787,56 @@ impl Reader<'_> {
     }
 
     fn group(&mut self, e: &Element, frame: Frame) -> Result<Image, HwpxError> {
-        let (float, width, height) = frame;
         let mut parts = Vec::new();
         self.parts(e, &mut parts)?;
-        Ok(Image {
-            id: e.span.start,
-            width,
-            height,
-            crop: [0; 4],
-            float,
-            room: [0; 4],
-            contour: Vec::new(),
-            data: Arc::default(),
-            shape: Some(Shape {
-                outline: Outline::Corners {
-                    points: Vec::new(),
-                    is_closed: false,
-                },
-                fill: None,
-                gradient: None,
-                picture: None,
-                line: None,
-                dashes: Vec::new(),
-                tips: [None; 2],
-                shadow: None,
-                text: None,
-                align: CellAlign::Top,
-                margins: CellMargins::default(),
-                parts,
+        Ok(grouped(e.span.start, frame, parts))
+    }
+
+    /// The picture that stands for a video, with the button that Hangul draws on it.
+    // shortcut: the button has the size it has in the one sample, compare when there are videos of other sizes
+    fn video(&self, e: &Element, frame: Frame) -> Result<Option<Image>, HwpxError> {
+        let id = e.attr(self.xml, "imageIDRef")?;
+        let Some(data) = id.and_then(|id| self.images.get(&id)) else {
+            return Ok(None);
+        };
+        let (_, width, height) = frame;
+        let id = e.span.start;
+        let poster = Image {
+            data: data.clone(),
+            shape: None,
+            ..grouped(id, (None, width, height), Vec::new())
+        };
+        let ring = Shape {
+            line: Some(Border {
+                width: 250,
+                color: 0xFF_FFFF,
             }),
-        })
+            ..plain(Outline::Ellipse)
+        };
+        let triangle = Shape {
+            fill: Some(0xFF_FFFF),
+            ..plain(Outline::Corners {
+                points: vec![(0, 0), (21600, 10800), (0, 21600)],
+                is_closed: true,
+            })
+        };
+        let middle = |whole: u32| i32::try_from(whole / 2).unwrap_or(i32::MAX);
+        let (x, y) = (middle(width), middle(height));
+        let part = |x, y, image| Part {
+            x,
+            y,
+            image: Arc::new(image),
+        };
+        let drawn = |width, height, shape| Image {
+            shape: Some(shape),
+            ..grouped(id, (None, width, height), Vec::new())
+        };
+        let parts = vec![
+            part(0, 0, poster),
+            part(x - 420, y - 420, drawn(840, 840, ring)),
+            part(x - 125, y - 215, drawn(400, 430, triangle)),
+        ];
+        Ok(Some(grouped(id, frame, parts)))
     }
 
     // shortcut: groups in groups are taken to be placed from the outermost one, compare with Hangul when a document has some
@@ -2150,6 +2210,25 @@ mod tests {
         assert_eq!(line.len(), 33);
         assert!(line.iter().all(|(x, y)| x * 2 == *y));
         assert_eq!(curve(&[(1, 2)], &[]), [(1, 2)]);
+    }
+
+    #[test]
+    fn videos_show_their_picture_and_a_button() {
+        let read = |id: &str| {
+            let video = format!(
+                r#"<hp:video fileIDRef="b" imageIDRef="{id}"><hp:sz width="22500" height="15000"/><hp:pos treatAsChar="1"/></hp:video>"#
+            );
+            let file = Hwpx::open(file(&[&p(&video)], "")).unwrap();
+            file.document().styles.images.values().next().cloned()
+        };
+        let video = read("a").unwrap();
+        assert_eq!((video.width, video.height), (4500, 3000));
+        let parts = &video.shape.as_ref().unwrap().parts;
+        assert_eq!((parts.len(), &*parts[0].image.data), (3, &b"data"[..]));
+        assert_eq!((parts[0].image.width, parts[0].image.height), (4500, 3000));
+        // The ring stands in the middle.
+        assert_eq!((parts[1].x, parts[1].y), (1830, 1080));
+        assert!(read("missing").is_none());
     }
 
     #[test]
