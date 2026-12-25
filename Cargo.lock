@@ -988,6 +988,7 @@ dependencies = [
 name = "codec-hwpx"
 version = "0.1.0"
 dependencies = [
+ "cfb",
  "codec-opc",
  "model",
  "quick-xml 0.43.0",

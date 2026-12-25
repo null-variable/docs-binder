@@ -2,6 +2,7 @@
 //! formats they need to the header.
 
 mod header;
+mod ole;
 
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
@@ -778,10 +779,19 @@ impl Reader<'_> {
             "pic" => self.image(e, frame),
             "container" => self.group(e, frame).map(Some),
             "video" => self.video(e, frame),
+            "ole" => {
+                let id = e.attr(self.xml, "binaryItemIDRef")?;
+                let object = id.and_then(|id| self.images.get(&id));
+                Ok(object.and_then(|o| ole::preview(o)).map(|data| Image {
+                    data: data.into(),
+                    shape: None,
+                    ..grouped(e.span.start, frame, Vec::new())
+                }))
+            }
             "rect" | "ellipse" | "line" | "connectLine" | "polygon" | "curve" | "arc" => {
                 self.shape(e, frame).map(Some)
             }
-            // shortcut: equations and other objects stay blank, read them when they can be drawn
+            // shortcut: equations and text art stay blank, read them when they can be drawn
             _ => Ok(None),
         }
     }
@@ -1312,10 +1322,13 @@ impl Reader<'_> {
                     _ => OpaqueKind::Hidden,
                 },
                 _ => {
-                    if let Some(frame) = self.frame(child)?
-                        && let Some(mut image) = self.object(child, frame)?
+                    // Charts have an object with their picture for older readers.
+                    let older = self::child(child, "default").and_then(|d| d.children.first());
+                    let object = older.unwrap_or(child);
+                    if let Some(frame) = self.frame(object)?
+                        && let Some(mut image) = self.object(object, frame)?
                     {
-                        let margins = child_margins(self.xml, child)?;
+                        let margins = child_margins(self.xml, object)?;
                         make_room(&mut image, margins);
                         self.styles.images.insert(source.start, Arc::new(image));
                     }
@@ -2210,6 +2223,17 @@ mod tests {
         assert_eq!(line.len(), 33);
         assert!(line.iter().all(|(x, y)| x * 2 == *y));
         assert_eq!(curve(&[(1, 2)], &[]), [(1, 2)]);
+    }
+
+    #[test]
+    fn charts_show_what_older_readers_do() {
+        let place = r#"<hp:sz width="5000" height="2500"/><hp:pos treatAsChar="1"/>"#;
+        let switch = format!(
+            r#"<hp:switch><hp:case><hp:chart>{place}</hp:chart></hp:case><hp:default><hp:pic><hc:img binaryItemIDRef="a"/>{place}</hp:pic></hp:default></hp:switch>"#
+        );
+        let file = Hwpx::open(file(&[&p(&switch)], "")).unwrap();
+        let images: Vec<_> = file.document().styles.images.values().collect();
+        assert_eq!((images.len(), images[0].width), (1, 1000));
     }
 
     #[test]
