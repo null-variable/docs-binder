@@ -756,6 +756,7 @@ impl Reader<'_> {
             height,
             crop: [0; 4],
             float,
+            room: [0; 4],
             contour: Vec::new(),
             data: Arc::default(),
             shape: Some(Shape {
@@ -855,6 +856,7 @@ impl Reader<'_> {
             height,
             crop,
             // shortcut: the file has no outline, trace the clear parts of the picture when a document with TIGHT shows it
+            room: [0; 4],
             contour: Vec::new(),
             float,
             data: data.clone(),
@@ -1079,6 +1081,7 @@ impl Reader<'_> {
             height,
             crop: [0; 4],
             float,
+            room: [0; 4],
             contour: Vec::new(),
             data: Arc::default(),
             shape: Some(Shape {
@@ -1225,7 +1228,8 @@ impl Reader<'_> {
                     if let Some(frame) = self.frame(child)?
                         && let Some(mut image) = self.object(child, frame)?
                     {
-                        make_room(&mut image);
+                        let margins = child_margins(self.xml, child)?;
+                        make_room(&mut image, margins);
                         self.styles.images.insert(source.start, Arc::new(image));
                     }
                     OpaqueKind::Object
@@ -1668,15 +1672,32 @@ impl Writer<'_> {
     }
 }
 
-/// Moves a floating shape so that its shadow, not the shape, starts at its place, as Hangul does.
-// shortcut: shapes in the text and the room text keeps free leave the shadow out, add it when a document shows it
-fn make_room(image: &mut Image) {
+/// The `outMargin` of an object in twips: top, right, bottom and left.
+fn child_margins(xml: &str, e: &Element) -> Result<[u32; 4], HwpxError> {
+    let mut margins = [0; 4];
+    for (side, name) in margins.iter_mut().zip(["top", "right", "bottom", "left"]) {
+        let v = number(xml, child(e, "outMargin"), name)?.unwrap_or(0) / TWIP;
+        // Sides that are not set hold the largest number.
+        *side = if v > 31680 { 0 } else { v };
+    }
+    Ok(margins)
+}
+
+/// Makes room for the shadow of a shape as Hangul does: a floating shape moves so that its shadow
+/// starts at its place, and in the text both are as large as one character.
+// shortcut: the room text keeps free around floating shapes leaves the shadow out, add it when a document shows it
+fn make_room(image: &mut Image, margins: [u32; 4]) {
     let shadow = image.shape.as_ref().and_then(|s| s.shadow);
-    if let (Some(shadow), Some(float)) = (shadow, &mut image.float) {
-        for (spot, by) in [(&mut float.x.1, shadow.x), (&mut float.y.1, shadow.y)] {
-            if let Spot::Offset(v) = spot {
-                *v = v.saturating_add((-by).max(0) / TWIP as i32);
-            }
+    let (x, y) = shadow.map_or((0, 0), |s| (s.x, s.y));
+    let [above, right, below, left] = [-y, x, y, -x].map(|v| v.max(0) as u32 / TWIP);
+    let Some(float) = &mut image.float else {
+        let [a, b, c, d] = margins;
+        image.room = [a + above, b + right, c + below, d + left];
+        return;
+    };
+    for (spot, by) in [(&mut float.x.1, left), (&mut float.y.1, above)] {
+        if let Spot::Offset(v) = spot {
+            *v = v.saturating_add(by as i32);
         }
     }
 }
@@ -2022,6 +2043,15 @@ mod tests {
             (float.x.1, float.y.1),
             (Spot::Offset(200), Spot::Offset(256))
         );
+        assert_eq!(image.room, [0; 4]);
+
+        let margins = r#"<hp:outMargin left="50" right="100" top="150" bottom="4294967295"/>"#;
+        let inline = rect.replace(r#"treatAsChar="0""#, r#"treatAsChar="1""#);
+        let inline = inline.replace("</hp:rect>", &format!("{margins}</hp:rect>"));
+        let file = Hwpx::open(self::file(&[&p(&inline)], "")).unwrap();
+        let image = file.document().styles.images.values().next().unwrap();
+        // The shadow lies 850 to the right and 284 above.
+        assert_eq!((image.float, image.room), (None, [86, 190, 0, 10]));
     }
 
     #[test]

@@ -405,6 +405,8 @@ pub struct Image {
     /// Parts cut off at the left, top, right and bottom, in 1/100,000 of the whole picture.
     pub crop: [u32; 4],
     pub float: Option<Float>,
+    /// Kept free above, right, below and left of it in the text, in twips. Floating pictures have theirs in `float`.
+    pub room: [u32; 4],
     /// Corners of the outline that text follows, in 1/21,600 of the shown size. Empty for the whole box.
     pub contour: Vec<(i32, i32)>,
     /// The file as it is stored, empty for a shape.
@@ -415,7 +417,8 @@ pub struct Image {
 impl std::hash::Hash for Image {
     /// Leaves out the data, the contour and the shape, which are large and belong to the id.
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        (self.id, self.width, self.height, self.crop, self.float).hash(state);
+        (self.id, self.width, self.height, self.crop).hash(state);
+        (self.float, self.room).hash(state);
     }
 }
 

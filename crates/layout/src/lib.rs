@@ -292,8 +292,9 @@ pub fn paragraph(
                 let mut advance = shaped.runs[run].size;
                 if let Some(image) = image {
                     let run = &mut shaped.runs[run];
-                    advance = length(image.width);
-                    let height = length(image.height);
+                    let [above, right, below, left] = image.room.map(length);
+                    advance = left + length(image.width) + right;
+                    let height = above + length(image.height) + below;
                     // Hangul puts the baseline of images where that of text as high would be.
                     run.ascent = match styles.profile {
                         Profile::Hwp => (i64::from(height) * 85 / 100) as i32,
@@ -1101,6 +1102,7 @@ mod tests {
             width: 2000,
             height: 20,
             crop: [0; 4],
+            room: [0; 4],
             contour: Vec::new(),
             float: Some(model::Float {
                 x: (model::Origin::Paragraph, model::Spot::Start),
@@ -1390,17 +1392,18 @@ mod tests {
 
     #[test]
     fn line_spacing_does_not_multiply_images() {
-        let image = Image {
+        let mut image = Image {
             id: 5,
             shape: None,
             width: 2000,
             height: 2000,
             crop: [0; 4],
+            room: [0; 4],
             contour: Vec::new(),
             float: None,
             data: Arc::from([]),
         };
-        let height = |text: &str, profile| {
+        let height = |image: &Image, text: &str, profile| {
             let p = Paragraph {
                 id: NodeId(1),
                 style: None,
@@ -1432,9 +1435,11 @@ mod tests {
             paragraph(&p, &styles, 60000, false, numbers, &[], &mut fonts)[0].height
         };
         // The image is 10000 high and the text has a size of 1000.
-        assert_eq!(height("", Profile::Word), 11000);
-        assert_eq!(height("a", Profile::Word), 10300 + 1300);
-        assert_eq!(height("a", Profile::Hwp), 11000);
+        assert_eq!(height(&image, "", Profile::Word), 11000);
+        assert_eq!(height(&image, "a", Profile::Word), 10300 + 1300);
+        assert_eq!(height(&image, "a", Profile::Hwp), 11000);
+        image.room = [100, 0, 200, 0];
+        assert_eq!(height(&image, "a", Profile::Hwp), 12500);
     }
 
     #[test]

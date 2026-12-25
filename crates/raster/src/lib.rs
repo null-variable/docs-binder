@@ -253,8 +253,9 @@ impl CpuRasterizer {
         let ink = x + run.x..x + run.x + run.width;
         let baseline = baseline - run.rise;
         if let Some(image) = &run.image {
-            let top = baseline - layout::length(image.height);
-            self.image(target, fonts, image, &run.text, (ink.start, top));
+            let [_, _, below, left] = image.room.map(layout::length);
+            let top = baseline - below - layout::length(image.height);
+            self.image(target, fonts, image, &run.text, (ink.start + left, top));
             return;
         }
         // shortcut: lines have a common place and weight, read them from the font when it matters
@@ -710,6 +711,7 @@ mod tests {
                 width: 2880,
                 height: 2880,
                 crop: [50_000, 0, 0, 0],
+                room: [0; 4],
                 contour: Vec::new(),
                 float: None,
                 data,
@@ -784,6 +786,7 @@ mod tests {
             height: 1440,
             crop: [0; 4],
             float: None,
+            room: [0; 4],
             contour: Vec::new(),
             data: Arc::default(),
             shape: Some(shape),

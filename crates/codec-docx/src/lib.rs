@@ -716,6 +716,7 @@ impl<'a> BlockReader<'a> {
                 number(crop, "r")?,
                 number(crop, "b")?,
             ],
+            room: [0; 4],
             contour: match float {
                 Some(_) => self.contour(inline)?,
                 None => Vec::new(),

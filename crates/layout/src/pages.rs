@@ -2107,6 +2107,7 @@ mod tests {
                 width: 100,
                 height: 200,
                 crop: [0; 4],
+                room: [0; 4],
                 contour: Vec::new(),
                 float: Some(Float { x, y, wrap }),
                 data: Arc::from([]),
@@ -2199,6 +2200,7 @@ mod tests {
                 width: 100,
                 height: 200,
                 crop: [0; 4],
+                room: [0; 4],
                 contour: Vec::new(),
                 float: Some(model::Float {
                     x: (Origin::Paragraph, Spot::Start),
@@ -2248,6 +2250,7 @@ mod tests {
                 wrap: Wrap::Around([20, 40, 20, 0]),
             }),
             // The right angle is at the bottom left.
+            room: [0; 4],
             contour: vec![(0, 0), (21600, 21600), (0, 21600)],
             data: Arc::from([]),
         };
@@ -2284,6 +2287,7 @@ mod tests {
             width: 800,
             height: 790,
             crop: [0; 4],
+            room: [0; 4],
             contour: Vec::new(),
             float: Some(model::Float {
                 x: (Origin::Paragraph, Spot::Start),
@@ -2338,6 +2342,7 @@ mod tests {
                 width: 800,
                 height: 260,
                 crop: [0; 4],
+                room: [0; 4],
                 contour: Vec::new(),
                 float: Some(model::Float {
                     x: (Origin::Margins, Spot::Start),
