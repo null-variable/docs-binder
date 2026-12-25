@@ -92,7 +92,8 @@ fn entries<'e, 'a>(info: &'e [Record<'a>], tag: u32) -> impl Iterator<Item = &'e
 pub fn binaries(info: &[Record]) -> impl Iterator<Item = Option<Binary>> {
     entries(info, 2).map(|r| {
         let flags = u16_at(r.data, 0);
-        if flags & 0xF != 1 {
+        // Pictures and embedded objects, but not links to files.
+        if !matches!(flags & 0xF, 1 | 2) {
             return None;
         }
         let extension = text_at(r.data, &mut 4);

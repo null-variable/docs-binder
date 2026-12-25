@@ -699,7 +699,7 @@ impl Converter {
     }
 
     /// Writes a shape, a picture or a group between its attributes and its place.
-    // shortcut: other objects, such as OLE ones, are left out, write them when the HWPX codec reads them
+    // shortcut: text art and videos are left out, write them when a sample shows their records
     fn object(
         &mut self,
         record: &Record,
@@ -717,6 +717,7 @@ impl Converter {
             b"$arc" => ("arc", 65),
             b"$pol" => ("polygon", 66),
             b"$cur" => ("curve", 67),
+            b"$ole" => ("ole", 68),
             _ => ("pic", PICTURE),
         };
         let mut content = String::new();
@@ -730,6 +731,7 @@ impl Converter {
             let own = record.child(tag).map(|r| r.data);
             let is_written = match own {
                 Some(own) if kind == "pic" => self.picture(own, &mut content),
+                Some(own) if kind == "ole" => self.embedded(own, &mut more, &mut content),
                 Some(own) => {
                     self.shape(record, data, (kind, own), &mut content)?;
                     true
@@ -843,6 +845,26 @@ impl Converter {
             }
         }
         Ok(())
+    }
+
+    /// Returns whether the file has the embedded object.
+    fn embedded(&self, data: &[u8], attributes: &mut String, out: &mut String) -> bool {
+        let number = usize::from(u16_at(data, 12)).checked_sub(1);
+        let Some(Some(object)) = number.and_then(|n| self.images.get(n)) else {
+            return false;
+        };
+        put(
+            attributes,
+            format_args!(
+                r#" objectType="EMBEDDED" binaryItemIDRef="{object}" hasMoniker="0" drawAspect="CONTENT" eqBaseLine="0""#
+            ),
+        );
+        let [width, height] = [4, 8].map(|at| u32_at(data, at));
+        put(
+            out,
+            format_args!(r#"<hc:extent x="{width}" y="{height}"/>"#),
+        );
+        true
     }
 
     /// Returns whether the file has the picture.

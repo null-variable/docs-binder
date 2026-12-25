@@ -121,8 +121,12 @@ pub fn to_hwpx(bytes: &[u8]) -> Result<Converted, HwpError> {
         };
         let (id, extension) = (format!("image{number}"), binary.extension);
         let name = format!("BinData/{id}.{extension}");
+        let group = match extension.as_str() {
+            "ole" => "application",
+            _ => "image",
+        };
         items.push_str(&format!(
-            r#"<opf:item id="{id}" href="{name}" media-type="image/{extension}" isEmbeded="1"/>"#
+            r#"<opf:item id="{id}" href="{name}" media-type="{group}/{extension}" isEmbeded="1"/>"#
         ));
         parts.push((name, data));
         images.push(Some(id));
@@ -499,6 +503,50 @@ mod tests {
         for end in 0..body.len() {
             let _ = to_hwpx(&file(0, &info(), &body[..end]));
         }
+    }
+
+    #[test]
+    fn embedded_objects_arrive_with_their_file() {
+        let object = [11, 0, 0, 0, 0, 0, 0, 11];
+        let place = [&control(b"gso ")[..], &ints(&[1, 0, 0, 5000, 2500, 0])].concat();
+        let place = [place, shorts(&[0; 4]), ints(&[7, 0]), shorts(&[0])].concat();
+        let id = control(b"$ole");
+        let shape = [&id[..], &id, &[0; 188]].concat();
+        let body = |number: u16| {
+            let ole = [ints(&[1, 5000, 2500]), shorts(&[number]), vec![0; 12]].concat();
+            [
+                paragraph(0, &[&object[..], &[13]].concat(), &[0, 0]),
+                record(55, 1, &place),
+                record(60, 2, &shape),
+                record(68, 3, &ole),
+            ]
+            .concat()
+        };
+        let binary = [shorts(&[2, 1]), text("OLE")].concat();
+        let info = [info(), record(2, 1, &binary)].concat();
+        let convert = |number| {
+            let bytes = file(0, &info, &body(number));
+            let mut file = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
+            file.create_storage("/BinData").unwrap();
+            let mut stream = file.create_stream("/BinData/BIN0001.OLE").unwrap();
+            stream.write_all(b"object").unwrap();
+            drop(stream);
+            file.flush().unwrap();
+            to_hwpx(&file.into_inner().into_inner()).unwrap()
+        };
+        let converted = convert(1);
+        assert_eq!(converted.left_out, 0);
+        let mut zip = zip::ZipArchive::new(Cursor::new(converted.hwpx)).unwrap();
+        let mut read = |name: &str| {
+            let mut out = String::new();
+            zip.by_name(name).unwrap().read_to_string(&mut out).unwrap();
+            out
+        };
+        assert_eq!(read("BinData/image1.ole"), "object");
+        let section = read("Contents/section0.xml");
+        assert!(section.contains("<hp:ole ") && section.contains(r#"binaryItemIDRef="image1""#));
+        // There is no second file.
+        assert_eq!(convert(2).left_out, 1);
     }
 
     #[test]
