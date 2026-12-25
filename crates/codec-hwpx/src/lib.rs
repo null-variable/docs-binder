@@ -11,10 +11,10 @@ use codec_opc::{
 };
 use header::{Formats, Header, color, local, number_style, opening, with_attribute};
 use model::{
-    Align, Block, Border, Cell, CellAlign, CellMargins, CharFormat, Document, Field, Float,
-    Gradient, Image, Inline, ListItem, NodeId, OBJECT, OpaqueKind, Origin, Outline, PageChange,
-    Paragraph, ParagraphFormat, Part, Profile, Row, RunFormat, Running, Section, Shadow, Shape,
-    Spot, Styles, Table, Tip, TipKind, Wrap,
+    Align, Block, Border, Cell, CellAlign, CellMargins, CharFormat, Document, Field, Filling,
+    Float, Gradient, Image, Inline, ListItem, NodeId, OBJECT, OpaqueKind, Origin, Outline,
+    PageChange, Paragraph, ParagraphFormat, Part, Profile, Row, RunFormat, Running, Section,
+    Shadow, Shape, Spot, Styles, Table, Tip, TipKind, Wrap,
 };
 use quick_xml::escape::partial_escape;
 
@@ -766,6 +766,7 @@ impl Reader<'_> {
                 },
                 fill: None,
                 gradient: None,
+                picture: None,
                 line: None,
                 dashes: Vec::new(),
                 tips: [None; 2],
@@ -928,7 +929,8 @@ impl Reader<'_> {
             }
             let is_closed = match kind {
                 "line" | "connectLine" => false,
-                "curve" => points.len() > 2 && points.first() == points.last(),
+                // Hangul fills an open polygon, but draws no line from its end to its start.
+                "curve" | "polygon" => points.len() > 2 && points.first() == points.last(),
                 _ => true,
             };
             if kind == "curve" {
@@ -936,6 +938,8 @@ impl Reader<'_> {
             }
             Outline::Corners { points, is_closed }
         };
+        // The box of the shape, for a picture that fills it.
+        let mut corners = [(0, 0), (21600, 0), (0, 21600)];
         if is_turned && let Outline::Corners { points, .. } = &mut outline {
             let size = |name| -> Result<f64, HwpxError> {
                 Ok(number(xml, child(e, "orgSz"), name)?
@@ -946,7 +950,7 @@ impl Reader<'_> {
             let size = (size("width")?, size("height")?);
             let [left, top, width, height] = bounds(matrix, size);
             let [a, b, c, d, e, f] = matrix;
-            for (x, y) in points {
+            for (x, y) in points.iter_mut().chain(&mut corners) {
                 let from = (
                     f64::from(*x) / 21600. * size.0,
                     f64::from(*y) / 21600. * size.1,
@@ -989,6 +993,28 @@ impl Reader<'_> {
                 let [a, b] = [a, b].map(u32::to_be_bytes);
                 u32::from_be_bytes(std::array::from_fn(|i| a[i].midpoint(b[i])))
             });
+        }
+        let brush = brush.and_then(|b| child(b, "imgBrush"));
+        let mode = brush.map(|b| b.attr(xml, "mode")).transpose()?.flatten();
+        // shortcut: pictures that are repeated or keep their size are left out, draw them when they can be compared with Hangul
+        let brush = brush.filter(|_| mode.as_deref() == Some("TOTAL"));
+        let id = brush.and_then(|b| child(b, "img"));
+        let id = id.map(|i| i.attr(xml, "binaryItemIDRef")).transpose()?;
+        let data = id.flatten().and_then(|id| self.images.get(&id));
+        // shortcut: in the one sample Hangul draws it 5 pixels to the left and 4 below, find the rule when there are more
+        let mut picture = data.map(|data| Filling {
+            data: data.clone(),
+            corners,
+        });
+        let is_open = matches!(
+            outline,
+            Outline::Corners {
+                is_closed: false,
+                ..
+            }
+        );
+        if is_open && kind != "polygon" {
+            (fill, gradient, picture) = (None, None, None);
         }
         let line = match child(e, "lineShape") {
             Some(line) if line.attr(xml, "style")?.as_deref() != Some("NONE") => Some(Border {
@@ -1088,6 +1114,7 @@ impl Reader<'_> {
                 outline,
                 fill,
                 gradient,
+                picture,
                 line,
                 dashes: dashes.to_vec(),
                 tips,
@@ -2028,6 +2055,49 @@ mod tests {
         d.apply(Op::ReplaceText { node, range, text }).unwrap();
         let saved = Hwpx::open(file.save(&d).unwrap()).unwrap();
         assert!(saved.xml.contains("바깥") && saved.xml.contains(&inner));
+    }
+
+    #[test]
+    fn open_polygons_are_filled_and_open_curves_are_not() {
+        let read = |kind: &str, body: &str| {
+            let shape = format!(
+                r##"<hp:{kind}><hp:orgSz width="1000" height="500"/><hc:fillBrush><hc:winBrush faceColor="#A0BEE0"/></hc:fillBrush>{body}<hp:sz width="5000" height="2500"/><hp:pos treatAsChar="1"/></hp:{kind}>"##
+            );
+            let file = Hwpx::open(file(&[&p(&shape)], "")).unwrap();
+            let image = file.document().styles.images.values().next().unwrap();
+            let shape = image.shape.clone().unwrap();
+            let Outline::Corners { is_closed, .. } = shape.outline else {
+                panic!("no corners");
+            };
+            (is_closed, shape.fill)
+        };
+        let open = r#"<hc:pt x="0" y="0"/><hc:pt x="1000" y="0"/><hc:pt x="1000" y="500"/>"#;
+        let closed = format!(r#"{open}<hc:pt x="0" y="0"/>"#);
+        let blue = Some(0xA0_BEE0);
+        assert_eq!(read("polygon", open), (false, blue));
+        assert_eq!(read("polygon", &closed), (true, blue));
+        let curve = r#"<hp:seg type="LINE" x1="0" y1="0" x2="1000" y2="0"/><hp:seg type="LINE" x1="1000" y1="0" x2="1000" y2="500"/>"#;
+        assert_eq!(read("curve", curve), (false, None));
+    }
+
+    #[test]
+    fn pictures_that_fill_shapes_turn_with_them() {
+        let filled = |mode: &str, matrix: &str| {
+            let rect = format!(
+                r##"<hp:rect><hp:orgSz width="1000" height="500"/>{matrix}<hc:fillBrush><hc:winBrush faceColor="#A0BEE0"/><hc:imgBrush mode="{mode}"><hc:img binaryItemIDRef="a"/></hc:imgBrush></hc:fillBrush><hc:pt0 x="0" y="0"/><hc:pt1 x="1000" y="0"/><hc:pt2 x="1000" y="500"/><hc:pt3 x="0" y="500"/><hp:sz width="5000" height="2500"/><hp:pos treatAsChar="1"/></hp:rect>"##
+            );
+            let file = Hwpx::open(file(&[&p(&rect)], "")).unwrap();
+            let image = file.document().styles.images.values().next().unwrap();
+            let shape = image.shape.clone().unwrap();
+            assert_eq!(shape.fill, Some(0xA0_BEE0));
+            shape.picture.map(|p| (p.data.to_vec(), p.corners))
+        };
+        let upright = [(0, 0), (21600, 0), (0, 21600)];
+        assert_eq!(filled("TOTAL", ""), Some((b"data".to_vec(), upright)));
+        assert_eq!(filled("TILE", ""), None);
+        let turned = r#"<hp:renderingInfo><hc:rotMatrix e1="0" e2="-1" e3="0" e4="1" e5="0" e6="0"/></hp:renderingInfo>"#;
+        let right = [(21600, 0), (21600, 21600), (0, 0)];
+        assert_eq!(filled("TOTAL", turned), Some((b"data".to_vec(), right)));
     }
 
     #[test]

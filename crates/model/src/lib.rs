@@ -365,6 +365,15 @@ pub struct Shadow {
     pub clear: u8,
 }
 
+/// A picture that fills a shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Filling {
+    /// The file as it is stored.
+    pub data: Arc<[u8]>,
+    /// Where its top left, top right and bottom left corners are, in 1/21,600 of the size of the shape.
+    pub corners: [(i32, i32); 3],
+}
+
 /// What is drawn instead of the file of a picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shape {
@@ -373,6 +382,8 @@ pub struct Shape {
     pub fill: Option<u32>,
     /// Drawn instead of `fill`, which has its middle color.
     pub gradient: Option<Gradient>,
+    /// Drawn over `fill`.
+    pub picture: Option<Filling>,
     pub line: Option<Border>,
     /// Lengths that are drawn and left out in turns, in widths of the line. Empty for a solid one.
     pub dashes: Vec<u32>,

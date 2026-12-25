@@ -102,8 +102,7 @@ fn wrap(data: &[u8]) -> String {
 }
 
 /// What a shape is filled with.
-// shortcut: pictures as fillings are left out, write them when the HWPX codec reads them
-fn brush(data: &[u8]) -> String {
+fn brush(data: &[u8], images: &[Option<String>]) -> String {
     let kinds = u32_at(data, 0);
     let (mut out, mut at) = (String::new(), 4);
     if kinds & 1 != 0 {
@@ -121,8 +120,8 @@ fn brush(data: &[u8]) -> String {
         let count = u32_at(data, at + 17) as usize;
         // More than two colors have their places in front.
         let skipped = if count > 2 { count } else { 0 };
-        let colors = at + 21 + skipped.saturating_mul(4);
-        let (colors, _) = data.get(colors..).unwrap_or_default().as_chunks::<4>();
+        let colors_at = (at + 21).saturating_add(skipped.saturating_mul(4));
+        let (colors, _) = data.get(colors_at..).unwrap_or_default().as_chunks::<4>();
         let colors = colors.iter().take(count);
         let colors: String = colors
             .map(|c| format!(r#"<hc:color value="{}"/>"#, color(u32::from_le_bytes(*c))))
@@ -133,6 +132,21 @@ fn brush(data: &[u8]) -> String {
                 r#"<hc:gradation type="{kind}" angle="{angle}" centerX="{x}" centerY="{y}" step="{step}" colorNum="{count}" stepCenter="50" alpha="0">{colors}</hc:gradation>"#
             ),
         );
+        at = colors_at.saturating_add(count.saturating_mul(4));
+    }
+    if kinds & 2 != 0 {
+        let look = data.get(at..).unwrap_or_default();
+        let number = usize::from(u16_at(look, 4)).checked_sub(1);
+        if let Some(Some(image)) = number.and_then(|n| images.get(n)) {
+            // shortcut: only a picture as large as the shape is told apart, name the others when the HWPX codec reads them
+            let mode = if u8_at(look, 0) == 5 { "TOTAL" } else { "TILE" };
+            put(
+                &mut out,
+                format_args!(
+                    r#"<hc:imgBrush mode="{mode}"><hc:img binaryItemIDRef="{image}" bright="0" contrast="0" effect="REAL_PIC" alpha="0"/></hc:imgBrush>"#
+                ),
+            );
+        }
     }
     if out.is_empty() {
         return out;
@@ -779,7 +793,7 @@ impl Converter {
             ),
         );
         let look = data.get(look + 13..).unwrap_or_default();
-        out.push_str(&brush(look));
+        out.push_str(&brush(look, &self.images));
         out.push_str(&shadow(look));
         if let Some((list, paragraphs)) = lists(&record.children).first() {
             let last = u32_at(list.data, 16);
@@ -864,4 +878,28 @@ impl Converter {
 /// A single character, or nothing when there is none.
 fn character(data: &[u8], at: usize) -> String {
     escaped(&String::from_utf16_lossy(&[u16_at(data, at)]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_that_fill_shapes_come_after_colors() {
+        let ints = |v: &[u32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let images = [None, Some("image2".to_owned())];
+        let gradient = [vec![1], ints(&[0, 50, 50, 255, 2, 0, 0])].concat();
+        let picture = |mode, number| vec![mode, 0, 0, 0, number, 0];
+        let data = [ints(&[7, 0, 0, 0]), gradient, picture(5, 2)].concat();
+        let whole = r#"<hc:imgBrush mode="TOTAL"><hc:img binaryItemIDRef="image2""#;
+        assert!(brush(&data, &images).contains(whole));
+        for end in 0..data.len() {
+            brush(&data[..end], &images);
+        }
+        // The picture is missing, or there is none of that number.
+        for number in [0, 1, 3] {
+            let data = [ints(&[2]), picture(5, number)].concat();
+            assert_eq!(brush(&data, &images), "");
+        }
+    }
 }

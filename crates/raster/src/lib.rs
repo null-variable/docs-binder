@@ -239,7 +239,16 @@ impl CpuRasterizer {
     ) {
         let size = (layout::length(image.width), layout::length(image.height));
         if let Some(shape) = &image.shape {
-            target.shape(shape, (x, y), size);
+            let filling = shape.picture.as_ref().and_then(|filling| {
+                let [start, across, down] = filling.corners;
+                let side = |end: (i32, i32)| {
+                    let part = |v: i32, whole: i32| v as f32 / 21600. * whole as f32;
+                    let (x, y) = (part(end.0 - start.0, size.0), part(end.1 - start.1, size.1));
+                    (x.hypot(y) * target.scale).ceil().max(1.) as u32
+                };
+                self.pixmap(&filling.data, [0; 4], (side(across), side(down)))
+            });
+            target.shape(shape, (x, y), size, filling);
             let whole = target.clip(x..x + size.0, y..y + size.1);
             self.items(target, fonts, text, (x, y));
             target.clip = whole;
@@ -294,18 +303,8 @@ impl CpuRasterizer {
         }
     }
 
-    fn picture(
-        &mut self,
-        target: &mut Target,
-        data: &Arc<[u8]>,
-        crop: [u32; 4],
-        place: (i32, i32, i32, i32),
-    ) {
-        let (left, top, right, bottom) = target.clipped(place);
-        if left >= right || top >= bottom {
-            return;
-        }
-        let size = ((place.2 - place.0) as u32, (place.3 - place.1) as u32);
+    /// The visible part of a picture, kept for the next time.
+    fn pixmap(&mut self, data: &Arc<[u8]>, crop: [u32; 4], size: (u32, u32)) -> Option<&Pixmap> {
         let key = PictureKey {
             data: data.as_ptr() as usize,
             crop,
@@ -319,7 +318,22 @@ impl CpuRasterizer {
         }
         let drawn = self.pictures.entry(key);
         let drawn = drawn.or_insert_with(|| (data.clone(), picture(data, crop, size)));
-        let Some(pixmap) = &drawn.1 else {
+        drawn.1.as_ref()
+    }
+
+    fn picture(
+        &mut self,
+        target: &mut Target,
+        data: &Arc<[u8]>,
+        crop: [u32; 4],
+        place: (i32, i32, i32, i32),
+    ) {
+        let (left, top, right, bottom) = target.clipped(place);
+        if left >= right || top >= bottom {
+            return;
+        }
+        let size = ((place.2 - place.0) as u32, (place.3 - place.1) as u32);
+        let Some(pixmap) = self.pixmap(data, crop, size) else {
             return;
         };
         let sides = [left, top, right, bottom].map(|v| v as f32);
@@ -453,7 +467,13 @@ impl Target {
     }
 
     // shortcut: a shape in the text of another is not cut off by it, mask it when a document shows one that reaches out
-    fn shape(&mut self, shape: &model::Shape, (x, y): (i32, i32), (width, height): (i32, i32)) {
+    fn shape(
+        &mut self,
+        shape: &model::Shape,
+        (x, y): (i32, i32),
+        (width, height): (i32, i32),
+        filling: Option<&Pixmap>,
+    ) {
         let at = |(px, py): (i32, i32)| {
             let place = |start: i32, size: i32, v: i32, origin: i32| {
                 let v = start as f32 + size as f32 * v as f32 / 21600.;
@@ -465,13 +485,12 @@ impl Target {
             )
         };
         let mut path = PathBuilder::new();
-        let is_closed = match &shape.outline {
+        match &shape.outline {
             model::Outline::Ellipse => {
                 let ((left, top), (right, bottom)) = (at((0, 0)), at((21600, 21600)));
                 if let Some(whole) = Rect::from_ltrb(left, top, right, bottom) {
                     path.push_oval(whole);
                 }
-                true
             }
             model::Outline::Corners { points, is_closed } => {
                 for (i, point) in points.iter().enumerate() {
@@ -484,9 +503,8 @@ impl Target {
                 if *is_closed {
                     path.close();
                 }
-                *is_closed
             }
-        };
+        }
         let Some(path) = path.finish() else {
             return;
         };
@@ -503,7 +521,7 @@ impl Target {
             paint.set_color_rgba8(r, g, b, 255 - shadow.clear);
             let [dx, dy] = [shadow.x, shadow.y].map(|v| v as f32 * self.scale);
             let moved = Transform::from_translate(dx, dy);
-            if is_closed && shape.fill.is_some() {
+            if shape.fill.is_some() || filling.is_some() {
                 let rule = FillRule::EvenOdd;
                 self.pixmap.fill_path(&path, &paint, rule, moved, None);
             } else if let Some(line) = shape.line {
@@ -514,13 +532,32 @@ impl Target {
                 self.pixmap.stroke_path(&path, &paint, &stroke, moved, None);
             }
         }
-        if let Some(fill) = shape.fill.filter(|_| is_closed) {
+        if let Some(fill) = shape.fill {
             let mut paint = paint(fill);
             if let Some(gradient) = &shape.gradient {
                 let (from, to) = (at((0, 0)), at((21600, 21600)));
                 let shader = shade(gradient, from, (to.0 - from.0, to.1 - from.1));
                 paint.shader = shader.unwrap_or(paint.shader);
             }
+            let rule = FillRule::EvenOdd;
+            self.pixmap.fill_path(&path, &paint, rule, whole, None);
+        }
+        if let (Some(pixmap), Some(filling)) = (filling, &shape.picture) {
+            let [start, across, down] = filling.corners.map(at);
+            let (w, h) = (pixmap.width() as f32, pixmap.height() as f32);
+            let transform = Transform::from_row(
+                (across.0 - start.0) / w,
+                (across.1 - start.1) / w,
+                (down.0 - start.0) / h,
+                (down.1 - start.1) / h,
+                start.0,
+                start.1,
+            );
+            let (spread, quality) = (SpreadMode::Pad, FilterQuality::Bilinear);
+            let paint = Paint {
+                shader: Pattern::new(pixmap.as_ref(), spread, quality, 1., transform),
+                ..Paint::default()
+            };
             let rule = FillRule::EvenOdd;
             self.pixmap.fill_path(&path, &paint, rule, whole, None);
         }
@@ -771,6 +808,7 @@ mod tests {
             },
             fill: Some(0xFF_0000),
             gradient: None,
+            picture: None,
             line: None,
             dashes: Vec::new(),
             tips: [None; 2],
@@ -833,6 +871,7 @@ mod tests {
                 angle: 0,
                 center: (50, 50),
             }),
+            picture: None,
             line: Some(model::Border {
                 width: 720,
                 color: 0xFF_0000,
@@ -851,7 +890,7 @@ mod tests {
             scale: 1. / 720.,
             clip: (0, 0, 60, 60),
         };
-        target.shape(&shape, (7200, 7200), (28800, 28800));
+        target.shape(&shape, (7200, 7200), (28800, 28800), None);
         let color = |x, y| {
             let p = target.pixmap.pixel(x, y).unwrap();
             [p.red(), p.green(), p.blue()]
@@ -866,11 +905,58 @@ mod tests {
     }
 
     #[test]
+    fn pictures_fill_shapes_and_turn_with_them() {
+        let shape = model::Shape {
+            outline: model::Outline::Corners {
+                points: vec![(0, 0), (21600, 0), (21600, 21600), (0, 21600)],
+                is_closed: true,
+            },
+            fill: Some(0x00_FF00),
+            gradient: None,
+            // Turned by 90 degrees to the right.
+            picture: Some(model::Filling {
+                data: Arc::default(),
+                corners: [(21600, 0), (21600, 21600), (0, 0)],
+            }),
+            line: None,
+            dashes: Vec::new(),
+            tips: [None; 2],
+            shadow: None,
+            text: None,
+            align: model::CellAlign::Top,
+            margins: Default::default(),
+            parts: Vec::new(),
+        };
+        // The left half is red and the right half is clear.
+        let mut filling = Pixmap::new(20, 20).unwrap();
+        let red = Rect::from_ltrb(0., 0., 10., 20.).unwrap();
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(255, 0, 0, 255);
+        filling.fill_rect(red, &paint, Transform::identity(), None);
+        let mut target = Target {
+            pixmap: Pixmap::new(40, 40).unwrap(),
+            origin: (0, 0),
+            scale: 0.01,
+            clip: (0, 0, 40, 40),
+        };
+        target.shape(&shape, (1000, 1000), (2000, 2000), Some(&filling));
+        let color = |x, y| {
+            let p = target.pixmap.pixel(x, y).unwrap();
+            [p.red(), p.green(), p.alpha()]
+        };
+        for x in [12, 27] {
+            assert_eq!((color(x, 14), color(x, 26)), ([255, 0, 255], [0, 255, 255]));
+        }
+        assert_eq!(color(5, 14), [0; 3]);
+    }
+
+    #[test]
     fn shadows_lie_behind_their_shape() {
         let shape = model::Shape {
             outline: model::Outline::Ellipse,
             fill: Some(0xFF_0000),
             gradient: None,
+            picture: None,
             line: None,
             dashes: Vec::new(),
             tips: [None; 2],
@@ -892,7 +978,7 @@ mod tests {
             clip: (0, 0, 50, 40),
         };
         target.pixmap.fill(Color::WHITE);
-        target.shape(&shape, (1000, 1000), (2000, 2000));
+        target.shape(&shape, (1000, 1000), (2000, 2000), None);
         let color = |x, y| {
             let p = target.pixmap.pixel(x, y).unwrap();
             [p.red(), p.green(), p.blue()]
@@ -915,6 +1001,7 @@ mod tests {
             },
             fill: None,
             gradient: None,
+            picture: None,
             line: Some(model::Border {
                 width: 33,
                 color: 0,
@@ -934,7 +1021,7 @@ mod tests {
             clip: (0, 0, 60, 30),
         };
         target.pixmap.fill(Color::WHITE);
-        target.shape(&shape, (10 * TIP / 10, 15 * TIP / 10), (4 * TIP, 1));
+        target.shape(&shape, (10 * TIP / 10, 15 * TIP / 10), (4 * TIP, 1), None);
         let red = |x, y| target.pixmap.pixel(x, y).unwrap().red();
         // Ten pixels wide around both ends, black inside at the first and white at the last.
         assert_eq!((red(7, 12), red(12, 17)), (0, 0));
