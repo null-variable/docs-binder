@@ -1223,8 +1223,9 @@ impl Reader<'_> {
                 },
                 _ => {
                     if let Some(frame) = self.frame(child)?
-                        && let Some(image) = self.object(child, frame)?
+                        && let Some(mut image) = self.object(child, frame)?
                     {
+                        make_room(&mut image);
                         self.styles.images.insert(source.start, Arc::new(image));
                     }
                     OpaqueKind::Object
@@ -1667,6 +1668,19 @@ impl Writer<'_> {
     }
 }
 
+/// Moves a floating shape so that its shadow, not the shape, starts at its place, as Hangul does.
+// shortcut: shapes in the text and the room text keeps free leave the shadow out, add it when a document shows it
+fn make_room(image: &mut Image) {
+    let shadow = image.shape.as_ref().and_then(|s| s.shadow);
+    if let (Some(shadow), Some(float)) = (shadow, &mut image.float) {
+        for (spot, by) in [(&mut float.x.1, shadow.x), (&mut float.y.1, shadow.y)] {
+            if let Spot::Offset(v) = spot {
+                *v = v.saturating_add((-by).max(0) / TWIP as i32);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1993,6 +2007,21 @@ mod tests {
         d.apply(Op::ReplaceText { node, range, text }).unwrap();
         let saved = Hwpx::open(file.save(&d).unwrap()).unwrap();
         assert!(saved.xml.contains("바깥") && saved.xml.contains(&inner));
+    }
+
+    #[test]
+    fn shadows_push_floating_shapes_inwards() {
+        let pos = r#"<hp:sz width="5000" height="2500"/><hp:pos treatAsChar="0" vertRelTo="PAPER" horzRelTo="PAPER" vertAlign="TOP" horzAlign="LEFT" vertOffset="1000" horzOffset="1000"/>"#;
+        let rect = format!(
+            r##"<hp:rect textWrap="IN_FRONT_OF_TEXT"><hp:orgSz width="1000" height="500"/><hp:shadow type="PARELLEL_RIGHTTOP" color="#A0BEE0" offsetX="283" offsetY="283" alpha="10"/>{pos}</hp:rect>"##
+        );
+        let file = Hwpx::open(file(&[&p(&rect)], "")).unwrap();
+        let image = file.document().styles.images.values().next().unwrap();
+        let float = image.float.unwrap();
+        assert_eq!(
+            (float.x.1, float.y.1),
+            (Spot::Offset(200), Spot::Offset(256))
+        );
     }
 
     #[test]
