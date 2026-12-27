@@ -153,6 +153,36 @@ fn grouped(id: usize, (float, width, height): Frame, parts: Vec<Part>) -> Image 
     }
 }
 
+/// Rounds the corners of a rectangle of this size. `ratio` is the radius in percent of the shorter side.
+// shortcut: the ratio follows the format description, compare with Hangul when a sample has round corners
+fn rounded(points: &[(i32, i32)], (width, height): (f64, f64), ratio: u32) -> Vec<(i32, i32)> {
+    const STEPS: u32 = 8;
+    let radius = width.min(height) * f64::from(ratio.min(50)) / 100.;
+    let count = points.len();
+    let mut out = Vec::new();
+    for (i, &(x, y)) in points.iter().enumerate() {
+        // From the corner to where its arc meets the side to another one.
+        let toward = |other: (i32, i32)| {
+            let (dx, dy) = (f64::from(other.0 - x), f64::from(other.1 - y));
+            let length = (dx / 21600. * width).hypot(dy / 21600. * height);
+            let part = if length > 0. { radius / length } else { 0. };
+            (dx * part, dy * part)
+        };
+        let before = toward(points[(i + count - 1) % count]);
+        let after = toward(points[(i + 1) % count]);
+        for step in 0..=STEPS {
+            let turn = f64::from(step) * std::f64::consts::FRAC_PI_2 / f64::from(STEPS);
+            let (a, b) = (1. - turn.sin(), 1. - turn.cos());
+            let place = |v: i32, a: f64, b: f64| (f64::from(v) + a + b).round() as i32;
+            out.push((
+                place(x, a * before.0, b * after.0),
+                place(y, a * before.1, b * after.1),
+            ));
+        }
+    }
+    out
+}
+
 /// The box around a turned, scaled and moved area: left, top, width and height.
 fn bounds([a, b, c, d, e, f]: [f64; 6], (width, height): (f64, f64)) -> [f64; 4] {
     let side = |x: f64, y: f64, start: f64| (start + x.min(0.) + y.min(0.), x.abs() + y.abs());
@@ -1005,6 +1035,12 @@ impl Reader<'_> {
             };
             if kind == "curve" {
                 points = curve(&points, &straight);
+            }
+            let ratio = number(xml, Some(e), "ratio")?.unwrap_or(0);
+            if kind == "rect" && ratio > 0 {
+                let size = child(e, "orgSz");
+                let side = |name| number(xml, size, name).map(|v| f64::from(v.unwrap_or(0).max(1)));
+                points = rounded(&points, (side("width")?, side("height")?), ratio);
             }
             Outline::Corners { points, is_closed }
         };
@@ -2128,6 +2164,27 @@ mod tests {
         d.apply(Op::ReplaceText { node, range, text }).unwrap();
         let saved = Hwpx::open(file.save(&d).unwrap()).unwrap();
         assert!(saved.xml.contains("바깥") && saved.xml.contains(&inner));
+    }
+
+    #[test]
+    fn corners_of_rectangles_are_rounded() {
+        let square = [(0, 0), (21600, 0), (21600, 21600), (0, 21600)];
+        // Twice as wide as high, so half of the height is a quarter of the width.
+        let points = rounded(&square, (1000., 500.), 50);
+        assert_eq!((points[0], points[8]), ((0, 10800), (5400, 0)));
+        assert_eq!((points[9], points[17]), ((16200, 0), (21600, 10800)));
+        assert_eq!(points[4], (1582, 3163));
+        assert_eq!(points.len(), 36);
+        // More than a half circle is not possible.
+        assert_eq!(rounded(&square, (1000., 500.), u32::MAX), points);
+        assert_eq!(rounded(&[(5, 5)], (1., 1.), 20), [(5, 5); 9]);
+
+        let rect = r#"<hp:rect ratio="50"><hp:orgSz width="1000" height="500"/><hc:pt0 x="0" y="0"/><hc:pt1 x="1000" y="0"/><hc:pt2 x="1000" y="500"/><hc:pt3 x="0" y="500"/><hp:sz width="5000" height="2500"/><hp:pos treatAsChar="1"/></hp:rect>"#;
+        let file = Hwpx::open(file(&[&p(rect)], "")).unwrap();
+        let image = file.document().styles.images.values().next().unwrap();
+        let outline = image.shape.clone().unwrap().outline;
+        let is_closed = true;
+        assert_eq!(outline, Outline::Corners { points, is_closed });
     }
 
     #[test]

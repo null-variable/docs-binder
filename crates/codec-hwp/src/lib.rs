@@ -449,6 +449,15 @@ mod tests {
         assert_eq!(shape.align, CellAlign::Center);
         assert_eq!((shape.margins.left, shape.margins.bottom), (10, 40));
         assert_eq!(shape.text.as_ref().unwrap().paragraphs()[0].text(), "안");
+
+        // The corners come last, after how round they are.
+        let mut round = body.clone();
+        round[body.len() - corners.len()] = 50;
+        let round = to_hwpx(&file(0, &info(), &round)).unwrap();
+        let round = Hwpx::open(round.hwpx).unwrap();
+        let image = round.document().styles.images.values().next().unwrap();
+        let outline = &image.shape.as_ref().unwrap().outline;
+        assert!(matches!(outline, model::Outline::Corners { points, .. } if points.len() == 36));
         for end in 0..body.len() {
             let _ = to_hwpx(&file(0, &info(), &body[..end]));
         }

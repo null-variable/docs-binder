@@ -744,6 +744,10 @@ impl Converter {
             }
             match kind {
                 "pic" => more.push_str(r#" reverse="0""#),
+                "rect" => {
+                    let ratio = u8_at(own.unwrap_or_default(), 0);
+                    put(&mut more, format_args!(r#" ratio="{ratio}""#));
+                }
                 "arc" => {
                     let kinds = ["NORMAL", "PIE", "CHORD"];
                     let kind = name(&kinds, u8_at(own.unwrap_or_default(), 0).into());
