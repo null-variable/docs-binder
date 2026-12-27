@@ -10,7 +10,7 @@ use model::{
     OpaqueKind, Origin, Paragraph, Profile, Section, Spot, Styles, Table, Wrap,
 };
 
-use crate::{Area, Line, Numbers, TWIP, fonts::Fonts, length, paragraph};
+use crate::{Area, Line, Numbers, TWIP, equation, fonts::Fonts, length, paragraph};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Page {
@@ -684,6 +684,10 @@ pub(crate) fn shape_text(image: &Image, fonts: &mut Fonts) -> Vec<Item> {
     let Some(shape) = &image.shape else {
         return Vec::new();
     };
+    if let Some(equation) = &shape.equation {
+        let room = (length(image.width), length(image.height));
+        return equation::items(equation, room, fonts);
+    }
     let Some(document) = &shape.text else {
         let place = |v: i32| v.clamp(-31680, 31680) * TWIP;
         let parts = shape.parts.iter().map(|part| Item::Picture {

@@ -17,6 +17,7 @@ const PAGE: u32 = 57;
 const SHAPE: u32 = 60;
 const TABLE: u32 = 61;
 const PICTURE: u32 = 69;
+const EQUATION: u32 = 72;
 
 const COUNTED: [&str; 7] = [
     "PAGE",
@@ -451,6 +452,7 @@ impl Converter {
             b"cold" => out.push_str(&columns(data)),
             b"tbl " => self.table(control, out)?,
             b"gso " => self.drawing(control, out)?,
+            b"eqed" => self.equation(control, out)?,
             id @ (b"head" | b"foot") => {
                 let name = if id == b"head" { "header" } else { "footer" };
                 let pages = self::name(&["BOTH", "EVEN", "ODD"], flags & 3);
@@ -527,7 +529,7 @@ impl Converter {
                 );
             }
             [b'%', kind @ ..] => self.field(kind, data, out),
-            // shortcut: equations, bookmarks, comments and text above text are left out, write them when the HWPX codec shows them
+            // shortcut: bookmarks, comments and text above text are left out, write them when the HWPX codec shows them
             _ => self.left_out += 1,
         }
         Ok(())
@@ -680,6 +682,32 @@ impl Converter {
             out,
             format_args!(
                 r#"<hp:cellAddr colAddr="{column}" rowAddr="{row}"/><hp:cellSpan colSpan="{columns}" rowSpan="{rows}"/><hp:cellSz width="{width}" height="{height}"/>{margins}</hp:tc>"#
+            ),
+        );
+        Ok(())
+    }
+
+    fn equation(&mut self, control: &Record, out: &mut String) -> Result<(), HwpError> {
+        let Some(record) = control.child(EQUATION) else {
+            self.left_out += 1;
+            return Ok(());
+        };
+        let data = record.data;
+        let mut at = 4;
+        let script = escaped(&text_at(data, &mut at));
+        let mode = name(&["CHAR", "LINE"], flag(u32_at(data, 0), 0));
+        let (size, ink) = (u32_at(data, at), color(u32_at(data, at + 4)));
+        let baseline = u16_at(data, at + 8);
+        at += 12;
+        let version = escaped(&text_at(data, &mut at));
+        let font = escaped(&text_at(data, &mut at));
+        let mut tail = placement(control.data);
+        self.caption(&control.children, &mut tail)?;
+        let attributes = wrap(control.data);
+        put(
+            out,
+            format_args!(
+                r#"<hp:equation {attributes} numberingType="EQUATION" version="{version}" baseLine="{baseline}" textColor="{ink}" baseUnit="{size}" lineMode="{mode}" font="{font}">{tail}<hp:script>{script}</hp:script></hp:equation>"#
             ),
         );
         Ok(())

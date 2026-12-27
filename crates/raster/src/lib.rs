@@ -249,7 +249,11 @@ impl CpuRasterizer {
                 self.pixmap(&filling.data, [0; 4], (side(across), side(down)))
             });
             target.shape(shape, (x, y), size, filling);
-            let whole = target.clip(x..x + size.0, y..y + size.1);
+            let whole = match shape.equation {
+                // Its letters may reach out a little.
+                Some(_) => target.clip,
+                None => target.clip(x..x + size.0, y..y + size.1),
+            };
             self.items(target, fonts, text, (x, y));
             target.clip = whole;
         } else {
@@ -817,6 +821,7 @@ mod tests {
             align: model::CellAlign::Top,
             margins: Default::default(),
             parts: Vec::new(),
+            equation: None,
         };
         let image = model::Image {
             id: 5,
@@ -883,6 +888,7 @@ mod tests {
             align: model::CellAlign::Top,
             margins: Default::default(),
             parts: Vec::new(),
+            equation: None,
         };
         let mut target = Target {
             pixmap: Pixmap::new(60, 60).unwrap(),
@@ -926,6 +932,7 @@ mod tests {
             align: model::CellAlign::Top,
             margins: Default::default(),
             parts: Vec::new(),
+            equation: None,
         };
         // The left half is red and the right half is clear.
         let mut filling = Pixmap::new(20, 20).unwrap();
@@ -970,6 +977,7 @@ mod tests {
             align: model::CellAlign::Top,
             margins: Default::default(),
             parts: Vec::new(),
+            equation: None,
         };
         let mut target = Target {
             pixmap: Pixmap::new(50, 40).unwrap(),
@@ -1013,6 +1021,7 @@ mod tests {
             align: model::CellAlign::Top,
             margins: Default::default(),
             parts: Vec::new(),
+            equation: None,
         };
         let mut target = Target {
             pixmap: Pixmap::new(60, 30).unwrap(),

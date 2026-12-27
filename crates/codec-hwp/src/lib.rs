@@ -40,7 +40,7 @@ pub enum HwpError {
 pub struct Converted {
     /// A complete HWPX file.
     pub hwpx: Vec<u8>,
-    /// How many objects, such as shapes and equations, are not in it.
+    /// How many objects, such as text art and comments, are not in it.
     pub left_out: usize,
 }
 
@@ -390,6 +390,42 @@ mod tests {
         assert_eq!(cell.fill, Some(0x11_2233));
         // Half a millimeter.
         assert_eq!(cell.borders.top.unwrap().width, 142);
+    }
+
+    #[test]
+    fn equations_arrive_with_their_script() {
+        let object = [11, 0, 0, 0, 0, 0, 0, 11];
+        let flags = 1 | 4 << 15 | 2 << 18;
+        let place = [&control(b"eqed")[..], &ints(&[flags, 0, 0, 5000, 2500, 0])].concat();
+        let place = [place, shorts(&[0; 4]), ints(&[7, 0]), shorts(&[0])].concat();
+        let string = |text: &str| {
+            let units: Vec<_> = text.encode_utf16().collect();
+            [shorts(&[units.len() as u16]), shorts(&units)].concat()
+        };
+        let script = string("a<b");
+        let look = [ints(&[1200, 0x00FF_0000]), shorts(&[89, 0])].concat();
+        let equation = [ints(&[0]), script, look, string("Version 60"), string("")].concat();
+        let body = [
+            paragraph(0, &[&object[..], &[13]].concat(), &[0, 0]),
+            record(55, 1, &place),
+            record(72, 2, &equation),
+        ]
+        .concat();
+        let converted = to_hwpx(&file(0, &info(), &body)).unwrap();
+        assert_eq!(converted.left_out, 0);
+        let hwpx = Hwpx::open(converted.hwpx).unwrap();
+        let image = hwpx.document().styles.images.values().next().unwrap();
+        assert_eq!((image.width, image.height), (1000, 500));
+        let expected = model::Equation {
+            script: "a<b".into(),
+            size: 1200,
+            color: 0xFF,
+            baseline: 89,
+        };
+        assert_eq!(image.shape.as_ref().unwrap().equation, Some(expected));
+        for end in 0..body.len() {
+            let _ = to_hwpx(&file(0, &info(), &body[..end]));
+        }
     }
 
     #[test]

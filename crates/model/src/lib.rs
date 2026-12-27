@@ -374,6 +374,18 @@ pub struct Filling {
     pub corners: [(i32, i32); 3],
 }
 
+/// An equation as its editor in Hangul stores it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Equation {
+    pub script: String,
+    /// Text size in 1/100 pt.
+    pub size: u32,
+    /// 0xRRGGBB
+    pub color: u32,
+    /// Where the baseline is, in percent of the height from the top.
+    pub baseline: u32,
+}
+
 /// What is drawn instead of the file of a picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shape {
@@ -397,6 +409,7 @@ pub struct Shape {
     pub margins: CellMargins,
     /// What a group consists of, from back to front.
     pub parts: Vec<Part>,
+    pub equation: Option<Equation>,
 }
 
 /// A picture or shape in a group.

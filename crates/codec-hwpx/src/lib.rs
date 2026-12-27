@@ -12,8 +12,8 @@ use codec_opc::{
 };
 use header::{Formats, Header, color, local, number_style, opening, with_attribute};
 use model::{
-    Align, Block, Border, Cell, CellAlign, CellMargins, CharFormat, Document, Field, Filling,
-    Float, Gradient, Image, Inline, ListItem, NodeId, OBJECT, OpaqueKind, Origin, Outline,
+    Align, Block, Border, Cell, CellAlign, CellMargins, CharFormat, Document, Equation, Field,
+    Filling, Float, Gradient, Image, Inline, ListItem, NodeId, OBJECT, OpaqueKind, Origin, Outline,
     PageChange, Paragraph, ParagraphFormat, Part, Profile, Row, RunFormat, Running, Section,
     Shadow, Shape, Spot, Styles, Table, Tip, TipKind, Wrap,
 };
@@ -129,6 +129,7 @@ fn plain(outline: Outline) -> Shape {
         align: CellAlign::Top,
         margins: CellMargins::default(),
         parts: Vec::new(),
+        equation: None,
     }
 }
 
@@ -821,7 +822,21 @@ impl Reader<'_> {
             "rect" | "ellipse" | "line" | "connectLine" | "polygon" | "curve" | "arc" => {
                 self.shape(e, frame).map(Some)
             }
-            // shortcut: equations and text art stay blank, read them when they can be drawn
+            "equation" => {
+                let mut image = grouped(e.span.start, frame, Vec::new());
+                let script = child(e, "script").map(|s| s.text(self.xml)).transpose()?;
+                let ink = e.attr(self.xml, "textColor")?;
+                if let Some(shape) = &mut image.shape {
+                    shape.equation = Some(Equation {
+                        script: script.unwrap_or_default(),
+                        size: number(self.xml, Some(e), "baseUnit")?.unwrap_or(1000),
+                        color: ink.and_then(|v| color(&v)).unwrap_or(0),
+                        baseline: number(self.xml, Some(e), "baseLine")?.unwrap_or(85),
+                    });
+                }
+                Ok(Some(image))
+            }
+            // shortcut: text art stays blank, read it when it can be drawn
             _ => Ok(None),
         }
     }
@@ -1229,6 +1244,7 @@ impl Reader<'_> {
                 align,
                 margins,
                 parts: Vec::new(),
+                equation: None,
             }),
         })
     }
@@ -2164,6 +2180,21 @@ mod tests {
         d.apply(Op::ReplaceText { node, range, text }).unwrap();
         let saved = Hwpx::open(file.save(&d).unwrap()).unwrap();
         assert!(saved.xml.contains("바깥") && saved.xml.contains(&inner));
+    }
+
+    #[test]
+    fn reads_equations() {
+        let equation = r##"<hp:equation baseLine="61" textColor="#0000FF" baseUnit="1100"><hp:sz width="3825" height="3310"/><hp:pos treatAsChar="1"/><hp:script>a &lt; {1} over {2}</hp:script></hp:equation>"##;
+        let file = Hwpx::open(file(&[&p(equation)], "")).unwrap();
+        let image = file.document().styles.images.values().next().unwrap();
+        assert_eq!((image.width, image.height), (765, 662));
+        let expected = Equation {
+            script: "a < {1} over {2}".into(),
+            size: 1100,
+            color: 0xFF,
+            baseline: 61,
+        };
+        assert_eq!(image.shape.as_ref().unwrap().equation, Some(expected));
     }
 
     #[test]

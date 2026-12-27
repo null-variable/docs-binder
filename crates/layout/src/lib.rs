@@ -1,6 +1,7 @@
 //! Places document content without any platform text API, so that it breaks at the same spots on
 //! every computer. Lengths are whole numbers of 1/7200 inch.
 
+mod equation;
 pub mod fonts;
 pub mod grid;
 pub mod names;
@@ -296,9 +297,14 @@ pub fn paragraph(
                     advance = left + length(image.width) + right;
                     let height = above + length(image.height) + below;
                     // Hangul puts the baseline of images where that of text as high would be.
-                    run.ascent = match styles.profile {
-                        Profile::Hwp => (i64::from(height) * 85 / 100) as i32,
-                        Profile::Word => height,
+                    let equation = image.shape.as_ref().and_then(|s| s.equation.as_ref());
+                    run.ascent = match (equation, styles.profile) {
+                        (Some(e), _) => {
+                            let own = i64::from(length(image.height));
+                            above + (own * i64::from(e.baseline.min(100)) / 100) as i32
+                        }
+                        (None, Profile::Hwp) => (i64::from(height) * 85 / 100) as i32,
+                        (None, Profile::Word) => height,
                     };
                     (run.descent, run.more) = (height - run.ascent, 0);
                     (run.rise, run.underline, run.strike) = (-run.descent, false, false);

@@ -190,6 +190,14 @@ impl Face {
         self.font().charmap().map(c).is_some()
     }
 
+    /// How far a glyph reaches above and below the baseline, if the font tells.
+    pub(crate) fn ink(&self, glyph: u32, size: i32) -> Option<(i32, i32)> {
+        let font = self.font();
+        let metrics = font.glyph_metrics(Size::new(size as f32), LocationRef::default());
+        let bounds = metrics.bounds(glyph.into())?;
+        Some((bounds.y_max.round() as i32, -bounds.y_min.round() as i32))
+    }
+
     /// Height above and below the baseline at a text size, both in layout units.
     pub fn extents(&self, size: i32) -> (i32, i32) {
         let (ascent, descent) = self.plain_extents(size);
